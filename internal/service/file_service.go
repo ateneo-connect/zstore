@@ -51,18 +51,29 @@ type MetadataRepository interface {
 }
 
 type FileService struct {
-	placer       placement.Placer
-	metadataRepo MetadataRepository
-	concurrency  int
+	placer           placement.Placer
+	metadataRepo     MetadataRepository
+	concurrency      int
+	parallelSegments int
 }
 
 // NewFileService creates a new FileService instance
 func NewFileService(placer placement.Placer, metadataRepo MetadataRepository) *FileService {
 	return &FileService{
-		placer:       placer,
-		metadataRepo: metadataRepo,
-		concurrency:  1,
+		placer:           placer,
+		metadataRepo:     metadataRepo,
+		concurrency:      1,
+		parallelSegments: 1,
 	}
+}
+
+// SetParallelSegments sets how many segments UploadFileV2/DownloadFile (for
+// version-2 objects) process at once.
+func (s *FileService) SetParallelSegments(n int) {
+	if n < 1 {
+		n = 1
+	}
+	s.parallelSegments = n
 }
 
 // Chunk method identifiers persisted on ObjectMetadata.ChunkMethod describe how
@@ -339,6 +350,13 @@ func (s *FileService) DownloadFile(ctx context.Context, key string, dest io.Writ
 	}
 
 	log.Debugf("Object Metadata: %+v\n", metadata)
+
+	// Version-2 objects (streaming stripe-based erasure coding) use their
+	// own download path; items without FormatVersion are untouched and
+	// keep using the paths below exactly as before.
+	if metadata.FormatVersion == 2 {
+		return s.downloadFileV2(ctx, dest, metadata, DownloadV2Params{ParallelSegments: s.parallelSegments})
+	}
 
 	// Check if file is chunked
 	if chunked && metadata.ChunkMethod != ChunkMethodNone && len(metadata.Chunks) > 0 {
