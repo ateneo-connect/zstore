@@ -40,8 +40,9 @@ func setupFileService(t *testing.T) *service.FileService {
 
 	for bucketKey, bucketConfig := range cfg.Buckets {
 		repoConfig := objectstore.BucketConfig{
-			Name: bucketConfig.BucketName,
-			Type: objectstore.RepositoryType(bucketConfig.Platform),
+			Name:   bucketConfig.BucketName,
+			Type:   objectstore.RepositoryType(bucketConfig.Platform),
+			Region: bucketConfig.Region,
 		}
 		repo, err := factory.CreateRepository(repoConfig)
 		if err != nil {
@@ -56,7 +57,7 @@ func setupFileService(t *testing.T) *service.FileService {
 
 func TestFileService_UploadDownloadDelete_Integration(t *testing.T) {
 	fileService := setupFileService(t)
-	
+
 	testCases := []struct {
 		name string
 		size int
@@ -87,12 +88,12 @@ func TestFileService_UploadDownloadDelete_Integration(t *testing.T) {
 				t.Fatalf("Failed to create temp file: %v", err)
 			}
 			defer os.Remove(tempFile.Name())
-			
+
 			err = fileService.DownloadFile(context.Background(), key, tempFile, true, false, true)
 			if err != nil {
 				t.Fatalf("DownloadFile failed: %v", err)
 			}
-			
+
 			tempFile.Seek(0, 0)
 			downloadedData, err := io.ReadAll(tempFile)
 			tempFile.Close()
@@ -126,7 +127,7 @@ func TestFileService_UploadDownloadDelete_Integration(t *testing.T) {
 
 func TestFileService_UploadDownload_DifferentShardConfigurations(t *testing.T) {
 	fileService := setupFileService(t)
-	
+
 	testCases := []struct {
 		name         string
 		dataShards   int
@@ -158,12 +159,12 @@ func TestFileService_UploadDownload_DifferentShardConfigurations(t *testing.T) {
 				t.Fatalf("Failed to create temp file: %v", err)
 			}
 			defer os.Remove(tempFile.Name())
-			
+
 			err = fileService.DownloadFile(context.Background(), key, tempFile, true, false, true)
 			if err != nil {
 				t.Fatalf("DownloadFile failed: %v", err)
 			}
-			
+
 			tempFile.Seek(0, 0)
 			downloadedData, err := io.ReadAll(tempFile)
 			tempFile.Close()
@@ -194,10 +195,10 @@ func TestFileService_ConcurrentOperations(t *testing.T) {
 
 	numFiles := 5
 	keys := make([]string, numFiles)
-	
+
 	for i := 0; i < numFiles; i++ {
 		keys[i] = fmt.Sprintf("integration-test/concurrent-test-%d.bin", i)
-		
+
 		err = fileService.UploadFile(context.Background(), keys[i], bytes.NewReader(originalData), true, 4, 2, 3, 0, "none")
 		if err != nil {
 			t.Fatalf("UploadFile %d failed: %v", i, err)
@@ -210,12 +211,12 @@ func TestFileService_ConcurrentOperations(t *testing.T) {
 			t.Fatalf("Failed to create temp file: %v", err)
 		}
 		defer os.Remove(tempFile.Name())
-		
+
 		err = fileService.DownloadFile(context.Background(), key, tempFile, true, false, true)
 		if err != nil {
 			t.Fatalf("DownloadFile %d failed: %v", i, err)
 		}
-		
+
 		tempFile.Seek(0, 0)
 		downloadedData, err := io.ReadAll(tempFile)
 		tempFile.Close()
@@ -236,7 +237,7 @@ func TestFileService_ConcurrentOperations(t *testing.T) {
 
 func TestFileService_EmptyFile(t *testing.T) {
 	fileService := setupFileService(t)
-	
+
 	originalData := []byte{}
 	key := "integration-test/empty-file.bin"
 
@@ -248,7 +249,7 @@ func TestFileService_EmptyFile(t *testing.T) {
 
 func TestFileService_AutoDetectFilename(t *testing.T) {
 	fileService := setupFileService(t)
-	
+
 	// Create test data
 	originalData := make([]byte, 1024)
 	_, err := rand.Read(originalData)
@@ -256,41 +257,41 @@ func TestFileService_AutoDetectFilename(t *testing.T) {
 		t.Fatalf("Failed to generate test data: %v", err)
 	}
 	originalHash := sha256.Sum256(originalData)
-	
+
 	// Test with source filename "test-file.txt" - should auto-detect to "test-file.txt" in bucket root
 	sourceFilename := "test-file.txt"
 	expectedKey := filepath.Base(sourceFilename) // This simulates CLI auto-detection logic
-	
+
 	// Upload with auto-detected filename (simulating CLI behavior)
 	err = fileService.UploadFile(context.Background(), expectedKey, bytes.NewReader(originalData), true, 4, 2, 3, 0, "none")
 	if err != nil {
 		t.Fatalf("UploadFile failed: %v", err)
 	}
-	
+
 	// Download using the expected key
 	tempFile, err := os.CreateTemp("", "test_*.tmp")
 	if err != nil {
 		t.Fatalf("Failed to create temp file: %v", err)
 	}
 	defer os.Remove(tempFile.Name())
-	
+
 	err = fileService.DownloadFile(context.Background(), expectedKey, tempFile, true, false, true)
 	if err != nil {
 		t.Fatalf("DownloadFile failed: %v", err)
 	}
-	
+
 	tempFile.Seek(0, 0)
 	downloadedData, err := io.ReadAll(tempFile)
 	tempFile.Close()
 	if err != nil {
 		t.Fatalf("Failed to read temp file: %v", err)
 	}
-	
+
 	downloadedHash := sha256.Sum256(downloadedData)
 	if originalHash != downloadedHash {
 		t.Errorf("Data integrity check failed: original hash %x != downloaded hash %x", originalHash, downloadedHash)
 	}
-	
+
 	// Cleanup
 	err = fileService.DeleteFile(context.Background(), expectedKey)
 	if err != nil {
