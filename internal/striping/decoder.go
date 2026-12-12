@@ -1,11 +1,12 @@
 package striping
 
 import (
+	"errors"
 	"fmt"
 	"io"
 
 	"github.com/klauspost/reedsolomon"
-	"github.com/zzenonn/zstore/internal/errors"
+	zerrors "github.com/zzenonn/zstore/internal/errors"
 )
 
 // Decoder reconstructs a segment's bytes from its shard streams, stripe by
@@ -37,13 +38,23 @@ func NewDecoder(dataShards, parityShards, blockSize int) (*Decoder, error) {
 //
 // For each stripe, DecodeSegment reads from the data_shards sources
 // currently assigned to that stripe's data slots (initially sources
-// 0..data_shards-1). A source error retires that source for the rest of the
-// segment and pulls in the next unused source (random access, by block
-// index) to fill its slot. If the unused sources are exhausted and a slot
-// still has no data, the stripe - and therefore the segment - is
-// unrecoverable: DecodeSegment returns an error wrapping
-// errors.ErrStripeUnrecoverable naming the stripe index (the caller, which
-// knows the segment index, should wrap this further).
+// 0..data_shards-1). A source error is treated one of two ways:
+//
+//   - zerrors.ErrBlockChecksum (a shard that is readable but whose block at
+//     this stripe is corrupt) is an erasure in this stripe only: a spare
+//     source fills in for just this stripe, and the next stripe tries the
+//     same source again at its own slot - a shard with one bad block
+//     elsewhere is otherwise still fully used.
+//   - Any other error (the shard itself is unreachable, or its header or
+//     size is wrong) retires that source for the rest of the segment and
+//     permanently hands its slot the next source from the unused pool (the
+//     parity shards and any further spares), never retrying a source that
+//     has already failed this way.
+//
+// If the unused pool is exhausted and a slot still has no data, the stripe -
+// and therefore the segment - is unrecoverable: DecodeSegment returns an
+// error wrapping zerrors.ErrStripeUnrecoverable naming the stripe index (the
+// caller, which knows the segment index, should wrap this further).
 func (d *Decoder) DecodeSegment(srcs []BlockSource, dst io.Writer, length int64) error {
 	total := d.dataShards + d.parityShards
 	if len(srcs) != total {
@@ -61,12 +72,13 @@ func (d *Decoder) DecodeSegment(srcs []BlockSource, dst io.Writer, length int64)
 		backing[i] = make([]byte, d.blockSize)
 	}
 	shards := make([][]byte, total)
+	used := make([]bool, total)
 
 	// assigned[k] is the source index currently backing data slot k.
-	// Initially slot k reads from source k. On failure the slot is handed
-	// the next source from the unused pool (the sources beyond
-	// data_shards, i.e. the parity shards and any further spares), never
-	// retrying a source that has already failed.
+	// Initially slot k reads from source k. A permanent failure (see
+	// above) hands the slot the next source from the unused pool (the
+	// sources beyond data_shards), never retrying a source that has
+	// already failed that way.
 	assigned := make([]int, d.dataShards)
 	for k := range assigned {
 		assigned[k] = k
@@ -89,27 +101,67 @@ func (d *Decoder) DecodeSegment(srcs []BlockSource, dst io.Writer, length int64)
 		for i := range shards {
 			shards[i] = nil
 		}
-
+		for i := range used {
+			used[i] = false
+		}
 		present := 0
+		// transientNext is a stripe-local cursor into pool, for one-off
+		// checksum-only misses: unlike poolNext, it never advances the
+		// persistent pool state, so a spare borrowed for one stripe is
+		// available again on the next.
+		transientNext := poolNext
+
 		for k := 0; k < d.dataShards; k++ {
-			for {
-				srcIdx := assigned[k]
-				buf := backing[srcIdx]
-				if err := srcs[srcIdx].ReadBlock(idx, buf); err == nil {
-					shards[srcIdx] = buf
+			srcIdx := assigned[k]
+			used[srcIdx] = true
+			buf := backing[srcIdx]
+			err := srcs[srcIdx].ReadBlock(idx, buf)
+			if err == nil {
+				shards[srcIdx] = buf
+				present++
+				continue
+			}
+
+			if errors.Is(err, zerrors.ErrBlockChecksum) {
+				for transientNext < len(pool) {
+					spareIdx := pool[transientNext]
+					transientNext++
+					if used[spareIdx] {
+						continue
+					}
+					used[spareIdx] = true
+					spareBuf := backing[spareIdx]
+					if err2 := srcs[spareIdx].ReadBlock(idx, spareBuf); err2 == nil {
+						shards[spareIdx] = spareBuf
+						present++
+					}
+					break
+				}
+				continue
+			}
+
+			for poolNext < len(pool) {
+				spareIdx := pool[poolNext]
+				poolNext++
+				if transientNext < poolNext {
+					transientNext = poolNext
+				}
+				if used[spareIdx] {
+					continue
+				}
+				assigned[k] = spareIdx
+				used[spareIdx] = true
+				spareBuf := backing[spareIdx]
+				if err2 := srcs[spareIdx].ReadBlock(idx, spareBuf); err2 == nil {
+					shards[spareIdx] = spareBuf
 					present++
 					break
 				}
-				if poolNext >= len(pool) {
-					break
-				}
-				assigned[k] = pool[poolNext]
-				poolNext++
 			}
 		}
 
 		if present < d.dataShards {
-			return fmt.Errorf("stripe %d: only %d of %d data blocks available: %w", idx, present, d.dataShards, errors.ErrStripeUnrecoverable)
+			return fmt.Errorf("stripe %d: only %d of %d data blocks available: %w", idx, present, d.dataShards, zerrors.ErrStripeUnrecoverable)
 		}
 
 		if err := d.rs.ReconstructData(shards); err != nil {

@@ -11,10 +11,10 @@
 //   - Stripe: one Reed-Solomon codeword, made of one block from every shard.
 //   - Block: a fixed-size piece of one shard's stream, identified by index.
 //   - BlockWriter / BlockSource: the consumer-defined seam to the shard
-//     streams. They are defined here (the shared contract with issue #16's
+//     streams. They are defined here (the shared contract with the
 //     shardobjectformat package) and this package does no I/O of its own;
-//     callers provide the writers/sources, typically backed by storage
-//     streams or (until #16 lands) a plain unframed stream.
+//     callers provide the writers/sources, backed by shardobjectformat's
+//     framed shard object streams.
 //
 // The package depends only on the standard library and
 // github.com/klauspost/reedsolomon.
