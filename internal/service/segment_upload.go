@@ -83,6 +83,7 @@ func (s *FileService) UploadFileV2(ctx context.Context, key string, f *os.File, 
 	if err != nil {
 		return err
 	}
+	s.applyUploadTuning()
 
 	enc, err := striping.NewEncoder(p.DataShards, p.ParityShards, int(p.BlockSize))
 	if err != nil {
@@ -224,6 +225,33 @@ func (s *FileService) bucketSnapshot() ([]domain.BucketRef, error) {
 		refs = append(refs, domain.BucketRef{StorageType: repo.GetStorageType(), BucketName: name})
 	}
 	return refs, nil
+}
+
+// applyUploadTuning tunes every registered S3 bucket's multipart upload
+// part size and concurrency down to objectstore.DefaultUploadPartSize/
+// DefaultUploadConcurrency before a version-2 upload starts.
+//
+// Repositories are shared, long-lived objects (see NewS3ObjectRepository),
+// so mutating their tuning is only safe because the CLI runs one command
+// per process and this happens once, before any segment work begins - a
+// hypothetical caller running multiple concurrent UploadFileV2/DownloadFile
+// calls against the same FileService would need its own synchronization.
+//
+// Without this, the AWS SDK's own defaults (5 MiB parts, concurrency 5)
+// mean each of the data_shards+parity_shards uploaders can buffer up to
+// 25 MiB; measured on a 1 GiB/4+2 upload, that alone accounted for most of
+// a ~270 MB peak RSS. With concurrency 1 (5 MiB floor, S3's multipart
+// minimum, can't go lower), the same shards cost 5 MiB each.
+func (s *FileService) applyUploadTuning() {
+	for _, name := range s.sortedBucketNames() {
+		repo, err := s.placer.GetRepositoryForBucket(name)
+		if err != nil {
+			continue
+		}
+		if s3repo, ok := repo.(*objectstore.S3ObjectRepository); ok {
+			s3repo.SetUploadTuning(objectstore.DefaultUploadPartSize, objectstore.DefaultUploadConcurrency)
+		}
+	}
 }
 
 func (s *FileService) sortedBucketNames() []string {
