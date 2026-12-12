@@ -55,6 +55,26 @@ func setupTestServices(b *testing.B) (*service.FileService, *service.RawFileServ
 	return fileService, rawFileService, cfg
 }
 
+// benchmarkUploadParams is the fixed upload shape every erasure-coded
+// benchmark below uses.
+func benchmarkUploadParams() service.UploadV2Params {
+	return service.UploadV2Params{DataShards: 4, ParityShards: 2, BlockSize: 1 << 20}
+}
+
+// benchmarkSrcFile writes data to a fresh temp file and returns it open
+// for reading from the start, since UploadFileV2 takes a *os.File.
+func benchmarkSrcFile(b *testing.B, data []byte) *os.File {
+	b.Helper()
+	f, err := os.CreateTemp("", "benchmark-src-*.tmp")
+	if err != nil {
+		b.Fatalf("create temp file: %v", err)
+	}
+	if _, err := f.Write(data); err != nil {
+		b.Fatalf("write temp file: %v", err)
+	}
+	return f
+}
+
 func BenchmarkFileService_ErasureCoded_UploadFile(b *testing.B) {
 	fileService, _, _ := setupTestServices(b)
 
@@ -83,11 +103,13 @@ func BenchmarkFileService_ErasureCoded_UploadFile(b *testing.B) {
 
 			for i := 0; i < b.N; i++ {
 				key := "benchmark/test-file"
-				reader := bytes.NewReader(data)
+				src := benchmarkSrcFile(b, data)
 
-				err := fileService.UploadFile(context.Background(), key, reader, true, 4, 2, 3, 0, "none")
+				err := fileService.UploadFileV2(context.Background(), key, src, benchmarkUploadParams())
+				src.Close()
+				os.Remove(src.Name())
 				if err != nil {
-					b.Fatalf("UploadFile failed: %v", err)
+					b.Fatalf("UploadFileV2 failed: %v", err)
 				}
 
 				fileService.DeleteFile(context.Background(), key)
@@ -119,7 +141,10 @@ func BenchmarkFileService_ErasureCoded_DownloadFile(b *testing.B) {
 			rand.Read(data)
 			key := "benchmark/download-test-file"
 
-			err := fileService.UploadFile(context.Background(), key, bytes.NewReader(data), true, 4, 2, 3, 0, "none")
+			src := benchmarkSrcFile(b, data)
+			err := fileService.UploadFileV2(context.Background(), key, src, benchmarkUploadParams())
+			src.Close()
+			os.Remove(src.Name())
 			if err != nil {
 				b.Fatalf("Setup failed: %v", err)
 			}
@@ -129,14 +154,8 @@ func BenchmarkFileService_ErasureCoded_DownloadFile(b *testing.B) {
 			b.SetBytes(int64(size.size))
 
 			for i := 0; i < b.N; i++ {
-				tempFile, err := os.CreateTemp("", "benchmark_*.tmp")
-				if err != nil {
-					b.Fatalf("Failed to create temp file: %v", err)
-				}
-				err = fileService.DownloadFile(context.Background(), key, tempFile, true, false, true)
-				tempFile.Close()
-				os.Remove(tempFile.Name())
-				if err != nil {
+				var out bytes.Buffer
+				if err := fileService.DownloadFile(context.Background(), key, &out); err != nil {
 					b.Fatalf("DownloadFile failed: %v", err)
 				}
 			}
@@ -269,36 +288,6 @@ func BenchmarkRawFileService_CrossProvider_Comparison(b *testing.B) {
 				}
 
 				rawFileService.DeleteFromRepository(context.Background(), bucketConfig.BucketName, key, objectstore.RepositoryType(bucketConfig.Platform), bucketConfig.Region)
-			}
-		})
-	}
-}
-
-func BenchmarkFileService_ErasureCoded_ConcurrencyComparison(b *testing.B) {
-	fileService, _, _ := setupTestServices(b)
-
-	concurrencyLevels := []int{1, 2, 3, 5}
-	data := make([]byte, 1024*1024)
-	rand.Read(data)
-
-	for _, concurrency := range concurrencyLevels {
-		b.Run(fmt.Sprintf("ErasureCoded_Concurrency_%d", concurrency), func(b *testing.B) {
-			fileService.SetConcurrency(concurrency)
-
-			b.ResetTimer()
-			b.ReportAllocs()
-			b.SetBytes(int64(len(data)))
-
-			for i := 0; i < b.N; i++ {
-				key := "benchmark/concurrency-test"
-				reader := bytes.NewReader(data)
-
-				err := fileService.UploadFile(context.Background(), key, reader, true, 4, 2, concurrency, 0, "none")
-				if err != nil {
-					b.Fatalf("UploadFile failed: %v", err)
-				}
-
-				fileService.DeleteFile(context.Background(), key)
 			}
 		})
 	}

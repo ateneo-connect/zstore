@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -55,6 +54,35 @@ func setupFileService(t *testing.T) *service.FileService {
 	return service.NewFileService(placer, &metadataRepository, placement.RoundRobinStrategy)
 }
 
+// uploadParams returns the fixed upload shape every test in this file
+// uses, varying only data/parity shard counts where a test case cares.
+func uploadParams(dataShards, parityShards int) service.UploadV2Params {
+	return service.UploadV2Params{
+		DataShards:   dataShards,
+		ParityShards: parityShards,
+		BlockSize:    1 << 20,
+	}
+}
+
+// writeTempFile writes data to a fresh temp file and returns it open for
+// reading from the start, since UploadFileV2 takes a *os.File (it needs
+// Stat and SectionReader, not just an io.Reader).
+func writeTempFile(t *testing.T, data []byte) *os.File {
+	t.Helper()
+	f, err := os.CreateTemp("", "integration-src-*.tmp")
+	if err != nil {
+		t.Fatalf("create temp file: %v", err)
+	}
+	t.Cleanup(func() { os.Remove(f.Name()) })
+	if _, err := f.Write(data); err != nil {
+		t.Fatalf("write temp file: %v", err)
+	}
+	if _, err := f.Seek(0, 0); err != nil {
+		t.Fatalf("seek temp file: %v", err)
+	}
+	return f
+}
+
 func TestFileService_UploadDownloadDelete_Integration(t *testing.T) {
 	fileService := setupFileService(t)
 
@@ -78,35 +106,23 @@ func TestFileService_UploadDownloadDelete_Integration(t *testing.T) {
 			originalHash := sha256.Sum256(originalData)
 			key := "integration-test/test-file.bin"
 
-			err = fileService.UploadFile(context.Background(), key, bytes.NewReader(originalData), true, 4, 2, 3, 0, "none")
+			err = fileService.UploadFileV2(context.Background(), key, writeTempFile(t, originalData), uploadParams(4, 2))
 			if err != nil {
-				t.Fatalf("UploadFile failed: %v", err)
+				t.Fatalf("UploadFileV2 failed: %v", err)
 			}
 
-			tempFile, err := os.CreateTemp("", "test_*.tmp")
-			if err != nil {
-				t.Fatalf("Failed to create temp file: %v", err)
-			}
-			defer os.Remove(tempFile.Name())
-
-			err = fileService.DownloadFile(context.Background(), key, tempFile, true, false, true)
-			if err != nil {
+			var out bytes.Buffer
+			if err := fileService.DownloadFile(context.Background(), key, &out); err != nil {
 				t.Fatalf("DownloadFile failed: %v", err)
 			}
 
-			tempFile.Seek(0, 0)
-			downloadedData, err := io.ReadAll(tempFile)
-			tempFile.Close()
-			if err != nil {
-				t.Fatalf("Failed to read temp file: %v", err)
-			}
-			downloadedHash := sha256.Sum256(downloadedData)
+			downloadedHash := sha256.Sum256(out.Bytes())
 			if originalHash != downloadedHash {
 				t.Errorf("Data integrity check failed: original hash %x != downloaded hash %x", originalHash, downloadedHash)
 			}
 
-			if len(originalData) != len(downloadedData) {
-				t.Errorf("Size mismatch: original %d != downloaded %d", len(originalData), len(downloadedData))
+			if len(originalData) != out.Len() {
+				t.Errorf("Size mismatch: original %d != downloaded %d", len(originalData), out.Len())
 			}
 
 			err = fileService.DeleteFile(context.Background(), key)
@@ -114,10 +130,8 @@ func TestFileService_UploadDownloadDelete_Integration(t *testing.T) {
 				t.Fatalf("DeleteFile failed: %v", err)
 			}
 
-			tempFile2, _ := os.CreateTemp("", "test2_*.tmp")
-			defer os.Remove(tempFile2.Name())
-			err = fileService.DownloadFile(context.Background(), key, tempFile2, true, false, true)
-			tempFile2.Close()
+			var out2 bytes.Buffer
+			err = fileService.DownloadFile(context.Background(), key, &out2)
 			if err == nil {
 				t.Error("Expected download to fail after deletion, but it succeeded")
 			}
@@ -149,30 +163,17 @@ func TestFileService_UploadDownload_DifferentShardConfigurations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			key := "integration-test/shard-config-test.bin"
 
-			err = fileService.UploadFile(context.Background(), key, bytes.NewReader(originalData), true, tc.dataShards, tc.parityShards, 3, 0, "none")
+			err = fileService.UploadFileV2(context.Background(), key, writeTempFile(t, originalData), uploadParams(tc.dataShards, tc.parityShards))
 			if err != nil {
-				t.Fatalf("UploadFile failed: %v", err)
+				t.Fatalf("UploadFileV2 failed: %v", err)
 			}
 
-			tempFile, err := os.CreateTemp("", "test_*.tmp")
-			if err != nil {
-				t.Fatalf("Failed to create temp file: %v", err)
-			}
-			defer os.Remove(tempFile.Name())
-
-			err = fileService.DownloadFile(context.Background(), key, tempFile, true, false, true)
-			if err != nil {
+			var out bytes.Buffer
+			if err := fileService.DownloadFile(context.Background(), key, &out); err != nil {
 				t.Fatalf("DownloadFile failed: %v", err)
 			}
 
-			tempFile.Seek(0, 0)
-			downloadedData, err := io.ReadAll(tempFile)
-			tempFile.Close()
-			if err != nil {
-				t.Fatalf("Failed to read temp file: %v", err)
-			}
-
-			downloadedHash := sha256.Sum256(downloadedData)
+			downloadedHash := sha256.Sum256(out.Bytes())
 			if originalHash != downloadedHash {
 				t.Errorf("Data integrity check failed for %s", tc.name)
 			}
@@ -182,9 +183,8 @@ func TestFileService_UploadDownload_DifferentShardConfigurations(t *testing.T) {
 	}
 }
 
-func TestFileService_ConcurrentOperations(t *testing.T) {
+func TestFileService_ConcurrentUploads(t *testing.T) {
 	fileService := setupFileService(t)
-	fileService.SetConcurrency(3)
 
 	originalData := make([]byte, 50*1024)
 	_, err := rand.Read(originalData)
@@ -199,32 +199,19 @@ func TestFileService_ConcurrentOperations(t *testing.T) {
 	for i := 0; i < numFiles; i++ {
 		keys[i] = fmt.Sprintf("integration-test/concurrent-test-%d.bin", i)
 
-		err = fileService.UploadFile(context.Background(), keys[i], bytes.NewReader(originalData), true, 4, 2, 3, 0, "none")
+		err = fileService.UploadFileV2(context.Background(), keys[i], writeTempFile(t, originalData), uploadParams(4, 2))
 		if err != nil {
-			t.Fatalf("UploadFile %d failed: %v", i, err)
+			t.Fatalf("UploadFileV2 %d failed: %v", i, err)
 		}
 	}
 
 	for i, key := range keys {
-		tempFile, err := os.CreateTemp("", "test_*.tmp")
-		if err != nil {
-			t.Fatalf("Failed to create temp file: %v", err)
-		}
-		defer os.Remove(tempFile.Name())
-
-		err = fileService.DownloadFile(context.Background(), key, tempFile, true, false, true)
-		if err != nil {
+		var out bytes.Buffer
+		if err := fileService.DownloadFile(context.Background(), key, &out); err != nil {
 			t.Fatalf("DownloadFile %d failed: %v", i, err)
 		}
 
-		tempFile.Seek(0, 0)
-		downloadedData, err := io.ReadAll(tempFile)
-		tempFile.Close()
-		if err != nil {
-			t.Fatalf("Failed to read temp file: %v", err)
-		}
-
-		downloadedHash := sha256.Sum256(downloadedData)
+		downloadedHash := sha256.Sum256(out.Bytes())
 		if originalHash != downloadedHash {
 			t.Errorf("Data integrity check failed for file %d", i)
 		}
@@ -238,12 +225,11 @@ func TestFileService_ConcurrentOperations(t *testing.T) {
 func TestFileService_EmptyFile(t *testing.T) {
 	fileService := setupFileService(t)
 
-	originalData := []byte{}
 	key := "integration-test/empty-file.bin"
 
-	err := fileService.UploadFile(context.Background(), key, bytes.NewReader(originalData), true, 4, 2, 3, 0, "none")
+	err := fileService.UploadFileV2(context.Background(), key, writeTempFile(t, nil), uploadParams(4, 2))
 	if err == nil {
-		t.Error("Expected UploadFile to fail for empty file, but it succeeded")
+		t.Error("Expected UploadFileV2 to fail for empty file, but it succeeded")
 	}
 }
 
@@ -263,31 +249,18 @@ func TestFileService_AutoDetectFilename(t *testing.T) {
 	expectedKey := filepath.Base(sourceFilename) // This simulates CLI auto-detection logic
 
 	// Upload with auto-detected filename (simulating CLI behavior)
-	err = fileService.UploadFile(context.Background(), expectedKey, bytes.NewReader(originalData), true, 4, 2, 3, 0, "none")
+	err = fileService.UploadFileV2(context.Background(), expectedKey, writeTempFile(t, originalData), uploadParams(4, 2))
 	if err != nil {
-		t.Fatalf("UploadFile failed: %v", err)
+		t.Fatalf("UploadFileV2 failed: %v", err)
 	}
 
 	// Download using the expected key
-	tempFile, err := os.CreateTemp("", "test_*.tmp")
-	if err != nil {
-		t.Fatalf("Failed to create temp file: %v", err)
-	}
-	defer os.Remove(tempFile.Name())
-
-	err = fileService.DownloadFile(context.Background(), expectedKey, tempFile, true, false, true)
-	if err != nil {
+	var out bytes.Buffer
+	if err := fileService.DownloadFile(context.Background(), expectedKey, &out); err != nil {
 		t.Fatalf("DownloadFile failed: %v", err)
 	}
 
-	tempFile.Seek(0, 0)
-	downloadedData, err := io.ReadAll(tempFile)
-	tempFile.Close()
-	if err != nil {
-		t.Fatalf("Failed to read temp file: %v", err)
-	}
-
-	downloadedHash := sha256.Sum256(downloadedData)
+	downloadedHash := sha256.Sum256(out.Bytes())
 	if originalHash != downloadedHash {
 		t.Errorf("Data integrity check failed: original hash %x != downloaded hash %x", originalHash, downloadedHash)
 	}
