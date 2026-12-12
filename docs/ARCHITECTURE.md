@@ -76,6 +76,10 @@ Migration definitions. Each migration implements the `Migration` interface (`Up`
 
 Storage backend implementations. Defines the `ObjectRepository` interface (`Upload`, `Download`, `Delete`, `DeletePrefix`, `GetBucketName`, `GetStorageType`). Contains `S3ObjectRepository` (uses AWS S3 Manager for multipart uploads/downloads) and `GCSObjectRepository` (uses Google Cloud Storage client). Also contains `ObjectRepositoryFactory` which creates the appropriate repository based on provider type, with S3 client caching by region.
 
+### `internal/shardobjectformat/`
+
+The on-disk byte format of one shard object: a 32-byte header (magic, version, shard/segment/upload identity, header CRC) followed by a sequence of `[crc32c][block]` frames. `Writer` frames a shard's blocks onto an `io.Writer`; `Reader` serves blocks back from a ranged-read `Opener`, validating the header once and reusing one open stream for sequential access or a single ranged read for an out-of-order block (a spare shard filling in for a missing one). It does no I/O of its own — storage of the bytes is `objectstore`'s job — and is standard library only: it implements the shared `BlockWriter`/`BlockSource` contract (defined in `internal/striping`) structurally, without importing `striping`, Reed-Solomon or any storage SDK. See [DATA_MODEL.md](DATA_MODEL.md#shard-object-format-version-2) for the byte layout.
+
 ### `internal/service/`
 
 Business logic layer. Three files:
