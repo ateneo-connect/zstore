@@ -133,6 +133,11 @@ func (s *FileService) UploadFileV2(ctx context.Context, key string, f *os.File, 
 
 			select {
 			case <-uploadCtx.Done():
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = uploadCtx.Err()
+				}
+				mu.Unlock()
 				return
 			default:
 			}

@@ -118,6 +118,11 @@ func (s *FileService) downloadSegmentsToWriterAt(ctx context.Context, dest io.Wr
 
 			select {
 			case <-cancelCtx.Done():
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = cancelCtx.Err()
+				}
+				mu.Unlock()
 				return
 			default:
 			}
