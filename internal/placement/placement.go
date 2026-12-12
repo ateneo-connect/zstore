@@ -15,12 +15,12 @@
 // backends and provides a unified interface for shard distribution.
 //
 // Usage Flow:
-// 1. Configuration creates placement system with multiple buckets
-// 2. FileService uses Placer.ComputePlacement to place shards across buckets during upload
-// 3. During download and delete, FileService resolves the object's own stored
-//    strategy and bucket list, then calls GetRepositoryForBucket with the
-//    result
-// 4. Round-robin ensures even distribution: shard 0 → bucket A, shard 1 → bucket B, etc.
+//  1. Configuration creates placement system with multiple buckets
+//  2. FileService uses Placer.ComputePlacement to place shards across buckets during upload
+//  3. During download and delete, FileService resolves the object's own stored
+//     strategy and bucket list, then calls GetRepositoryForBucket with the
+//     result
+//  4. Round-robin ensures even distribution: shard 0 → bucket A, shard 1 → bucket B, etc.
 //
 // Example:
 //
