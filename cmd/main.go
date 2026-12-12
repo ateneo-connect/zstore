@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
+	_ "net/http/pprof" // registered on http.DefaultServeMux; served only if maybeStartPprof starts a listener
 	"os"
 
 	"cloud.google.com/go/storage"
@@ -17,6 +19,23 @@ import (
 	"github.com/zzenonn/zstore/internal/repository/objectstore"
 	"github.com/zzenonn/zstore/internal/service"
 )
+
+// maybeStartPprof starts the net/http/pprof debug server only when
+// ZSTORE_PPROF_ADDR is set, for profiling a specific run (for example
+// "go tool pprof http://$ZSTORE_PPROF_ADDR/debug/pprof/heap"). No server
+// runs by default.
+func maybeStartPprof() {
+	addr := os.Getenv("ZSTORE_PPROF_ADDR")
+	if addr == "" {
+		return
+	}
+	go func() {
+		log.Warnf("ZSTORE_PPROF_ADDR set: pprof debug server listening on %s", addr)
+		if err := http.ListenAndServe(addr, nil); err != nil {
+			log.Warnf("pprof server error: %v", err)
+		}
+	}()
+}
 
 var (
 	cfg            *config.Config
@@ -191,6 +210,7 @@ func addCommands() {
 }
 
 func main() {
+	maybeStartPprof()
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Println(err)
 		os.Exit(1)
