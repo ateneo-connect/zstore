@@ -99,7 +99,9 @@ func setupViper(configPath string, rootCmd *cobra.Command) error {
 	// Bind each flag to the exact underscored key the config reads above,
 	// rather than viper.BindPFlags, which would key it by the flag's own
 	// hyphenated name - a key config.go never looks up, so the flag would
-	// be silently ignored.
+	// be silently ignored. A caller that doesn't register one of these
+	// flags on rootCmd (as some tests don't) just doesn't get that
+	// binding, the same way viper.BindPFlags would have skipped it.
 	flags := rootCmd.PersistentFlags()
 	flagBindings := map[string]string{
 		"log_level":          "log-level",
@@ -107,7 +109,11 @@ func setupViper(configPath string, rootCmd *cobra.Command) error {
 		"placement_strategy": "placement-strategy",
 	}
 	for configKey, flagName := range flagBindings {
-		if err := viper.BindPFlag(configKey, flags.Lookup(flagName)); err != nil {
+		flag := flags.Lookup(flagName)
+		if flag == nil {
+			continue
+		}
+		if err := viper.BindPFlag(configKey, flag); err != nil {
 			return fmt.Errorf("failed to bind flag %q: %w", flagName, err)
 		}
 	}
