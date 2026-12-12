@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"fmt"
 	"os"
+	"time"
 
 	"cloud.google.com/go/storage"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -12,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"github.com/zzenonn/zstore/internal/errors"
+	"github.com/zzenonn/zstore/internal/placement"
 )
 
 // BucketConfig represents a storage bucket configuration
@@ -29,18 +31,33 @@ type Config struct {
 	// AwsConfig: AWS SDK configuration for DynamoDB
 	AwsConfig aws.Config
 	// DynamoDBRegion: AWS region for DynamoDB table
-	DynamoDBRegion  string `yaml:"dynamodb_region"`
+	DynamoDBRegion string `yaml:"dynamodb_region"`
 	// GcsClient: Google Cloud SDK uses individual service clients that
 	// handle their own configuration internally via environment variables,
 	// service account files, or metadata service. No shared config needed.
-	GcsClient       *storage.Client
-	DynamoDBTable   string                  `yaml:"dynamodb_table"`
-	Buckets         map[string]BucketConfig `yaml:"buckets"`
+	GcsClient     *storage.Client
+	DynamoDBTable string                  `yaml:"dynamodb_table"`
+	Buckets       map[string]BucketConfig `yaml:"buckets"`
 	// UploadPartSize and UploadConcurrency tune the S3 multipart uploader
 	// used by the version-2 streaming upload path (see
 	// internal/repository/objectstore.S3ObjectRepository.SetUploadTuning).
 	UploadPartSize    int64 `yaml:"upload_part_size"`
 	UploadConcurrency int   `yaml:"upload_concurrency"`
+	// PlacementStrategy selects the placement algorithm (see
+	// internal/placement.Strategies) new version-2 uploads use.
+	PlacementStrategy string `yaml:"placement_strategy"`
+	// ShardRetryAttempts is the maximum number of attempts (the first try
+	// plus retries) for one shard's upload before the version-2 upload
+	// path fails it.
+	ShardRetryAttempts int `yaml:"shard_retry_attempts"`
+	// CleanupTimeout bounds how long the version-2 upload path's
+	// asynchronous best-effort cleanup (after a failed upload) is allowed
+	// to run, and how long the CLI waits for it before exiting.
+	CleanupTimeout time.Duration `yaml:"cleanup_timeout"`
+	// BucketFailureLimit is how many read failures from one bucket a
+	// single version-2 download tolerates before treating it as down for
+	// the rest of that download.
+	BucketFailureLimit int `yaml:"bucket_failure_limit"`
 }
 
 // LoadConfig loads configuration from config.yaml, environment variables, or CLI flags
@@ -48,14 +65,14 @@ type Config struct {
 func LoadConfig(configPath string, rootCmd *cobra.Command) (*Config, error) {
 	// Enable automatic environment variable reading first
 	viper.AutomaticEnv()
-	
+
 	// Check for ZSTORE_CONFIG_PATH environment variable if no config path provided
 	if configPath == "" {
 		if envPath := viper.GetString("ZSTORE_CONFIG_PATH"); envPath != "" {
 			configPath = envPath
 		}
 	}
-	
+
 	if err := setupViper(configPath, rootCmd); err != nil {
 		return nil, err
 	}
@@ -81,15 +98,32 @@ func LoadConfig(configPath string, rootCmd *cobra.Command) (*Config, error) {
 		uploadConcurrency = 1
 	}
 
+	shardRetryAttempts := viper.GetInt("shard_retry_attempts")
+	if shardRetryAttempts < 1 {
+		shardRetryAttempts = 1
+	}
+	bucketFailureLimit := viper.GetInt("bucket_failure_limit")
+	if bucketFailureLimit < 1 {
+		bucketFailureLimit = 1
+	}
+	cleanupTimeout, err := time.ParseDuration(viper.GetString("cleanup_timeout"))
+	if err != nil || cleanupTimeout <= 0 {
+		cleanupTimeout = 60 * time.Second
+	}
+
 	return &Config{
-		LogLevel:          viper.GetString("log_level"),
-		AwsConfig:         awsConfig,
-		DynamoDBRegion:    dynamoDBRegion,
-		GcsClient:         gcsClient,
-		DynamoDBTable:     viper.GetString("dynamodb_table"),
-		Buckets:           buckets,
-		UploadPartSize:    uploadPartSize,
-		UploadConcurrency: uploadConcurrency,
+		LogLevel:           viper.GetString("log_level"),
+		AwsConfig:          awsConfig,
+		DynamoDBRegion:     dynamoDBRegion,
+		GcsClient:          gcsClient,
+		DynamoDBTable:      viper.GetString("dynamodb_table"),
+		Buckets:            buckets,
+		UploadPartSize:     uploadPartSize,
+		UploadConcurrency:  uploadConcurrency,
+		PlacementStrategy:  viper.GetString("placement_strategy"),
+		ShardRetryAttempts: shardRetryAttempts,
+		CleanupTimeout:     cleanupTimeout,
+		BucketFailureLimit: bucketFailureLimit,
 	}, nil
 }
 
@@ -136,6 +170,10 @@ func setDefaults() {
 	// --parallel-segments default (see feedback-striping-1.md item 3 and
 	// the final report for the full 1/2/3/5 matrix).
 	viper.SetDefault("upload_concurrency", 3)
+	viper.SetDefault("placement_strategy", placement.RoundRobinStrategy)
+	viper.SetDefault("shard_retry_attempts", 3)
+	viper.SetDefault("cleanup_timeout", "60s")
+	viper.SetDefault("bucket_failure_limit", 3)
 }
 
 // loadAWSConfig loads AWS SDK configuration for DynamoDB with explicit region handling
@@ -145,7 +183,7 @@ func loadAWSConfig() (aws.Config, string, error) {
 	// 2. Environment: AWS_REGION
 	// 3. Environment: AWS_DEFAULT_REGION
 	// 4. Error if none found
-	
+
 	region := viper.GetString("dynamodb_region")
 	if region == "" {
 		region = os.Getenv("AWS_REGION")
@@ -156,7 +194,7 @@ func loadAWSConfig() (aws.Config, string, error) {
 	if region == "" {
 		return aws.Config{}, "", errors.ErrAWSRegionNotConfigured
 	}
-	
+
 	cfg, err := awsconfig.LoadDefaultConfig(
 		context.Background(),
 		awsconfig.WithRegion(region),

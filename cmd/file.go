@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/zzenonn/zstore/internal/config"
@@ -162,6 +163,13 @@ var uploadCmd = &cobra.Command{
 		}
 		parallelSegments, _ := cmd.Flags().GetInt("parallel-segments")
 		fileService.SetParallelSegments(parallelSegments)
+		shardRetryAttempts, _ := cmd.Flags().GetInt("shard-retry-attempts")
+		cleanupTimeoutStr, _ := cmd.Flags().GetString("cleanup-timeout")
+		cleanupTimeout, err := time.ParseDuration(cleanupTimeoutStr)
+		if err != nil {
+			fmt.Printf("Error parsing cleanup timeout: %v\n", err)
+			return
+		}
 
 		err = fileService.UploadFileV2(context.Background(), key, file, service.UploadV2Params{
 			DataShards:       dataShards,
@@ -169,10 +177,17 @@ var uploadCmd = &cobra.Command{
 			SegmentSize:      segmentSize,
 			BlockSize:        blockSize,
 			ParallelSegments: parallelSegments,
+			ShardRetryLimit:  shardRetryAttempts,
+			CleanupTimeout:   cleanupTimeout,
 		})
 		if err != nil {
 			fmt.Printf("Error uploading file: %v\n", err)
-			return
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+			defer cancel()
+			if waitErr := fileService.WaitForCleanup(cleanupCtx); waitErr != nil {
+				fmt.Printf("Cleanup of partially-uploaded shards did not finish within %s: %v\n", cleanupTimeout, waitErr)
+			}
+			os.Exit(1)
 		}
 		fmt.Printf("File uploaded successfully: %s -> %s\n", filePath, key)
 	},
@@ -266,6 +281,7 @@ var downloadCmd = &cobra.Command{
 		verifyIntegrity, _ := cmd.Flags().GetBool("verify-integrity")
 		chunked, _ := cmd.Flags().GetBool("chunked")
 		parallelSegments, _ := cmd.Flags().GetInt("parallel-segments")
+		bucketFailureLimit, _ := cmd.Flags().GetInt("bucket-failure-limit")
 		memoryLimit, _ := cmd.Flags().GetString("memory-limit")
 
 		// Apply memory limit if set
@@ -295,6 +311,7 @@ var downloadCmd = &cobra.Command{
 
 		fileService.SetConcurrency(concurrency)
 		fileService.SetParallelSegments(parallelSegments)
+		fileService.SetBucketFailureLimit(bucketFailureLimit)
 		err = fileService.DownloadFile(context.Background(), key, outFile, quiet, verifyIntegrity, chunked)
 		if err != nil {
 			fmt.Printf("Error downloading file: %v\n", err)
@@ -487,6 +504,8 @@ func init() {
 	uploadCmd.Flags().String("segment-size", "1GB", "Segment size for version-2 streaming uploads: the unit of parallelism, retry and placement (e.g. '1GB', '256MB')")
 	uploadCmd.Flags().String("block-size", "1MB", "Stripe block size for version-2 streaming uploads: the unit of encoding and memory (e.g. '1MB', '512KB')")
 	uploadCmd.Flags().Int("parallel-segments", defaultParallelSegments(), "Number of segments to encode and upload at once (version-2 path)")
+	uploadCmd.Flags().Int("shard-retry-attempts", 3, "Maximum attempts (first try plus retries) for one shard's upload before the upload fails (version-2 path)")
+	uploadCmd.Flags().String("cleanup-timeout", "60s", "Time budget for best-effort cleanup of a failed upload's shards, and how long the CLI waits for it to finish (version-2 path)")
 	uploadCmd.Flags().String("memory-limit", "", "Memory limit for operation (e.g., '512MB', '1GB')")
 	uploadRawCmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "Suppress progress bars")
 	uploadRawCmd.Flags().String("region", "", "AWS region for S3 bucket (required for S3)")
@@ -495,6 +514,7 @@ func init() {
 	downloadCmd.Flags().Bool("verify-integrity", false, "Verify shard integrity using CRC64 hashes (legacy/chunked path only; version-2 objects always verify the whole-object SHA-256)")
 	downloadCmd.Flags().Bool("chunked", true, "Download as chunked if available (pre-version-2 objects only)")
 	downloadCmd.Flags().Int("parallel-segments", defaultParallelSegments(), "Number of segments to decode at once (version-2 objects only)")
+	downloadCmd.Flags().Int("bucket-failure-limit", 3, "Read failures tolerated from one bucket before treating it as down for the rest of the download (version-2 objects only)")
 	downloadCmd.Flags().String("memory-limit", "", "Memory limit for operation (e.g., '512MB', '1GB')")
 	downloadRawCmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "Suppress progress bars")
 	downloadRawCmd.Flags().String("region", "", "AWS region for S3 bucket (required for S3)")

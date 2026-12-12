@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 
 	"github.com/spf13/cobra"
 	"github.com/zzenonn/zstore/internal/config"
@@ -67,28 +66,24 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Resolve the shard's bucket exactly as placement.PlaceShard would:
-	// deterministic (seed + segment + shard) % n over bucket names sorted
-	// stably, using the Buckets snapshot recorded at upload time.
-	seed := placement.SeedFromUploadID(meta.UploadID)
+	// Resolve the shard's bucket exactly as the service layer would:
+	// the object's own recorded placement strategy, over the Buckets
+	// snapshot recorded at upload time.
+	if len(meta.Buckets) == 0 {
+		fmt.Fprintln(os.Stderr, "fault: metadata has no recorded buckets")
+		os.Exit(1)
+	}
+	strategy, err := placement.New(meta.PlacementStrategy)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fault: resolve placement strategy %q: %v\n", meta.PlacementStrategy, err)
+		os.Exit(1)
+	}
 	names := make([]string, len(meta.Buckets))
 	for i, b := range meta.Buckets {
 		names[i] = b.BucketName
 	}
-	sort.Strings(names)
-	if len(names) == 0 {
-		fmt.Fprintln(os.Stderr, "fault: metadata has no recorded buckets")
-		os.Exit(1)
-	}
-	bucketName := names[(seed+uint64(*segment)+uint64(*shard))%uint64(len(names))]
-
-	// An explicit placement override, if any, wins over the derived bucket.
-	for _, o := range meta.PlacementOverrides {
-		if o.Segment == *segment && o.Shard == *shard {
-			bucketName = o.BucketName
-			break
-		}
-	}
+	seed := placement.SeedFromUploadID(meta.UploadID)
+	bucketName := strategy.ComputePlacement(names, seed, *segment, *shard)
 
 	objectKey := domain.ShardKey(meta.Prefix, meta.FileName, meta.UploadID, *segment, *shard)
 

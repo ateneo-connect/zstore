@@ -6,6 +6,7 @@ import (
 	"net/http"
 	_ "net/http/pprof" // registered on http.DefaultServeMux; served only if maybeStartPprof starts a listener
 	"os"
+	"strings"
 
 	"cloud.google.com/go/storage"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -62,6 +63,7 @@ func setupFlags() {
 	rootCmd.PersistentFlags().String("dynamodb-table", "default-table", "DynamoDB table name")
 	rootCmd.PersistentFlags().String("upload-part-size", "5MB", "S3 multipart upload part size for the version-2 upload path (minimum 5MB)")
 	rootCmd.PersistentFlags().Int("upload-concurrency", 3, "S3 multipart upload concurrency (parts in flight per shard) for the version-2 upload path")
+	rootCmd.PersistentFlags().String("placement-strategy", placement.RoundRobinStrategy, fmt.Sprintf("placement strategy for new version-2 uploads (valid: %s)", strings.Join(placement.Strategies(), ", ")))
 }
 
 var initCmd = &cobra.Command{
@@ -78,6 +80,7 @@ var debugCmd = &cobra.Command{
 		fmt.Printf("  Log Level: %s\n", cfg.LogLevel)
 		fmt.Printf("  DynamoDB Table: %s\n", cfg.DynamoDBTable)
 		fmt.Printf("  DynamoDB Region: %s\n", cfg.DynamoDBRegion)
+		fmt.Printf("  Placement Strategy: %s\n", cfg.PlacementStrategy)
 		fmt.Printf("\nBuckets:\n")
 		for key, bucket := range cfg.Buckets {
 			fmt.Printf("  %s:\n", key)
@@ -139,28 +142,35 @@ func initConfig() {
 	if err != nil {
 		log.Fatalf("Failed to connect to the database: %v", err)
 	}
-	placer := initRepositories(cfg.AwsConfig, cfg.GcsClient, cfg.Buckets, cfg.UploadPartSize, cfg.UploadConcurrency)
+	placer, err := initRepositories(cfg.PlacementStrategy, cfg.AwsConfig, cfg.GcsClient, cfg.Buckets, cfg.UploadPartSize, cfg.UploadConcurrency)
+	if err != nil {
+		log.Fatalf("Error configuring placement strategy: %v", err)
+	}
 	metadataRepository := db.NewMetadataRepository(dynamoDb.Client, cfg.DynamoDBTable)
 
 	// Create repository factory for raw file service
 	factory := objectstore.NewObjectRepositoryFactory(cfg.AwsConfig, cfg.GcsClient)
 
-	fileService = service.NewFileService(placer, &metadataRepository)
+	fileService = service.NewFileService(placer, &metadataRepository, cfg.PlacementStrategy)
 	rawFileService = service.NewRawFileService(factory)
 }
 
-// initRepositories initializes the placement system and repositories.
-// uploadPartSize and uploadConcurrency tune every S3 repository's
-// multipart uploader (used by the version-2 upload path) once, here,
-// before any repository is registered with the placer or handed to a
-// FileService - not from inside the service layer, since repositories are
-// shared, long-lived objects and retuning one in place while a concurrent
-// caller might be using it would race.
-func initRepositories(awsConfig aws.Config, gcsClient *storage.Client, buckets map[string]config.BucketConfig, uploadPartSize int64, uploadConcurrency int) placement.Placer {
+// initRepositories builds the configured placement strategy (failing fast
+// on an unknown name, listing the valid ones) and registers it with every
+// configured bucket. uploadPartSize and uploadConcurrency tune every S3
+// repository's multipart uploader (used by the version-2 upload path)
+// once, here, before any repository is registered with the placer or
+// handed to a FileService - not from inside the service layer, since
+// repositories are shared, long-lived objects and retuning one in place
+// while a concurrent caller might be using it would race.
+func initRepositories(strategyName string, awsConfig aws.Config, gcsClient *storage.Client, buckets map[string]config.BucketConfig, uploadPartSize int64, uploadConcurrency int) (placement.Placer, error) {
+	placer, err := placement.New(strategyName)
+	if err != nil {
+		return nil, err
+	}
+
 	// Create factory that can build S3 and GCS repositories
 	factory := objectstore.NewObjectRepositoryFactory(awsConfig, gcsClient)
-	// Create round-robin placer for distributing shards across buckets
-	placer := placement.NewRoundRobinPlacer()
 
 	// Register each configured bucket with the placer
 	for bucketKey, bucketConfig := range buckets {
@@ -171,7 +181,7 @@ func initRepositories(awsConfig aws.Config, gcsClient *storage.Client, buckets m
 		}
 	}
 
-	return placer
+	return placer, nil
 }
 
 // createRepository creates a single repository from bucket configuration.
