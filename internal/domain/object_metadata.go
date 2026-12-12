@@ -93,14 +93,16 @@ type ObjectMetadata struct {
 
 	// Buckets is the stable, ordered list of buckets shards are placed
 	// across. Placement is derived from this list plus UploadID, segment
-	// and shard index - see PlacementOverrides for the only case stored
-	// explicitly.
+	// and shard index, using the algorithm named in PlacementStrategy.
 	Buckets []BucketRef `json:"buckets,omitempty" dynamodbav:"buckets,omitempty"`
 
-	// PlacementOverrides records the exceptions where a shard's derived
-	// placement bucket was unavailable at upload time and it was stored in
-	// a different bucket instead. Most uploads have none.
-	PlacementOverrides []PlacementOverride `json:"placement_overrides,omitempty" dynamodbav:"placement_overrides,omitempty"`
+	// PlacementStrategy is the name of the placement algorithm (see
+	// internal/placement.Strategies) that placed this object's shards
+	// across Buckets. Required for every version-2 object: download and
+	// delete look it up in the strategy registry and use it, rather than
+	// whatever strategy is currently configured, so an object stays
+	// readable after the configuration switches strategies.
+	PlacementStrategy string `json:"placement_strategy,omitempty" dynamodbav:"placement_strategy,omitempty"`
 }
 
 // BucketRef identifies one storage bucket a version-2 object's shards are
@@ -111,21 +113,6 @@ type BucketRef struct {
 
 	// BucketName is the logical bucket name (not necessarily the physical
 	// cloud bucket name), matching the keys in the Placer's registry.
-	BucketName string `json:"bucket_name" dynamodbav:"bucket_name"`
-}
-
-// PlacementOverride records that one shard was stored in a bucket other
-// than the one its derived placement would select, because the derived
-// bucket was unavailable when it was uploaded.
-type PlacementOverride struct {
-	// Segment is the segment index of the overridden shard.
-	Segment int `json:"segment" dynamodbav:"segment"`
-
-	// Shard is the shard index (0..data_shards+parity_shards-1) of the
-	// overridden shard.
-	Shard int `json:"shard" dynamodbav:"shard"`
-
-	// BucketName is the logical bucket the shard was actually stored in.
 	BucketName string `json:"bucket_name" dynamodbav:"bucket_name"`
 }
 
