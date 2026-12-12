@@ -36,6 +36,11 @@ type Config struct {
 	GcsClient       *storage.Client
 	DynamoDBTable   string                  `yaml:"dynamodb_table"`
 	Buckets         map[string]BucketConfig `yaml:"buckets"`
+	// UploadPartSize and UploadConcurrency tune the S3 multipart uploader
+	// used by the version-2 streaming upload path (see
+	// internal/repository/objectstore.S3ObjectRepository.SetUploadTuning).
+	UploadPartSize    int64 `yaml:"upload_part_size"`
+	UploadConcurrency int   `yaml:"upload_concurrency"`
 }
 
 // LoadConfig loads configuration from config.yaml, environment variables, or CLI flags
@@ -67,13 +72,24 @@ func LoadConfig(configPath string, rootCmd *cobra.Command) (*Config, error) {
 
 	buckets := parseBuckets()
 
+	uploadPartSize, err := ParseSize(viper.GetString("upload_part_size"))
+	if err != nil || uploadPartSize <= 0 {
+		uploadPartSize = 5 * 1024 * 1024
+	}
+	uploadConcurrency := viper.GetInt("upload_concurrency")
+	if uploadConcurrency < 1 {
+		uploadConcurrency = 1
+	}
+
 	return &Config{
-		LogLevel:       viper.GetString("log_level"),
-		AwsConfig:      awsConfig,
-		DynamoDBRegion: dynamoDBRegion,
-		GcsClient:      gcsClient,
-		DynamoDBTable:  viper.GetString("dynamodb_table"),
-		Buckets:        buckets,
+		LogLevel:          viper.GetString("log_level"),
+		AwsConfig:         awsConfig,
+		DynamoDBRegion:    dynamoDBRegion,
+		GcsClient:         gcsClient,
+		DynamoDBTable:     viper.GetString("dynamodb_table"),
+		Buckets:           buckets,
+		UploadPartSize:    uploadPartSize,
+		UploadConcurrency: uploadConcurrency,
 	}, nil
 }
 
@@ -114,6 +130,8 @@ func setDefaults() {
 			"platform":    "s3",
 		},
 	})
+	viper.SetDefault("upload_part_size", "5MB")
+	viper.SetDefault("upload_concurrency", 2)
 }
 
 // loadAWSConfig loads AWS SDK configuration for DynamoDB with explicit region handling

@@ -32,15 +32,12 @@ func NewS3ObjectStore(awsConfig aws.Config) *S3Store {
 
 // NewS3ObjectRepository creates a new S3 object repository, using the AWS
 // SDK's own multipart upload defaults (5 MiB parts, concurrency 5) unless
-// SetUploadTuning is called. The version-2 upload path calls it once, on
-// every registered bucket, before starting any segment work (see
-// FileService.applyUploadTuning): one repository instance is shared by
-// many concurrent shard pipes, times --parallel-segments, so a smaller
-// part size and concurrency keeps in-flight part buffers bounded. It is
-// not set here at construction time because repositories are shared,
-// long-lived objects reused by every command; only a caller that knows no
-// other operation is using the same repository at the same time (true for
-// the CLI's one-command-per-process model) can safely retune it in place.
+// SetUploadTuning is called. cmd calls it once per repository, right after
+// construction and before the repository is registered with a Placer or
+// handed to a FileService (see cmd/main.go's createRepository) - not from
+// inside the service layer, since repositories are shared, long-lived
+// objects and retuning one in place while a concurrent caller might be
+// using it would race.
 func NewS3ObjectRepository(client *s3.Client, bucketName string) S3ObjectRepository {
 	return S3ObjectRepository{
 		client:     client,
