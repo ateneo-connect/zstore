@@ -44,27 +44,71 @@ func (p *plainShardWriter) Close() error {
 
 // newShardSource adapts a ranged-read object repository into a
 // striping.BlockSource for a plain, unframed shard stream: block idx lives
-// at byte offset idx*blockSize in the object, with no header to skip. Each
-// ReadBlock opens and closes its own ranged read, since the decoder may
-// call it out of order (random access) when substituting a spare source.
-func newShardSource(ctx context.Context, repo objectstore.ObjectRepository, key string, blockSize int) striping.BlockSource {
-	return &plainShardSource{ctx: ctx, repo: repo, key: key, blockSize: int64(blockSize)}
+// at byte offset idx*blockSize in the object, with no header to skip, and
+// the object is exactly totalBlocks*blockSize bytes long (the last block is
+// zero-padded, never partial - see Encoder.EncodeSegment).
+//
+// The healthy case - the decoder reading blocks 0, 1, 2, ... in order - is
+// the common one, so ReadBlock keeps one ranged read open across
+// sequential calls instead of opening a new one per block; a single shard
+// then costs one GET, not one per block. Only a call for an index other
+// than the one the open read is positioned at (random access, which only
+// happens when the decoder is substituting a spare after a failure) closes
+// it and opens a fresh ranged read at the new position.
+func newShardSource(ctx context.Context, repo objectstore.ObjectRepository, key string, blockSize int, totalBlocks uint64) striping.BlockSource {
+	return &plainShardSource{ctx: ctx, repo: repo, key: key, blockSize: int64(blockSize), totalBlocks: totalBlocks}
 }
 
 type plainShardSource struct {
-	ctx       context.Context
-	repo      objectstore.ObjectRepository
-	key       string
-	blockSize int64
+	ctx         context.Context
+	repo        objectstore.ObjectRepository
+	key         string
+	blockSize   int64
+	totalBlocks uint64
+
+	stream  io.ReadCloser
+	nextIdx uint64
 }
 
 func (p *plainShardSource) ReadBlock(idx uint64, buf []byte) error {
-	off := int64(idx) * p.blockSize
-	rc, err := p.repo.OpenReader(p.ctx, p.key, off, int64(len(buf)))
-	if err != nil {
+	if p.stream != nil && idx != p.nextIdx {
+		p.stream.Close()
+		p.stream = nil
+	}
+
+	if p.stream == nil {
+		if idx >= p.totalBlocks {
+			return io.EOF
+		}
+		off := int64(idx) * p.blockSize
+		length := int64(p.totalBlocks-idx) * p.blockSize
+		rc, err := p.repo.OpenReader(p.ctx, p.key, off, length)
+		if err != nil {
+			return err
+		}
+		p.stream = rc
+		p.nextIdx = idx
+	}
+
+	if _, err := io.ReadFull(p.stream, buf); err != nil {
+		p.stream.Close()
+		p.stream = nil
 		return err
 	}
-	defer rc.Close()
-	_, err = io.ReadFull(rc, buf)
+	p.nextIdx++
+	return nil
+}
+
+// Close releases the open ranged read, if any. The striping.BlockSource
+// contract has no Close method (a source may be a cheap, stateless value),
+// so callers that construct a source holding a real resource - like this
+// one - must close it this way once they are done with it; see
+// closeShardSources in segment_download.go.
+func (p *plainShardSource) Close() error {
+	if p.stream == nil {
+		return nil
+	}
+	err := p.stream.Close()
+	p.stream = nil
 	return err
 }

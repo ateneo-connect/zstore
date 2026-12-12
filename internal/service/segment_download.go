@@ -86,6 +86,9 @@ func (s *FileService) downloadFileV2(ctx context.Context, dest io.Writer, meta d
 // data_shards+parity_shards block sources for one segment: an explicit
 // placement override first, the derived placement otherwise.
 func (s *FileService) buildSegmentSources(ctx context.Context, meta domain.ObjectMetadata, seed uint64, overrides map[segShard]string, segIdx, total int) ([]striping.BlockSource, error) {
+	length := domain.SegmentLength(meta.OriginalSize, meta.SegmentSize, segIdx)
+	totalBlocks := uint64(domain.StripesIn(length, int(meta.BlockSize), meta.DataShards))
+
 	srcs := make([]striping.BlockSource, total)
 	for shard := 0; shard < total; shard++ {
 		repo, err := s.resolveShardRepo(seed, overrides, segIdx, shard)
@@ -93,7 +96,7 @@ func (s *FileService) buildSegmentSources(ctx context.Context, meta domain.Objec
 			return nil, fmt.Errorf("segment %d shard %d: resolve placement: %w", segIdx, shard, err)
 		}
 		key := domain.ShardKey(meta.Prefix, meta.FileName, meta.UploadID, segIdx, shard)
-		srcs[shard] = newShardSource(ctx, repo, key, int(meta.BlockSize))
+		srcs[shard] = newShardSource(ctx, repo, key, int(meta.BlockSize), totalBlocks)
 	}
 	return srcs, nil
 }
@@ -141,7 +144,9 @@ func (s *FileService) downloadSegmentsToWriterAt(ctx context.Context, dest io.Wr
 
 			offset := int64(segIdx) * meta.SegmentSize
 			w := &offsetWriter{w: dest, off: offset}
-			if err := dec.DecodeSegment(srcs, w, length); err != nil {
+			err = dec.DecodeSegment(srcs, w, length)
+			closeShardSources(srcs)
+			if err != nil {
 				mu.Lock()
 				if firstErr == nil {
 					firstErr = fmt.Errorf("segment %d: %w", segIdx, err)
@@ -195,7 +200,9 @@ func (s *FileService) downloadSegmentsOrdered(ctx context.Context, dest io.Write
 			}
 
 			var buf bytes.Buffer
-			if err := dec.DecodeSegment(srcs, &buf, length); err != nil {
+			err = dec.DecodeSegment(srcs, &buf, length)
+			closeShardSources(srcs)
+			if err != nil {
 				resultsCh <- segmentResult{idx: segIdx, err: fmt.Errorf("segment %d: %w", segIdx, err)}
 				return
 			}
@@ -240,6 +247,19 @@ func (s *FileService) downloadSegmentsOrdered(ctx context.Context, dest io.Write
 		return "", firstErr
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// closeShardSources releases any resources held by sources built by
+// buildSegmentSources. striping.BlockSource has no Close method (not every
+// implementation needs one), so this closes whichever ones opt in via
+// io.Closer - currently plainShardSource, which keeps a ranged read open
+// across sequential ReadBlock calls (see shard_stream.go).
+func closeShardSources(srcs []striping.BlockSource) {
+	for _, src := range srcs {
+		if c, ok := src.(io.Closer); ok {
+			c.Close()
+		}
+	}
 }
 
 // offsetWriter is an io.Writer that writes sequentially into an
