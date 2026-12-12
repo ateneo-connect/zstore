@@ -152,16 +152,17 @@ Migrations run in the order they appear in the `migrations` slice.
 
 ## Shard object format (version 2)
 
-Defined in `internal/shardobjectformat/`. This is the byte layout of one shard object as stored by `objectstore`, independent of the DynamoDB schema above: a 32-byte header followed by one checksummed frame per block.
+Defined in `internal/shardobjectformat/`. This is the byte layout of one shard object as stored by `objectstore`, independent of the DynamoDB schema above: a 40-byte header followed by one checksummed frame per block.
 
 ```
-offset 0                 header, 32 bytes
-32                       [crc32c 4 B][block 0, block_size bytes]
-32 + 1*(4+block_size)    [crc32c 4 B][block 1]
+offset 0                 header, 40 bytes
+40                       [crc32c 4 B][block 0, block_size bytes]
+40 + 1*(4+block_size)    [crc32c 4 B][block 1]
 ...
-32 + j*(4+block_size)    [crc32c 4 B][block j]   (last block zero-padded to block_size)
+40 + j*(4+block_size)    [crc32c 4 B][block j]   (last block zero-padded to block_size)
 
-object size = 32 + blocks * (4 + block_size)
+stripes = ceil(segment_length / (data_shards * block_size))
+object size = 40 + stripes * (4 + block_size)
 ```
 
 ### Header
@@ -178,9 +179,12 @@ All integers are big-endian.
 | 8-11 | block size | uint32 |
 | 12-15 | segment index | uint32 |
 | 16-27 | first 12 bytes of SHA-256(upload_id) | 12 bytes |
-| 28-31 | CRC-32C of bytes 0-27 | uint32 |
+| 28-35 | segment length in bytes | uint64 |
+| 36-39 | CRC-32C of bytes 0-35 | uint32 |
 
-The header binds a shard object to its position: a shard stored under the wrong key, segment, shard index or upload fails validation against the header expected at that position, instead of being read as if it were correct.
+The header binds a shard object to its position: a shard stored under the wrong key, segment, shard index, segment length or upload fails validation against the header expected at that position, instead of being read as if it were correct.
+
+The segment length is a decoding fact, not a placement fact: it is the only way to know, from a shard object alone, how many stripes it holds and where the real data ends on the last (zero-padded) stripe, without consulting the metadata store. `ParseHeader` rejects a segment length of zero, since an empty file has no segments and so no shard objects.
 
 ### Block checksum
 
@@ -192,24 +196,26 @@ CRC-32C (Castagnoli, polynomial `0x1EDC6F41`), stored big-endian, 4 bytes, immed
 
 ### Offsets
 
-- `BlockOffset(header, j)` = `32 + j*(4+block_size)`, the byte offset of block `j`.
-- `ObjectSize(header, blocks)` = `32 + blocks*(4+block_size)`, the total size of an object holding `blocks` blocks.
+- `BlockOffset(header, j)` = `40 + j*(4+block_size)`, the byte offset of block `j`.
+- `StripeCount(header)` = `ceil(segment_length / (data_shards*block_size))`, the number of stripes in the segment, and so the number of blocks held by any one of its shards.
+- `ObjectSize(header)` = `40 + StripeCount(header)*(4+block_size)`, the total size of a shard object with this header.
 
 ### Worked example
 
-4+2 erasure coding, `block_size` = 4 bytes, input `"The quick brown fox jumps over"` (30 bytes, 2 stripes, zero-padded to 32 bytes), upload id `demo-upload`, segment 0. `shard_1` as stored (48 bytes):
+4+2 erasure coding, `block_size` = 4 bytes, input `"The quick brown fox jumps over"` (30 bytes, segment length 30, 2 stripes, zero-padded to 32 bytes), upload id `demo-upload`, segment 0. `shard_1` as stored (56 bytes):
 
 ```
 @0   5a 53 48 31 02 04 02 01 00 00 00 04 00 00 00 00   "ZSH1" v2 k=4 m=2 idx=1 bs=4 seg=0
-@16  d3 eb 49 72 3c 3d 3f 5e c2 e2 29 be 27 08 4b ae   upload hash | header CRC
-@32  72 62 cb c8  71 75 69 63                          CRC | "quic"   (block 0)
-@40  7a f5 aa c1  6a 75 6d 70                          CRC | "jump"   (block 1)
+@16  d3 eb 49 72 3c 3d 3f 5e c2 e2 29 be 00 00 00 00   upload hash | segment length, high 4 bytes (=0)
+@32  00 00 00 1e a7 16 69 bb                          segment length, low 4 bytes (=30) | header CRC
+@40  72 62 cb c8  71 75 69 63                          CRC | "quic"   (block 0)
+@48  7a f5 aa c1  6a 75 6d 70                          CRC | "jump"   (block 1)
 ```
 
 The exact bytes of all 6 shards (4 data, 2 parity) for this example are checked in `internal/shardobjectformat` against hex fixtures in `internal/shardobjectformat/testdata/`; the parity shards double as a golden `klauspost/reedsolomon` vector.
 
 ### Reading a shard
 
-1. Validate the header (magic, version, header CRC, then shard index/segment/upload/shard-and-parity-count against the header expected for this shard's position). Any mismatch marks the whole shard invalid.
+1. Validate the header (magic, version, header CRC, then shard index/segment/upload/shard-and-parity-count/segment-length against the header expected for this shard's position). Any mismatch marks the whole shard invalid.
 2. Read `4 + block_size` bytes per frame, recompute the CRC and compare against the stored value.
-3. A checksum mismatch or a truncated read marks that block missing; a decoder can fetch the same frame from a spare shard with a ranged read at `32 + j*(4+block_size)` to reconstruct the stripe.
+3. A checksum mismatch or a truncated read marks that block missing; a decoder can fetch the same frame from a spare shard with a ranged read at `40 + j*(4+block_size)` to reconstruct the stripe.

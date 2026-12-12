@@ -2,6 +2,7 @@ package shardobjectformat
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"hash/crc32"
@@ -51,7 +52,7 @@ func TestHeaderMarshalParseRoundTrip(t *testing.T) {
 	}
 }
 
-// TestWorkedExample checks the exact 48 bytes of every one of the 6
+// TestWorkedExample checks the exact 56 bytes of every one of the 6
 // shards from the issue's worked example against the hex fixtures in
 // testdata/. The parity shards come from klauspost/reedsolomon with
 // default options, so this also pins the golden Reed-Solomon vector.
@@ -92,6 +93,7 @@ func TestHeaderValidateMismatches(t *testing.T) {
 		{"data shards", func(h *Header) { h.DataShards = 5 }},
 		{"parity shards", func(h *Header) { h.ParityShards = 3 }},
 		{"block size", func(h *Header) { h.BlockSize = 8 }},
+		{"segment length", func(h *Header) { h.SegmentLength++ }},
 		{"upload hash", func(h *Header) { h.UploadHash[0] ^= 0xFF }},
 	}
 
@@ -138,11 +140,8 @@ func TestParseHeaderBadFields(t *testing.T) {
 		buf := append([]byte{}, validBuf...)
 		buf[4] = FormatVersion + 1
 		// Recompute the header CRC so only the version field is wrong.
-		crc := crc32.Checksum(buf[0:28], castagnoliTable)
-		buf[28] = byte(crc >> 24)
-		buf[29] = byte(crc >> 16)
-		buf[30] = byte(crc >> 8)
-		buf[31] = byte(crc)
+		crc := crc32.Checksum(buf[0:36], castagnoliTable)
+		binary.BigEndian.PutUint32(buf[36:40], crc)
 		if _, err := ParseHeader(buf); !errors.Is(err, zerrors.ErrBadShardHeader) {
 			t.Fatalf("ParseHeader bad version: err = %v, want ErrBadShardHeader", err)
 		}
@@ -150,9 +149,21 @@ func TestParseHeaderBadFields(t *testing.T) {
 
 	t.Run("bad header crc", func(t *testing.T) {
 		buf := append([]byte{}, validBuf...)
-		buf[31] ^= 0xFF
+		buf[HeaderSize-1] ^= 0xFF
 		if _, err := ParseHeader(buf); !errors.Is(err, zerrors.ErrBadShardHeader) {
 			t.Fatalf("ParseHeader bad CRC: err = %v, want ErrBadShardHeader", err)
+		}
+	})
+
+	t.Run("zero segment length", func(t *testing.T) {
+		zero := base
+		zero.SegmentLength = 0
+		buf, err := zero.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ParseHeader(buf); !errors.Is(err, zerrors.ErrBadShardHeader) {
+			t.Fatalf("ParseHeader zero segment length: err = %v, want ErrBadShardHeader", err)
 		}
 	})
 }

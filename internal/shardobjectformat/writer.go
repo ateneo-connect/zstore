@@ -6,7 +6,7 @@ import (
 	"io"
 )
 
-// Writer frames one shard's blocks: it writes the 32-byte header on
+// Writer frames one shard's blocks: it writes the 40-byte header on
 // creation, then for each WriteBlock call, the block's CRC-32C followed
 // by the block bytes. It implements the striping.BlockWriter contract
 // (WriteBlock, Close) structurally, without importing striping.

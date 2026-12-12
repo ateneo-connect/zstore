@@ -10,9 +10,10 @@ import (
 // checks it never panics and never returns a block whose bytes don't
 // match both the raw input at that offset and their own CRC-32C.
 func FuzzReader(f *testing.F) {
-	h := testHeader(4, 0)
-	blocks := randomBlocks(3, 4, 1)
-	seed, err := assembleObject(h, blocks)
+	const blocks = 3
+	h := testHeader(4, 0, blocks*4*4)
+	seedBlocks := randomBlocks(blocks, 4, 1)
+	seed, err := assembleObject(h, seedBlocks)
 	if err != nil {
 		f.Fatalf("assembleObject: %v", err)
 	}
@@ -32,7 +33,7 @@ func FuzzReader(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		const blocks = 3
-		r := NewReader(bytesOpener(data), h, blocks)
+		r := NewReader(bytesOpener(data), h)
 		buf := make([]byte, h.BlockSize)
 
 		for i := uint64(0); i < blocks; i++ {

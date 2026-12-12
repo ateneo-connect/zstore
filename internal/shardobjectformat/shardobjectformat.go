@@ -1,21 +1,25 @@
 // Package shardobjectformat defines the on-disk byte format of one shard
-// object: a 32-byte header followed by a sequence of checksummed blocks.
+// object: a 40-byte header followed by a sequence of checksummed blocks.
 //
 // A shard object holds one data or parity shard of one segment of an
 // erasure-coded upload. Nothing ties a shard to its position by default,
 // so the header binds every shard object to its upload, segment and shard
 // index; a shard stored under the wrong key, segment, index or upload is
-// detected instead of silently accepted.
+// detected instead of silently accepted. The header also carries the
+// segment's real byte length, so the zero padding on the last stripe can
+// be trimmed and the object's expected size computed from the shard
+// object alone, without the metadata store.
 //
 // Layout:
 //
-//	offset 0                 header, 32 bytes
-//	32                       [crc32c 4 B][block 0, block_size bytes]
-//	32 + 1*(4+block_size)    [crc32c 4 B][block 1]
+//	offset 0                 header, 40 bytes
+//	40                       [crc32c 4 B][block 0, block_size bytes]
+//	40 + 1*(4+block_size)    [crc32c 4 B][block 1]
 //	...
-//	32 + j*(4+block_size)    [crc32c 4 B][block j]   (last block zero-padded to block_size)
+//	40 + j*(4+block_size)    [crc32c 4 B][block j]   (last block zero-padded to block_size)
 //
-//	object size = 32 + blocks * (4 + block_size)
+//	stripes = ceil(segment_length / (data_shards * block_size))
+//	object size = 40 + stripes * (4 + block_size)
 //
 // Header (all integers big-endian):
 //
@@ -27,7 +31,8 @@
 //	bytes 8-11  block size (uint32)
 //	bytes 12-15 segment index (uint32)
 //	bytes 16-27 first 12 bytes of SHA-256(upload_id)
-//	bytes 28-31 CRC32C of bytes 0-27
+//	bytes 28-35 segment length in bytes (uint64)
+//	bytes 36-39 CRC32C of bytes 0-35
 //
 // Architecture role:
 //

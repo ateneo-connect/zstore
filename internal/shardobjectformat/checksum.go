@@ -33,8 +33,17 @@ func BlockOffset(h Header, j uint64) int64 {
 	return HeaderSize + int64(j)*frameSize(h.BlockSize)
 }
 
+// StripeCount returns the number of stripes in the segment described by
+// header h: ceil(segment_length / (data_shards * block_size)). Each
+// stripe contributes exactly one block to this shard, so this is also
+// the shard's block count.
+func StripeCount(h Header) uint64 {
+	stripeBytes := uint64(h.DataShards) * uint64(h.BlockSize)
+	return (h.SegmentLength + stripeBytes - 1) / stripeBytes
+}
+
 // ObjectSize returns the total size in bytes of a shard object with
-// header h holding the given number of blocks.
-func ObjectSize(h Header, blocks uint64) int64 {
-	return HeaderSize + int64(blocks)*frameSize(h.BlockSize)
+// header h, derived from its segment length via StripeCount.
+func ObjectSize(h Header) int64 {
+	return HeaderSize + int64(StripeCount(h))*frameSize(h.BlockSize)
 }

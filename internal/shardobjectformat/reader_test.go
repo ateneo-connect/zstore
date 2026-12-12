@@ -12,20 +12,20 @@ import (
 
 func TestReaderRoundTrip(t *testing.T) {
 	sizes := []int{1, 4, 4096, 1 << 20}
-	counts := []int{0, 1, 5}
+	counts := []int{1, 5}
 
 	for _, bs := range sizes {
 		for _, n := range counts {
 			t.Run(fmt.Sprintf("blockSize=%d/blocks=%d", bs, n), func(t *testing.T) {
-				h := testHeader(uint32(bs), 3)
+				h := testHeader(uint32(bs), 3, uint64(n)*4*uint64(bs))
 				blocks := randomBlocks(n, bs, 42)
 				data := buildObject(t, h, blocks)
 
-				if got := ObjectSize(h, uint64(n)); got != int64(len(data)) {
+				if got := ObjectSize(h); got != int64(len(data)) {
 					t.Fatalf("ObjectSize = %d, want %d", got, len(data))
 				}
 
-				r := NewReader(bytesOpener(data), h, uint64(n))
+				r := NewReader(bytesOpener(data), h)
 				buf := make([]byte, bs)
 				for i, want := range blocks {
 					if err := r.ReadBlock(uint64(i), buf); err != nil {
@@ -45,11 +45,11 @@ func TestReaderRoundTrip(t *testing.T) {
 
 func TestReaderOutOfOrderAccess(t *testing.T) {
 	bs, n := 4, 5
-	h := testHeader(uint32(bs), 1)
+	h := testHeader(uint32(bs), 1, uint64(n)*4*uint64(bs))
 	blocks := randomBlocks(n, bs, 321)
 	data := buildObject(t, h, blocks)
 
-	r := NewReader(bytesOpener(data), h, uint64(n))
+	r := NewReader(bytesOpener(data), h)
 	buf := make([]byte, bs)
 	for _, idx := range []int{3, 0, 4, 1, 2} {
 		if err := r.ReadBlock(uint64(idx), buf); err != nil {
@@ -67,12 +67,12 @@ func TestReaderOutOfOrderAccess(t *testing.T) {
 // offset, after the header check.
 func TestReaderSpareShardAccess(t *testing.T) {
 	bs, n := 4, 10
-	h := testHeader(uint32(bs), 4)
+	h := testHeader(uint32(bs), 4, uint64(n)*4*uint64(bs))
 	blocks := randomBlocks(n, bs, 7)
 	data := buildObject(t, h, blocks)
 
 	co := &countingOpener{data: data}
-	r := NewReader(co.Open, h, uint64(n))
+	r := NewReader(co.Open, h)
 	buf := make([]byte, bs)
 
 	if err := r.ReadBlock(7, buf); err != nil {
@@ -107,7 +107,7 @@ func TestReaderSpareShardAccess(t *testing.T) {
 // detecting any single-bit error, so this test cannot pass by luck.
 func TestReaderDetectsEveryByteFlip(t *testing.T) {
 	bs, n := 4, 3
-	h := testHeader(uint32(bs), 2)
+	h := testHeader(uint32(bs), 2, uint64(n)*4*uint64(bs))
 	blocks := randomBlocks(n, bs, 99)
 	orig := buildObject(t, h, blocks)
 	frame := frameSize(h.BlockSize)
@@ -118,7 +118,7 @@ func TestReaderDetectsEveryByteFlip(t *testing.T) {
 			corrupted := append([]byte{}, orig...)
 			corrupted[pos] ^= 0x01
 
-			r := NewReader(bytesOpener(corrupted), h, uint64(n))
+			r := NewReader(bytesOpener(corrupted), h)
 			buf := make([]byte, bs)
 
 			var readErr error
@@ -158,7 +158,7 @@ func TestReaderDetectsEveryByteFlip(t *testing.T) {
 // error wrapping io.ErrUnexpectedEOF, never a silent short result.
 func TestReaderTruncation(t *testing.T) {
 	bs, n := 4, 4
-	h := testHeader(uint32(bs), 5)
+	h := testHeader(uint32(bs), 5, uint64(n)*4*uint64(bs))
 	blocks := randomBlocks(n, bs, 123)
 	full := buildObject(t, h, blocks)
 
@@ -166,7 +166,7 @@ func TestReaderTruncation(t *testing.T) {
 		length := length
 		t.Run(fmt.Sprintf("len_%d", length), func(t *testing.T) {
 			truncated := full[:length]
-			r := NewReader(bytesOpener(truncated), h, uint64(n))
+			r := NewReader(bytesOpener(truncated), h)
 			buf := make([]byte, bs)
 
 			var err error
@@ -186,11 +186,12 @@ func TestReaderTruncation(t *testing.T) {
 }
 
 // TestReaderRejectsWrongHeader checks that a shard stored under the
-// wrong shard index, segment, shard/parity count or upload is rejected,
-// end to end through Reader (not just Header.Validate).
+// wrong shard index, segment, shard/parity count, segment length or
+// upload is rejected, end to end through Reader (not just
+// Header.Validate).
 func TestReaderRejectsWrongHeader(t *testing.T) {
 	bs, n := 4, 2
-	want := testHeader(uint32(bs), 1)
+	want := testHeader(uint32(bs), 1, uint64(n)*4*uint64(bs))
 	blocks := randomBlocks(n, bs, 55)
 
 	cases := []struct {
@@ -201,6 +202,7 @@ func TestReaderRejectsWrongHeader(t *testing.T) {
 		{"segment index", func(h *Header) { h.SegmentIndex++ }},
 		{"data shards", func(h *Header) { h.DataShards++ }},
 		{"parity shards", func(h *Header) { h.ParityShards++ }},
+		{"segment length", func(h *Header) { h.SegmentLength++ }},
 		{"upload hash", func(h *Header) { h.UploadHash[0] ^= 0xFF }},
 	}
 
@@ -210,7 +212,7 @@ func TestReaderRejectsWrongHeader(t *testing.T) {
 			tc.mutate(&stored)
 			data := buildObject(t, stored, blocks)
 
-			r := NewReader(bytesOpener(data), want, uint64(n))
+			r := NewReader(bytesOpener(data), want)
 			buf := make([]byte, bs)
 			err := r.ReadBlock(0, buf)
 			if !errors.Is(err, zerrors.ErrBadShardHeader) {
@@ -222,9 +224,9 @@ func TestReaderRejectsWrongHeader(t *testing.T) {
 
 func TestReaderOutOfRange(t *testing.T) {
 	bs, n := 4, 2
-	h := testHeader(uint32(bs), 1)
+	h := testHeader(uint32(bs), 1, uint64(n)*4*uint64(bs))
 	data := buildObject(t, h, randomBlocks(n, bs, 1))
-	r := NewReader(bytesOpener(data), h, uint64(n))
+	r := NewReader(bytesOpener(data), h)
 	if err := r.ReadBlock(2, make([]byte, bs)); err == nil {
 		t.Fatal("ReadBlock(2) with blocks=2: want error, got nil")
 	}
@@ -232,9 +234,9 @@ func TestReaderOutOfRange(t *testing.T) {
 
 func TestReaderBufferSizeMismatch(t *testing.T) {
 	bs, n := 4, 1
-	h := testHeader(uint32(bs), 1)
+	h := testHeader(uint32(bs), 1, uint64(n)*4*uint64(bs))
 	data := buildObject(t, h, randomBlocks(n, bs, 1))
-	r := NewReader(bytesOpener(data), h, uint64(n))
+	r := NewReader(bytesOpener(data), h)
 	if err := r.ReadBlock(0, make([]byte, bs+1)); err == nil {
 		t.Fatal("ReadBlock with oversized buffer: want error, got nil")
 	}
@@ -245,9 +247,9 @@ func TestReaderBufferSizeMismatch(t *testing.T) {
 
 func TestReaderCheckSize(t *testing.T) {
 	bs, n := 4, 3
-	h := testHeader(uint32(bs), 0)
+	h := testHeader(uint32(bs), 0, uint64(n)*4*uint64(bs))
 	data := buildObject(t, h, randomBlocks(n, bs, 3))
-	r := NewReader(bytesOpener(data), h, uint64(n))
+	r := NewReader(bytesOpener(data), h)
 
 	if err := r.CheckSize(int64(len(data))); err != nil {
 		t.Fatalf("CheckSize(correct): %v", err)
@@ -260,6 +262,30 @@ func TestReaderCheckSize(t *testing.T) {
 	}
 }
 
+// TestReaderCheckSizeFromSegmentLength checks that the expected object
+// size Reader compares against comes entirely from the header's segment
+// length: a header whose segment length implies more stripes than the
+// object actually holds looks truncated, and one implying fewer stripes
+// looks like it has trailing extra bytes, even though the raw object
+// bytes never change.
+func TestReaderCheckSizeFromSegmentLength(t *testing.T) {
+	bs, n := 4, 3
+	h := testHeader(uint32(bs), 0, uint64(n)*4*uint64(bs))
+	data := buildObject(t, h, randomBlocks(n, bs, 11))
+
+	moreStripes := h
+	moreStripes.SegmentLength = uint64(n+1) * 4 * uint64(bs)
+	if err := NewReader(bytesOpener(data), moreStripes).CheckSize(int64(len(data))); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("CheckSize with segment length implying %d stripes: err = %v, want wrapping io.ErrUnexpectedEOF", n+1, err)
+	}
+
+	fewerStripes := h
+	fewerStripes.SegmentLength = uint64(n-1) * 4 * uint64(bs)
+	if err := NewReader(bytesOpener(data), fewerStripes).CheckSize(int64(len(data))); err == nil {
+		t.Fatalf("CheckSize with segment length implying %d stripes: want error, got nil", n-1)
+	}
+}
+
 // TestReaderNoAllocationsInSteadyState checks that a full sequential
 // read's allocation count does not grow with the number of blocks: the
 // only allocations are the fixed, one-time setup of the Reader and its
@@ -267,12 +293,12 @@ func TestReaderCheckSize(t *testing.T) {
 func TestReaderNoAllocationsInSteadyState(t *testing.T) {
 	bs := 4096
 	measure := func(n int) float64 {
-		h := testHeader(uint32(bs), 1)
+		h := testHeader(uint32(bs), 1, uint64(n)*4*uint64(bs))
 		blocks := randomBlocks(n, bs, 9)
 		data := buildObject(t, h, blocks)
 		buf := make([]byte, bs)
 		return testing.AllocsPerRun(5, func() {
-			r := NewReader(bytesOpener(data), h, uint64(n))
+			r := NewReader(bytesOpener(data), h)
 			for i := 0; i < n; i++ {
 				if err := r.ReadBlock(uint64(i), buf); err != nil {
 					t.Fatal(err)

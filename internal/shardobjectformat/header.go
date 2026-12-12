@@ -18,22 +18,23 @@ const (
 	FormatVersion = 2
 
 	// HeaderSize is the fixed size in bytes of a shard object header.
-	HeaderSize = 32
+	HeaderSize = 40
 )
 
 // castagnoliTable is the CRC-32C (Castagnoli) table used for the header
 // CRC and for every block checksum.
 var castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
 
-// Header is the 32-byte header at the start of every shard object.
+// Header is the 40-byte header at the start of every shard object.
 type Header struct {
-	Version      uint8
-	DataShards   uint8
-	ParityShards uint8
-	ShardIndex   uint8
-	BlockSize    uint32
-	SegmentIndex uint32
-	UploadHash   [12]byte
+	Version       uint8
+	DataShards    uint8
+	ParityShards  uint8
+	ShardIndex    uint8
+	BlockSize     uint32
+	SegmentIndex  uint32
+	UploadHash    [12]byte
+	SegmentLength uint64
 }
 
 // UploadHash returns the first 12 bytes of SHA-256(uploadID), the value
@@ -45,8 +46,8 @@ func UploadHash(uploadID string) [12]byte {
 	return out
 }
 
-// MarshalBinary encodes h as the 32-byte big-endian header, computing the
-// trailing CRC-32C over bytes 0-27.
+// MarshalBinary encodes h as the 40-byte big-endian header, computing the
+// trailing CRC-32C over bytes 0-35.
 func (h Header) MarshalBinary() ([]byte, error) {
 	buf := make([]byte, HeaderSize)
 	copy(buf[0:4], Magic)
@@ -57,13 +58,14 @@ func (h Header) MarshalBinary() ([]byte, error) {
 	binary.BigEndian.PutUint32(buf[8:12], h.BlockSize)
 	binary.BigEndian.PutUint32(buf[12:16], h.SegmentIndex)
 	copy(buf[16:28], h.UploadHash[:])
-	binary.BigEndian.PutUint32(buf[28:32], crc32.Checksum(buf[0:28], castagnoliTable))
+	binary.BigEndian.PutUint64(buf[28:36], h.SegmentLength)
+	binary.BigEndian.PutUint32(buf[36:40], crc32.Checksum(buf[0:36], castagnoliTable))
 	return buf, nil
 }
 
-// ParseHeader decodes a 32-byte header, checking the magic, format
-// version and header CRC. It does not check the header against any
-// expected position in an object; call Validate for that.
+// ParseHeader decodes a 40-byte header, checking the magic, format
+// version, segment length and header CRC. It does not check the header
+// against any expected position in an object; call Validate for that.
 func ParseHeader(data []byte) (Header, error) {
 	if len(data) != HeaderSize {
 		return Header{}, fmt.Errorf("%w: header is %d bytes, want %d", zerrors.ErrBadShardHeader, len(data), HeaderSize)
@@ -71,24 +73,28 @@ func ParseHeader(data []byte) (Header, error) {
 	if string(data[0:4]) != Magic {
 		return Header{}, fmt.Errorf("%w: magic %x, want %q", zerrors.ErrBadShardHeader, data[0:4], Magic)
 	}
-	wantCRC := binary.BigEndian.Uint32(data[28:32])
-	gotCRC := crc32.Checksum(data[0:28], castagnoliTable)
+	wantCRC := binary.BigEndian.Uint32(data[36:40])
+	gotCRC := crc32.Checksum(data[0:36], castagnoliTable)
 	if gotCRC != wantCRC {
 		return Header{}, fmt.Errorf("%w: header CRC %08x, computed %08x", zerrors.ErrBadShardHeader, wantCRC, gotCRC)
 	}
 
 	h := Header{
-		Version:      data[4],
-		DataShards:   data[5],
-		ParityShards: data[6],
-		ShardIndex:   data[7],
-		BlockSize:    binary.BigEndian.Uint32(data[8:12]),
-		SegmentIndex: binary.BigEndian.Uint32(data[12:16]),
+		Version:       data[4],
+		DataShards:    data[5],
+		ParityShards:  data[6],
+		ShardIndex:    data[7],
+		BlockSize:     binary.BigEndian.Uint32(data[8:12]),
+		SegmentIndex:  binary.BigEndian.Uint32(data[12:16]),
+		SegmentLength: binary.BigEndian.Uint64(data[28:36]),
 	}
 	copy(h.UploadHash[:], data[16:28])
 
 	if h.Version != FormatVersion {
 		return Header{}, fmt.Errorf("%w: version %d, want %d", zerrors.ErrBadShardHeader, h.Version, FormatVersion)
+	}
+	if h.SegmentLength == 0 {
+		return Header{}, fmt.Errorf("%w: segment length is zero", zerrors.ErrBadShardHeader)
 	}
 	return h, nil
 }
@@ -109,6 +115,8 @@ func (h Header) Validate(want Header) error {
 		return fmt.Errorf("%w: shard %d: block size %d, want %d", zerrors.ErrBadShardHeader, want.ShardIndex, h.BlockSize, want.BlockSize)
 	case h.SegmentIndex != want.SegmentIndex:
 		return fmt.Errorf("%w: shard %d: segment %d, want %d", zerrors.ErrBadShardHeader, want.ShardIndex, h.SegmentIndex, want.SegmentIndex)
+	case h.SegmentLength != want.SegmentLength:
+		return fmt.Errorf("%w: shard %d: segment length %d, want %d", zerrors.ErrBadShardHeader, want.ShardIndex, h.SegmentLength, want.SegmentLength)
 	case h.UploadHash != want.UploadHash:
 		return fmt.Errorf("%w: shard %d: upload hash mismatch", zerrors.ErrBadShardHeader, want.ShardIndex)
 	}

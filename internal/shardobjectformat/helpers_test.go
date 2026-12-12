@@ -57,13 +57,14 @@ func workedExampleShards(t *testing.T) [][]byte {
 
 func workedExampleHeader(shardIndex int) Header {
 	return Header{
-		Version:      FormatVersion,
-		DataShards:   workedDataShards,
-		ParityShards: workedParityShards,
-		ShardIndex:   uint8(shardIndex),
-		BlockSize:    workedBlockSize,
-		SegmentIndex: 0,
-		UploadHash:   UploadHash(workedUploadID),
+		Version:       FormatVersion,
+		DataShards:    workedDataShards,
+		ParityShards:  workedParityShards,
+		ShardIndex:    uint8(shardIndex),
+		BlockSize:     workedBlockSize,
+		SegmentIndex:  0,
+		UploadHash:    UploadHash(workedUploadID),
+		SegmentLength: uint64(len(workedInput)),
 	}
 }
 

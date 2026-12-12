@@ -38,13 +38,15 @@ type Reader struct {
 	frameBuf []byte
 }
 
-// NewReader creates a Reader over open, serving blocks blocks of a shard
-// object expected to have header want.
-func NewReader(open Opener, want Header, blocks uint64) *Reader {
+// NewReader creates a Reader over open, serving the blocks of a shard
+// object expected to have header want. The block count is derived from
+// want's segment length and block size via StripeCount, so the reader
+// needs nothing beyond the header to know the shard object's shape.
+func NewReader(open Opener, want Header) *Reader {
 	return &Reader{
 		open:     open,
 		want:     want,
-		blocks:   blocks,
+		blocks:   StripeCount(want),
 		frameBuf: make([]byte, frameSize(want.BlockSize)),
 	}
 }
@@ -79,7 +81,7 @@ func (r *Reader) ReadBlock(idx uint64, buf []byte) error {
 // CheckSize returns an error if actual does not match the object size
 // implied by the reader's header and block count.
 func (r *Reader) CheckSize(actual int64) error {
-	want := ObjectSize(r.want, r.blocks)
+	want := ObjectSize(r.want)
 	if actual == want {
 		return nil
 	}
@@ -89,7 +91,7 @@ func (r *Reader) CheckSize(actual int64) error {
 	return fmt.Errorf("shardobjectformat: shard %d: size %d, want %d", r.want.ShardIndex, actual, want)
 }
 
-// checkHeader parses and validates a freshly-read 32-byte header,
+// checkHeader parses and validates a freshly-read 40-byte header,
 // caching success so later reads skip the check.
 func (r *Reader) checkHeader(buf []byte) error {
 	h, err := ParseHeader(buf)
@@ -142,7 +144,7 @@ func (r *Reader) readSequential(idx uint64, buf []byte) error {
 // at the first requested block.
 func (r *Reader) openSequentialStream(fromIdx uint64) error {
 	if !r.headerChecked && fromIdx == 0 {
-		rc, err := r.open(0, ObjectSize(r.want, r.blocks))
+		rc, err := r.open(0, ObjectSize(r.want))
 		if err != nil {
 			return fmt.Errorf("shardobjectformat: shard %d: open: %w", r.want.ShardIndex, err)
 		}
