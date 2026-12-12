@@ -63,6 +63,15 @@ type Placer interface {
 	// Core method that implements the placement strategy using shardIndex.
 	Place(shardIndex int) (string, objectstore.ObjectRepository, error)
 
+	// PlaceShard deterministically selects a bucket for one shard of one
+	// segment of a version-2 object: (seed + segment + shard) % n over a
+	// stable bucket order, where seed is derived from the object's upload
+	// ID (see SeedFromUploadID). Because this is a pure function of seed,
+	// segment and shard, upload and download compute the same placement
+	// independently - nothing about it is stored, aside from the rare
+	// override when an upload falls back to a different bucket.
+	PlaceShard(seed uint64, segment, shard int) (string, objectstore.ObjectRepository, error)
+
 	// RegisterBucket adds a storage bucket and repository to the placer.
 	// Called during initialization to configure available storage backends.
 	RegisterBucket(bucketName string, repo objectstore.ObjectRepository) error

@@ -2,6 +2,7 @@ package objectstore
 
 import (
 	"context"
+	"fmt"
 	"io"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -10,10 +11,25 @@ import (
 	"github.com/schollz/progressbar/v3"
 )
 
+// DefaultUploadPartSize is the smallest part size S3 multipart upload
+// accepts (except for the final part), used as the default for version-2
+// segment uploads so that in-flight part buffers stay bounded: with
+// DefaultUploadConcurrency and one uploader per shard pipe, memory for
+// uploads scales as (data_shards+parity_shards) x parallel_segments x
+// DefaultUploadPartSize x DefaultUploadConcurrency.
+const DefaultUploadPartSize = manager.DefaultUploadPartSize
+
+// DefaultUploadConcurrency is the default number of concurrent parts each
+// uploader sends, kept at 1 since concurrency across segments and shards
+// already comes from running multiple uploaders in parallel.
+const DefaultUploadConcurrency = 1
+
 // S3ObjectRepository manages S3 interactions for objects.
 type S3ObjectRepository struct {
-	client     *s3.Client
-	bucketName string
+	client            *s3.Client
+	bucketName        string
+	partSize          int64
+	uploadConcurrency int
 }
 
 // GetBucketName returns the bucket name.
@@ -26,10 +42,29 @@ func (r *S3ObjectRepository) GetStorageType() string {
 	return "s3"
 }
 
+// SetUploadTuning configures the multipart upload part size and
+// concurrency used by Upload. partSize below the S3 minimum (5 MiB) or
+// concurrency below 1 are ignored, keeping the existing value.
+func (r *S3ObjectRepository) SetUploadTuning(partSize int64, concurrency int) {
+	if partSize >= manager.MinUploadPartSize {
+		r.partSize = partSize
+	}
+	if concurrency >= 1 {
+		r.uploadConcurrency = concurrency
+	}
+}
+
 // Upload uploads an object file to S3
 func (r *S3ObjectRepository) Upload(ctx context.Context, key string, reader io.Reader, quiet bool) (string, error) {
-	uploader := manager.NewUploader(r.client)
-	
+	uploader := manager.NewUploader(r.client, func(u *manager.Uploader) {
+		if r.partSize > 0 {
+			u.PartSize = r.partSize
+		}
+		if r.uploadConcurrency > 0 {
+			u.Concurrency = r.uploadConcurrency
+		}
+	})
+
 	seeker, ok := reader.(io.Seeker)
 	var size int64 = -1
 	if ok {
@@ -100,6 +135,21 @@ func (r *S3ObjectRepository) Download(ctx context.Context, key string, dest io.W
 		Key:    aws.String(key),
 	})
 	return err
+}
+
+// OpenReader opens a ranged read of length bytes starting at offset in the
+// S3 object at key, using GetObject's Range header.
+func (r *S3ObjectRepository) OpenReader(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	rangeHeader := fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)
+	out, err := r.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(r.bucketName),
+		Key:    aws.String(key),
+		Range:  aws.String(rangeHeader),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out.Body, nil
 }
 
 // Delete removes an object file from S3

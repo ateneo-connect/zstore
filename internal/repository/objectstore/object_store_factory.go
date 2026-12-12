@@ -16,6 +16,11 @@ import (
 type ObjectRepository interface {
 	Upload(ctx context.Context, key string, r io.Reader, quiet bool) (string, error)
 	Download(ctx context.Context, key string, dest io.WriterAt, quiet bool) error
+	// OpenReader opens a ranged read of length bytes starting at offset in
+	// the object at key. The caller must Close the returned reader. Used
+	// by the version-2 download path to read individual shard blocks
+	// without downloading a whole shard object first.
+	OpenReader(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error)
 	Delete(ctx context.Context, key string) error
 	DeletePrefix(ctx context.Context, prefix string) error
 	GetBucketName() string
