@@ -29,16 +29,6 @@ func New(name string) (Placer, error) {
 	return ctor(), nil
 }
 
-// RegisterStrategyForTest adds name to the strategy registry, returning a
-// cleanup function that removes it again. It exists only so tests outside
-// this package (for example, the service-layer "an object stays readable
-// after the configured strategy changes" test) can exercise a second
-// strategy without this package needing to ship one.
-func RegisterStrategyForTest(name string, ctor func() Placer) func() {
-	strategies[name] = ctor
-	return func() { delete(strategies, name) }
-}
-
 // Strategies returns the names of every registered placement strategy,
 // sorted.
 func Strategies() []string {

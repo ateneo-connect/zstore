@@ -717,15 +717,13 @@ func TestUploadDownloadV2_StrategyStoredAndMismatchRejected(t *testing.T) {
 	}
 }
 
-// TestUploadDownloadV2_MixedStrategies uploads with a second, test-only
-// strategy registered alongside round_robin, then switches the FileService
-// configured strategy to round_robin and downloads: the download must use
-// the object's own stored strategy, not the newly configured one.
-func TestUploadDownloadV2_MixedStrategies(t *testing.T) {
-	const testStrategy = "service-test-mirror"
-	cleanup := placement.RegisterStrategyForTest(testStrategy, func() placement.Placer { return placement.NewRoundRobinPlacer() })
-	defer cleanup()
-
+// TestUploadDownloadV2_DownloadIgnoresConfiguredStrategy uploads with
+// strategyName "round_robin" and then downloads via a FileService
+// constructed with a different (unknown) configured strategyName:
+// resolveStrategy only ever consults meta.PlacementStrategy (the value
+// stored on the object), never s.strategyName (which UploadFileV2 uses
+// only when writing new metadata), so the download must still succeed.
+func TestUploadDownloadV2_DownloadIgnoresConfiguredStrategy(t *testing.T) {
 	placer := placement.NewRoundRobinPlacer()
 	for _, name := range []string{"bucket-a", "bucket-b", "bucket-c"} {
 		if err := placer.RegisterBucket(name, memstore.New(name, "s3")); err != nil {
@@ -733,7 +731,7 @@ func TestUploadDownloadV2_MixedStrategies(t *testing.T) {
 		}
 	}
 	metadataRepo := newMemMetadataRepo()
-	uploadSvc := NewFileService(placer, metadataRepo, testStrategy)
+	uploadSvc := NewFileService(placer, metadataRepo, placement.RoundRobinStrategy)
 
 	ctx := context.Background()
 	data := makeTestData(900)
@@ -746,14 +744,14 @@ func TestUploadDownloadV2_MixedStrategies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetMetadata: %v", err)
 	}
-	if meta.PlacementStrategy != testStrategy {
-		t.Fatalf("expected stored strategy %q, got %q", testStrategy, meta.PlacementStrategy)
+	if meta.PlacementStrategy != placement.RoundRobinStrategy {
+		t.Fatalf("expected stored strategy %q, got %q", placement.RoundRobinStrategy, meta.PlacementStrategy)
 	}
 
-	downloadSvc := NewFileService(placer, metadataRepo, placement.RoundRobinStrategy)
+	downloadSvc := NewFileService(placer, metadataRepo, "not-the-stored-strategy")
 	var out bytes.Buffer
 	if err := downloadSvc.DownloadFile(ctx, key, &out); err != nil {
-		t.Fatalf("DownloadFile after the configured strategy changed to %q: %v", placement.RoundRobinStrategy, err)
+		t.Fatalf("DownloadFile with a differently-configured (even invalid) strategy name: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
 		t.Fatal("content mismatch downloading with a different configured strategy")
