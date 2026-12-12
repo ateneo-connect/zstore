@@ -671,7 +671,7 @@ func (s *FileService) uploadShards(ctx context.Context, shardKeyPrefix string, s
 // downloadShards downloads shards using dynamic concurrency strategy with temp files
 func (s *FileService) downloadShards(ctx context.Context, shardHashes []domain.ShardStorage, parityShards int, quiet bool, verifyIntegrity bool) ([]IndexedShard, error) {
 	// Dynamic Shard Downloading Strategy:
-	// 1. Start with limited concurrent downloads (s.concurrency)
+	// 1. Start with an initial window of downloads (see initialWindow below)
 	// 2. When a shard completes, check if we need more shards
 	// 3. If still needed, start downloading the next available shard
 	// 4. Stop early once we have enough shards for reconstruction
@@ -679,9 +679,8 @@ func (s *FileService) downloadShards(ctx context.Context, shardHashes []domain.S
 
 	tempFilePaths := make([]string, len(shardHashes))
 	var wg sync.WaitGroup
-	var mu sync.Mutex               // Protects shared state between goroutines
-	successfulShards := 0           // Count of successfully downloaded shards
-	nextShardIndex := s.concurrency // Index of next shard to download
+	var mu sync.Mutex     // Protects shared state between goroutines
+	successfulShards := 0 // Count of successfully downloaded shards
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -689,11 +688,23 @@ func (s *FileService) downloadShards(ctx context.Context, shardHashes []domain.S
 	// Formula: total_shards - parity_shards = minimum_data_shards_needed
 	minShardsNeeded := len(shardHashes) - parityShards
 
-	// Phase 1: Start initial batch of downloads (up to concurrency limit)
-	// This prevents overwhelming the network with too many simultaneous requests
-	for i := 0; i < s.concurrency && i < len(shardHashes); i++ {
+	// Phase 1: Start the initial window of downloads. The window is at least
+	// minShardsNeeded so that, with no failures, exactly the needed shards
+	// are fetched and no refill is ever triggered — data shards sort first
+	// in shardHashes, so this starts them ahead of any parity shard (#12).
+	initialWindow := s.concurrency
+	if minShardsNeeded > initialWindow {
+		initialWindow = minShardsNeeded
+	}
+	if initialWindow > len(shardHashes) {
+		initialWindow = len(shardHashes)
+	}
+	nextShardIndex := initialWindow // Index of next shard to download
+	inFlight := initialWindow       // Count of downloads currently in progress
+
+	for i := 0; i < initialWindow; i++ {
 		wg.Add(1)
-		go s.downloadShard(ctx, &wg, &mu, tempFilePaths, shardHashes[i], i, quiet, &successfulShards, &nextShardIndex, minShardsNeeded, shardHashes, cancel, verifyIntegrity)
+		go s.downloadShard(ctx, &wg, &mu, tempFilePaths, shardHashes[i], i, quiet, &successfulShards, &inFlight, &nextShardIndex, minShardsNeeded, shardHashes, cancel, verifyIntegrity)
 	}
 
 	// Phase 2: Wait for all download goroutines to complete
@@ -751,7 +762,7 @@ func verifyFileIntegrity(data []byte, expectedHash string) error {
 // 2. Verifies shard integrity using CRC64 hash
 // 3. Decides whether to start downloading additional shards
 // 4. Handles early termination when enough shards are available
-func (s *FileService) downloadShard(ctx context.Context, wg *sync.WaitGroup, mu *sync.Mutex, tempFilePaths []string, shardInfo domain.ShardStorage, i int, quiet bool, successfulShards *int, nextShardIndex *int, minShardsNeeded int, allShards []domain.ShardStorage, cancel context.CancelFunc, verifyIntegrity bool) {
+func (s *FileService) downloadShard(ctx context.Context, wg *sync.WaitGroup, mu *sync.Mutex, tempFilePaths []string, shardInfo domain.ShardStorage, i int, quiet bool, successfulShards *int, inFlight *int, nextShardIndex *int, minShardsNeeded int, allShards []domain.ShardStorage, cancel context.CancelFunc, verifyIntegrity bool) {
 	defer wg.Done()
 
 	// Early termination check: stop if context was cancelled
@@ -771,7 +782,7 @@ func (s *FileService) downloadShard(ctx context.Context, wg *sync.WaitGroup, mu 
 	if err != nil {
 		// Mark shard as failed and potentially start next download
 		tempFilePaths[i] = ""
-		s.maybeStartNext(wg, mu, tempFilePaths, successfulShards, nextShardIndex, minShardsNeeded, allShards, ctx, cancel, quiet, verifyIntegrity)
+		s.maybeStartNext(wg, mu, tempFilePaths, successfulShards, inFlight, nextShardIndex, minShardsNeeded, allShards, ctx, cancel, quiet, verifyIntegrity, false)
 		return
 	}
 	log.Debugf("[PERF] Shard %d: Repository lookup took %v", i, time.Since(repoStart))
@@ -781,7 +792,7 @@ func (s *FileService) downloadShard(ctx context.Context, wg *sync.WaitGroup, mu 
 	tempFile, err := os.CreateTemp("", fmt.Sprintf("shard_%d_*.tmp", i))
 	if err != nil {
 		tempFilePaths[i] = ""
-		s.maybeStartNext(wg, mu, tempFilePaths, successfulShards, nextShardIndex, minShardsNeeded, allShards, ctx, cancel, quiet, verifyIntegrity)
+		s.maybeStartNext(wg, mu, tempFilePaths, successfulShards, inFlight, nextShardIndex, minShardsNeeded, allShards, ctx, cancel, quiet, verifyIntegrity, false)
 		return
 	}
 	tempFilePath := tempFile.Name()
@@ -804,7 +815,7 @@ func (s *FileService) downloadShard(ctx context.Context, wg *sync.WaitGroup, mu 
 		log.Errorf("Shard %d download failed: %v", i, err)
 		os.Remove(tempFilePath)
 		tempFilePaths[i] = ""
-		s.maybeStartNext(wg, mu, tempFilePaths, successfulShards, nextShardIndex, minShardsNeeded, allShards, ctx, cancel, quiet, verifyIntegrity)
+		s.maybeStartNext(wg, mu, tempFilePaths, successfulShards, inFlight, nextShardIndex, minShardsNeeded, allShards, ctx, cancel, quiet, verifyIntegrity, false)
 		return
 	}
 
@@ -822,7 +833,7 @@ func (s *FileService) downloadShard(ctx context.Context, wg *sync.WaitGroup, mu 
 		log.Errorf("Shard %d: Failed to read temp file: %v", i, err)
 		os.Remove(tempFilePath)
 		tempFilePaths[i] = ""
-		s.maybeStartNext(wg, mu, tempFilePaths, successfulShards, nextShardIndex, minShardsNeeded, allShards, ctx, cancel, quiet, verifyIntegrity)
+		s.maybeStartNext(wg, mu, tempFilePaths, successfulShards, inFlight, nextShardIndex, minShardsNeeded, allShards, ctx, cancel, quiet, verifyIntegrity, false)
 		return
 	}
 	log.Debugf("[PERF] Shard %d: Copied %d bytes in %v (%.2f MB/s)", i, len(shardData), time.Since(copyStart), float64(len(shardData))/1024/1024/time.Since(copyStart).Seconds())
@@ -834,7 +845,7 @@ func (s *FileService) downloadShard(ctx context.Context, wg *sync.WaitGroup, mu 
 			log.Warnf("Shard %d failed integrity check", i)
 			os.Remove(tempFilePath)
 			tempFilePaths[i] = ""
-			s.maybeStartNext(wg, mu, tempFilePaths, successfulShards, nextShardIndex, minShardsNeeded, allShards, ctx, cancel, quiet, verifyIntegrity)
+			s.maybeStartNext(wg, mu, tempFilePaths, successfulShards, inFlight, nextShardIndex, minShardsNeeded, allShards, ctx, cancel, quiet, verifyIntegrity, false)
 			return
 		}
 	}
@@ -859,33 +870,51 @@ func (s *FileService) downloadShard(ctx context.Context, wg *sync.WaitGroup, mu 
 
 	// Step 7: Dynamic concurrency - start next download if needed
 	// This maintains optimal network utilization by keeping downloads active
-	s.maybeStartNext(wg, mu, tempFilePaths, successfulShards, nextShardIndex, minShardsNeeded, allShards, ctx, cancel, quiet, verifyIntegrity)
+	s.maybeStartNext(wg, mu, tempFilePaths, successfulShards, inFlight, nextShardIndex, minShardsNeeded, allShards, ctx, cancel, quiet, verifyIntegrity, true)
 }
 
-// maybeStartNext implements the dynamic concurrency control logic
-// This function decides whether to start downloading the next available shard
-// based on current progress and remaining needs. It's called after each
-// shard completion (success or failure) to maintain optimal download flow.
-func (s *FileService) maybeStartNext(wg *sync.WaitGroup, mu *sync.Mutex, tempFilePaths []string, successfulShards *int, nextShardIndex *int, minShardsNeeded int, allShards []domain.ShardStorage, ctx context.Context, cancel context.CancelFunc, quiet bool, verifyIntegrity bool) {
+// maybeStartNext implements the dynamic concurrency control logic. It is
+// called after each shard download completes (success or failure) to decide
+// whether to start downloading the next available shard, and always accounts
+// for the completed download by decrementing inFlight first.
+//
+// The refill condition depends on how the download completed (#12):
+//   - After a failure, refill unconditionally (as long as more shards are
+//     needed and available), exactly as before: a failed shard contributes
+//     nothing toward minShardsNeeded, so parity tolerance depends on
+//     replacing it.
+//   - After a success, only refill while successfulShards+inFlight remains
+//     below minShardsNeeded. The downloads already in flight are, on their
+//     own, enough to reach the target if they all succeed, so starting
+//     another here would over-fetch.
+func (s *FileService) maybeStartNext(wg *sync.WaitGroup, mu *sync.Mutex, tempFilePaths []string, successfulShards *int, inFlight *int, nextShardIndex *int, minShardsNeeded int, allShards []domain.ShardStorage, ctx context.Context, cancel context.CancelFunc, quiet bool, verifyIntegrity bool, afterSuccess bool) {
 	mu.Lock()
 	defer mu.Unlock()
 
+	*inFlight--
+
+	stillNeeded := *successfulShards < minShardsNeeded
+	if afterSuccess {
+		stillNeeded = *successfulShards+*inFlight < minShardsNeeded
+	}
+
 	// Decision Logic: Start next download only if BOTH conditions are true:
-	// 1. We still need more shards (*successfulShards < minShardsNeeded)
+	// 1. We still need more shards per stillNeeded above
 	// 2. There are more shards available to download (*nextShardIndex < len(allShards))
 	//
 	// This prevents:
-	// - Starting unnecessary downloads when we have enough shards
+	// - Starting unnecessary downloads when we have (or will have) enough shards
 	// - Attempting to download non-existent shards (index out of bounds)
-	if *successfulShards < minShardsNeeded && *nextShardIndex < len(allShards) {
+	if stillNeeded && *nextShardIndex < len(allShards) {
 		// Atomically claim the next shard index to prevent race conditions
 		currentIndex := *nextShardIndex
 		*nextShardIndex++
+		*inFlight++
 
 		// Start new download goroutine for the claimed shard
 		// This maintains the concurrency level as other downloads complete
 		wg.Add(1)
-		go s.downloadShard(ctx, wg, mu, tempFilePaths, allShards[currentIndex], currentIndex, quiet, successfulShards, nextShardIndex, minShardsNeeded, allShards, cancel, verifyIntegrity)
+		go s.downloadShard(ctx, wg, mu, tempFilePaths, allShards[currentIndex], currentIndex, quiet, successfulShards, inFlight, nextShardIndex, minShardsNeeded, allShards, cancel, verifyIntegrity)
 	}
 	// If conditions not met, no new download is started, allowing
 	// the system to naturally wind down as remaining downloads complete
