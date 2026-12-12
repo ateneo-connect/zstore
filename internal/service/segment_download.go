@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 
 	"github.com/zzenonn/zstore/internal/domain"
@@ -37,7 +38,6 @@ func (s *FileService) downloadFileV2(ctx context.Context, dest io.Writer, meta d
 	total := meta.DataShards + meta.ParityShards
 	segCount := domain.SegmentCount(meta.OriginalSize, meta.SegmentSize)
 	seed := placement.SeedFromUploadID(meta.UploadID)
-	overrides := overrideBucketMap(meta.PlacementOverrides)
 
 	dec, err := striping.NewDecoder(meta.DataShards, meta.ParityShards, int(meta.BlockSize))
 	if err != nil {
@@ -60,7 +60,7 @@ func (s *FileService) downloadFileV2(ctx context.Context, dest io.Writer, meta d
 
 	var fileSHA string
 	if hasWriterAt && hasReaderAt {
-		if err := s.downloadSegmentsToWriterAt(ctx, wa, meta, dec, seed, overrides, total, segCount, parallel); err != nil {
+		if err := s.downloadSegmentsToWriterAt(ctx, wa, meta, dec, seed, total, segCount, parallel); err != nil {
 			return err
 		}
 		h := sha256.New()
@@ -69,7 +69,7 @@ func (s *FileService) downloadFileV2(ctx context.Context, dest io.Writer, meta d
 		}
 		fileSHA = hex.EncodeToString(h.Sum(nil))
 	} else {
-		sha, err := s.downloadSegmentsOrdered(ctx, dest, meta, dec, seed, overrides, total, segCount, parallel)
+		sha, err := s.downloadSegmentsOrdered(ctx, dest, meta, dec, seed, total, segCount, parallel)
 		if err != nil {
 			return err
 		}
@@ -82,28 +82,56 @@ func (s *FileService) downloadFileV2(ctx context.Context, dest io.Writer, meta d
 	return nil
 }
 
+// missingShardSource always fails: it stands in for a shard whose bucket,
+// per meta.ShardBucket, is not currently registered with the Placer. The
+// decoder treats it exactly like any other failed source (missing, spare
+// substituted if one is available), rather than aborting the segment
+// outright just because one bucket is gone.
+type missingShardSource struct{ err error }
+
+func (m missingShardSource) ReadBlock(_ uint64, _ []byte) error { return m.err }
+
 // buildSegmentSources opens (lazily - no I/O happens here) the
-// data_shards+parity_shards block sources for one segment: an explicit
-// placement override first, the derived placement otherwise.
-func (s *FileService) buildSegmentSources(ctx context.Context, meta domain.ObjectMetadata, seed uint64, overrides map[segShard]string, segIdx, total int) ([]striping.BlockSource, error) {
+// data_shards+parity_shards block sources for one segment, resolving each
+// shard's bucket from meta alone (see resolveShardRepo - never the live
+// Placer registry's current bucket list). A shard whose bucket is no
+// longer registered gets a missingShardSource instead of failing the
+// whole segment; its bucket name and error are also returned so the
+// caller can name it if the segment ultimately can't be rebuilt.
+func (s *FileService) buildSegmentSources(ctx context.Context, meta domain.ObjectMetadata, seed uint64, segIdx, total int) ([]striping.BlockSource, []string) {
 	length := domain.SegmentLength(meta.OriginalSize, meta.SegmentSize, segIdx)
 	totalBlocks := uint64(domain.StripesIn(length, int(meta.BlockSize), meta.DataShards))
 
 	srcs := make([]striping.BlockSource, total)
+	var unavailable []string
 	for shard := 0; shard < total; shard++ {
-		repo, err := s.resolveShardRepo(seed, overrides, segIdx, shard)
+		repo, bucketName, err := s.resolveShardRepo(meta, seed, segIdx, shard)
 		if err != nil {
-			return nil, fmt.Errorf("segment %d shard %d: resolve placement: %w", segIdx, shard, err)
+			note := fmt.Sprintf("shard %d: bucket %q: %v", shard, bucketName, err)
+			unavailable = append(unavailable, note)
+			srcs[shard] = missingShardSource{err: fmt.Errorf("%s", note)}
+			continue
 		}
 		key := domain.ShardKey(meta.Prefix, meta.FileName, meta.UploadID, segIdx, shard)
 		srcs[shard] = newShardSource(ctx, repo, key, int(meta.BlockSize), totalBlocks)
 	}
-	return srcs, nil
+	return srcs, unavailable
+}
+
+// wrapSegmentError adds the segment index and, if any shard's bucket was
+// unavailable, names it - so "the segment couldn't be rebuilt" and "bucket
+// X isn't configured any more" are never reported as an opaque stripe
+// failure alone.
+func wrapSegmentError(segIdx int, err error, unavailable []string) error {
+	if len(unavailable) > 0 {
+		return fmt.Errorf("segment %d: %w (unavailable: %s)", segIdx, err, strings.Join(unavailable, "; "))
+	}
+	return fmt.Errorf("segment %d: %w", segIdx, err)
 }
 
 // downloadSegmentsToWriterAt runs up to parallel segments at once, each
 // decoding straight into dest at its own byte offset.
-func (s *FileService) downloadSegmentsToWriterAt(ctx context.Context, dest io.WriterAt, meta domain.ObjectMetadata, dec *striping.Decoder, seed uint64, overrides map[segShard]string, total, segCount, parallel int) error {
+func (s *FileService) downloadSegmentsToWriterAt(ctx context.Context, dest io.WriterAt, meta domain.ObjectMetadata, dec *striping.Decoder, seed uint64, total, segCount, parallel int) error {
 	sem := make(chan struct{}, parallel)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -131,25 +159,16 @@ func (s *FileService) downloadSegmentsToWriterAt(ctx context.Context, dest io.Wr
 			}
 
 			length := domain.SegmentLength(meta.OriginalSize, meta.SegmentSize, segIdx)
-			srcs, err := s.buildSegmentSources(cancelCtx, meta, seed, overrides, segIdx, total)
-			if err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = err
-					cancel()
-				}
-				mu.Unlock()
-				return
-			}
+			srcs, unavailable := s.buildSegmentSources(cancelCtx, meta, seed, segIdx, total)
 
 			offset := int64(segIdx) * meta.SegmentSize
 			w := &offsetWriter{w: dest, off: offset}
-			err = dec.DecodeSegment(srcs, w, length)
+			err := dec.DecodeSegment(srcs, w, length)
 			closeShardSources(srcs)
 			if err != nil {
 				mu.Lock()
 				if firstErr == nil {
-					firstErr = fmt.Errorf("segment %d: %w", segIdx, err)
+					firstErr = wrapSegmentError(segIdx, err, unavailable)
 					cancel()
 				}
 				mu.Unlock()
@@ -164,7 +183,7 @@ func (s *FileService) downloadSegmentsToWriterAt(ctx context.Context, dest io.Wr
 // each into its own buffer, but writes completed segments out to dest in
 // strict order, hashing as it writes. The reorder buffer holds at most
 // `parallel` segments' decoded bytes at a time.
-func (s *FileService) downloadSegmentsOrdered(ctx context.Context, dest io.Writer, meta domain.ObjectMetadata, dec *striping.Decoder, seed uint64, overrides map[segShard]string, total, segCount, parallel int) (string, error) {
+func (s *FileService) downloadSegmentsOrdered(ctx context.Context, dest io.Writer, meta domain.ObjectMetadata, dec *striping.Decoder, seed uint64, total, segCount, parallel int) (string, error) {
 	type segmentResult struct {
 		idx int
 		buf *bytes.Buffer
@@ -193,17 +212,13 @@ func (s *FileService) downloadSegmentsOrdered(ctx context.Context, dest io.Write
 			}
 
 			length := domain.SegmentLength(meta.OriginalSize, meta.SegmentSize, segIdx)
-			srcs, err := s.buildSegmentSources(cancelCtx, meta, seed, overrides, segIdx, total)
-			if err != nil {
-				resultsCh <- segmentResult{idx: segIdx, err: err}
-				return
-			}
+			srcs, unavailable := s.buildSegmentSources(cancelCtx, meta, seed, segIdx, total)
 
 			var buf bytes.Buffer
-			err = dec.DecodeSegment(srcs, &buf, length)
+			err := dec.DecodeSegment(srcs, &buf, length)
 			closeShardSources(srcs)
 			if err != nil {
-				resultsCh <- segmentResult{idx: segIdx, err: fmt.Errorf("segment %d: %w", segIdx, err)}
+				resultsCh <- segmentResult{idx: segIdx, err: wrapSegmentError(segIdx, err, unavailable)}
 				return
 			}
 			resultsCh <- segmentResult{idx: segIdx, buf: &buf}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -134,9 +135,9 @@ func TestUploadFileV2_DownloadWithDroppedShards(t *testing.T) {
 	seed := placement.SeedFromUploadID(meta.UploadID)
 	droppedKeys := 0
 	for _, shard := range []int{0, p.DataShards} { // one data shard, one parity shard
-		bucketName, _, err := fileService.placer.PlaceShard(seed, 0, shard)
+		bucketName, err := meta.ShardBucket(seed, 0, shard)
 		if err != nil {
-			t.Fatalf("PlaceShard: %v", err)
+			t.Fatalf("ShardBucket: %v", err)
 		}
 		shardKey := domain.ShardKey(meta.Prefix, meta.FileName, meta.UploadID, 0, shard)
 		if err := stores[bucketName].Delete(ctx, shardKey); err != nil {
@@ -190,6 +191,143 @@ func TestUploadFileV2_FailingBucketFallsBack(t *testing.T) {
 	}
 	if !bytes.Equal(out.Bytes(), data) {
 		t.Fatalf("round trip mismatch with a failing bucket: got %d bytes, want %d", out.Len(), len(data))
+	}
+}
+
+// newFileServiceWithStores builds a FileService over a fresh RoundRobinPlacer
+// registering exactly the given stores, sharing metadataRepo with any other
+// FileService built the same way. This lets a test upload with one set of
+// registered buckets and then download/delete with a different set, while
+// still reading the same stored metadata item - the scenario item 1 of
+// feedback-striping-1.md is about: placement must be derived from
+// meta.Buckets, not from whatever the live Placer happens to have
+// registered right now.
+func newFileServiceWithStores(t *testing.T, metadataRepo MetadataRepository, stores map[string]*memstore.Store) *FileService {
+	t.Helper()
+	placer := placement.NewRoundRobinPlacer()
+	for name, store := range stores {
+		if err := placer.RegisterBucket(name, store); err != nil {
+			t.Fatalf("register bucket %s: %v", name, err)
+		}
+	}
+	return NewFileService(placer, metadataRepo)
+}
+
+// TestVersion2Placement_BucketAddedAfterUpload uploads with buckets [a b c]
+// and then downloads and deletes with a Placer that additionally has bucket
+// d registered. Both must still resolve placement from the upload-time
+// meta.Buckets snapshot ([a b c]), not recompute (seed+seg+shard)%4 against
+// the now-4-bucket registry - which would scatter lookups onto the wrong
+// buckets (including d, which was never written to).
+func TestVersion2Placement_BucketAddedAfterUpload(t *testing.T) {
+	ctx := context.Background()
+	storeA := memstore.New("a", "s3")
+	storeB := memstore.New("b", "s3")
+	storeC := memstore.New("c", "gcs")
+	storeD := memstore.New("d", "s3")
+	metadataRepo := newMemMetadataRepo()
+
+	uploadSvc := newFileServiceWithStores(t, metadataRepo, map[string]*memstore.Store{"a": storeA, "b": storeB, "c": storeC})
+
+	data := makeTestData(900)
+	key := "unittest/placement-bucket-added.bin"
+	if err := uploadSvc.UploadFileV2(ctx, key, tempFileWithData(t, data), testV2Params()); err != nil {
+		t.Fatalf("UploadFileV2: %v", err)
+	}
+	meta, err := metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))
+	if err != nil {
+		t.Fatalf("GetMetadata: %v", err)
+	}
+	if len(meta.Buckets) != 3 {
+		t.Fatalf("expected 3 recorded buckets, got %d: %+v", len(meta.Buckets), meta.Buckets)
+	}
+
+	readSvc := newFileServiceWithStores(t, metadataRepo, map[string]*memstore.Store{"a": storeA, "b": storeB, "c": storeC, "d": storeD})
+
+	var out bytes.Buffer
+	if err := readSvc.DownloadFile(ctx, key, &out, true, false, true); err != nil {
+		t.Fatalf("download with bucket d added to the config: %v", err)
+	}
+	if !bytes.Equal(out.Bytes(), data) {
+		t.Fatal("content mismatch downloading with an extra bucket registered")
+	}
+	if storeD.Len() != 0 {
+		t.Errorf("bucket d was never used at upload time but has %d objects after download", storeD.Len())
+	}
+
+	if err := readSvc.DeleteFile(ctx, key); err != nil {
+		t.Fatalf("DeleteFile: %v", err)
+	}
+	for _, store := range []*memstore.Store{storeA, storeB, storeC} {
+		if store.Len() != 0 {
+			t.Errorf("bucket %s should be empty after delete, has %d objects", store.GetBucketName(), store.Len())
+		}
+	}
+	if storeD.Len() != 0 {
+		t.Errorf("bucket d should never have been touched, has %d objects", storeD.Len())
+	}
+}
+
+// TestVersion2Placement_OneBucketRemoved_StillTolerable uploads with buckets
+// [a b c] (4+2 shards split evenly, 2 per bucket) and then downloads with
+// only [a c] registered - bucket b is gone. Losing one of three buckets
+// loses exactly 2 of 6 shards, within parity_shards (2) tolerance, so the
+// download must still succeed via the decoder's spare substitution.
+func TestVersion2Placement_OneBucketRemoved_StillTolerable(t *testing.T) {
+	ctx := context.Background()
+	storeA := memstore.New("a", "s3")
+	storeB := memstore.New("b", "s3")
+	storeC := memstore.New("c", "gcs")
+	metadataRepo := newMemMetadataRepo()
+
+	uploadSvc := newFileServiceWithStores(t, metadataRepo, map[string]*memstore.Store{"a": storeA, "b": storeB, "c": storeC})
+
+	data := makeTestData(900)
+	key := "unittest/placement-one-bucket-gone.bin"
+	if err := uploadSvc.UploadFileV2(ctx, key, tempFileWithData(t, data), testV2Params()); err != nil {
+		t.Fatalf("UploadFileV2: %v", err)
+	}
+
+	readSvc := newFileServiceWithStores(t, metadataRepo, map[string]*memstore.Store{"a": storeA, "c": storeC})
+
+	var out bytes.Buffer
+	if err := readSvc.DownloadFile(ctx, key, &out, true, false, true); err != nil {
+		t.Fatalf("download with bucket b removed from the config (should still be tolerable): %v", err)
+	}
+	if !bytes.Equal(out.Bytes(), data) {
+		t.Fatal("content mismatch downloading with one bucket removed")
+	}
+}
+
+// TestVersion2Placement_TwoBucketsRemoved_FailsClearly uploads with buckets
+// [a b c] and then downloads with only [a] registered - b and c are both
+// gone, losing 4 of 6 shards, beyond parity_shards (2) tolerance. The
+// download must fail, and the error must name a missing bucket rather than
+// reporting an opaque stripe failure.
+func TestVersion2Placement_TwoBucketsRemoved_FailsClearly(t *testing.T) {
+	ctx := context.Background()
+	storeA := memstore.New("a", "s3")
+	storeB := memstore.New("b", "s3")
+	storeC := memstore.New("c", "gcs")
+	metadataRepo := newMemMetadataRepo()
+
+	uploadSvc := newFileServiceWithStores(t, metadataRepo, map[string]*memstore.Store{"a": storeA, "b": storeB, "c": storeC})
+
+	data := makeTestData(900)
+	key := "unittest/placement-two-buckets-gone.bin"
+	if err := uploadSvc.UploadFileV2(ctx, key, tempFileWithData(t, data), testV2Params()); err != nil {
+		t.Fatalf("UploadFileV2: %v", err)
+	}
+
+	readSvc := newFileServiceWithStores(t, metadataRepo, map[string]*memstore.Store{"a": storeA})
+
+	var out bytes.Buffer
+	err := readSvc.DownloadFile(ctx, key, &out, true, false, true)
+	if err == nil {
+		t.Fatal("expected an error downloading with 2 of 3 buckets removed, got nil")
+	}
+	if !strings.Contains(err.Error(), "bucket") {
+		t.Errorf("expected the error to name the missing bucket, got: %v", err)
 	}
 }
 

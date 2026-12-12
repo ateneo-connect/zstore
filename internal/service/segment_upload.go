@@ -83,7 +83,6 @@ func (s *FileService) UploadFileV2(ctx context.Context, key string, f *os.File, 
 	if err != nil {
 		return err
 	}
-	s.applyUploadTuning()
 
 	enc, err := striping.NewEncoder(p.DataShards, p.ParityShards, int(p.BlockSize))
 	if err != nil {
@@ -145,7 +144,7 @@ func (s *FileService) UploadFileV2(ctx context.Context, key string, f *os.File, 
 
 			m := segmentUploadMeta{
 				prefix: prefix, fileName: fileName, uploadID: uploadID,
-				seed: seed, segIdx: segIdx, file: f,
+				seed: seed, buckets: buckets, segIdx: segIdx, file: f,
 				offset:       int64(segIdx) * p.SegmentSize,
 				length:       domain.SegmentLength(size, p.SegmentSize, segIdx),
 				dataShards:   p.DataShards,
@@ -227,33 +226,6 @@ func (s *FileService) bucketSnapshot() ([]domain.BucketRef, error) {
 	return refs, nil
 }
 
-// applyUploadTuning tunes every registered S3 bucket's multipart upload
-// part size and concurrency down to objectstore.DefaultUploadPartSize/
-// DefaultUploadConcurrency before a version-2 upload starts.
-//
-// Repositories are shared, long-lived objects (see NewS3ObjectRepository),
-// so mutating their tuning is only safe because the CLI runs one command
-// per process and this happens once, before any segment work begins - a
-// hypothetical caller running multiple concurrent UploadFileV2/DownloadFile
-// calls against the same FileService would need its own synchronization.
-//
-// Without this, the AWS SDK's own defaults (5 MiB parts, concurrency 5)
-// mean each of the data_shards+parity_shards uploaders can buffer up to
-// 25 MiB; measured on a 1 GiB/4+2 upload, that alone accounted for most of
-// a ~270 MB peak RSS. With concurrency 1 (5 MiB floor, S3's multipart
-// minimum, can't go lower), the same shards cost 5 MiB each.
-func (s *FileService) applyUploadTuning() {
-	for _, name := range s.sortedBucketNames() {
-		repo, err := s.placer.GetRepositoryForBucket(name)
-		if err != nil {
-			continue
-		}
-		if s3repo, ok := repo.(*objectstore.S3ObjectRepository); ok {
-			s3repo.SetUploadTuning(objectstore.DefaultUploadPartSize, objectstore.DefaultUploadConcurrency)
-		}
-	}
-}
-
 func (s *FileService) sortedBucketNames() []string {
 	names := append([]string(nil), s.placer.ListBuckets()...)
 	sort.Strings(names)
@@ -266,11 +238,20 @@ func (s *FileService) sortedBucketNames() []string {
 type segmentUploadMeta struct {
 	prefix, fileName, uploadID string
 	seed                       uint64
+	buckets                    []domain.BucketRef
 	segIdx                     int
 	file                       *os.File
 	offset, length             int64
 	dataShards, parityShards   int
 	encoder                    *striping.Encoder
+}
+
+// placementMeta builds the minimal domain.ObjectMetadata ShardBucket needs:
+// just the bucket list (the upload-time snapshot) and, for the fallback
+// path, the overrides recorded so far. Primary placement never has
+// overrides yet (they are what this segment's upload is busy discovering).
+func (m segmentUploadMeta) placementMeta() domain.ObjectMetadata {
+	return domain.ObjectMetadata{Buckets: m.buckets}
 }
 
 // shardUploadResult is the outcome of one shard's upload attempt.
@@ -297,10 +278,15 @@ func (s *FileService) uploadSegmentV2(ctx context.Context, meta segmentUploadMet
 	results := make([]shardUploadResult, total)
 	var wg sync.WaitGroup
 
+	pm := meta.placementMeta()
 	for i := 0; i < total; i++ {
-		bucketName, repo, err := s.placer.PlaceShard(meta.seed, meta.segIdx, i)
+		bucketName, err := pm.ShardBucket(meta.seed, meta.segIdx, i)
 		if err != nil {
-			return fmt.Errorf("segment %d shard %d: place shard: %w", meta.segIdx, i, err)
+			return fmt.Errorf("segment %d shard %d: resolve placement: %w", meta.segIdx, i, err)
+		}
+		repo, err := s.placer.GetRepositoryForBucket(bucketName)
+		if err != nil {
+			return fmt.Errorf("segment %d shard %d: bucket %q: %w", meta.segIdx, i, bucketName, err)
 		}
 		bucketNames[i] = bucketName
 
@@ -467,20 +453,21 @@ func (s *FileService) retryShardWithFallback(ctx context.Context, meta segmentUp
 }
 
 // deleteSegmentsV2 best-effort deletes every shard of a previous version-2
-// upload, deriving keys and placement exactly as the download path would:
-// an explicit override first, the derived placement otherwise. Errors on
-// individual shards are skipped, matching DeleteFile's best-effort
-// philosophy for the legacy path.
+// upload, deriving keys and placement from meta alone - never the live
+// Placer registry (see resolveShardRepo). Errors on individual shards,
+// including a bucket meta.Buckets names that isn't registered any more,
+// are skipped, matching DeleteFile's best-effort philosophy for the
+// legacy path.
 func (s *FileService) deleteSegmentsV2(ctx context.Context, meta domain.ObjectMetadata) {
 	total := meta.DataShards + meta.ParityShards
 	seed := placement.SeedFromUploadID(meta.UploadID)
 	segCount := domain.SegmentCount(meta.OriginalSize, meta.SegmentSize)
-	overrides := overrideBucketMap(meta.PlacementOverrides)
 
 	for segIdx := 0; segIdx < segCount; segIdx++ {
 		for shard := 0; shard < total; shard++ {
-			repo, err := s.resolveShardRepo(seed, overrides, segIdx, shard)
+			repo, bucketName, err := s.resolveShardRepo(meta, seed, segIdx, shard)
 			if err != nil || repo == nil {
+				log.Debugf("cleanup of previous upload %s segment %d shard %d: bucket %q unavailable: %v", meta.UploadID, segIdx, shard, bucketName, err)
 				continue
 			}
 			key := domain.ShardKey(meta.Prefix, meta.FileName, meta.UploadID, segIdx, shard)
@@ -491,28 +478,21 @@ func (s *FileService) deleteSegmentsV2(ctx context.Context, meta domain.ObjectMe
 	}
 }
 
-// segShard identifies one shard of one segment, for looking up placement
-// overrides.
-type segShard struct{ segment, shard int }
-
-// overrideBucketMap indexes an object's PlacementOverrides by (segment,
-// shard), for quick lookup against the derived placement.
-func overrideBucketMap(overrides []domain.PlacementOverride) map[segShard]string {
-	m := make(map[segShard]string, len(overrides))
-	for _, o := range overrides {
-		m[segShard{o.Segment, o.Shard}] = o.BucketName
+// resolveShardRepo resolves the repository for one shard of one segment
+// purely from meta (domain.ObjectMetadata.ShardBucket: an explicit
+// placement override first, the bucket list it was stored with
+// otherwise), then looks that bucket name up in the live Placer registry.
+// It never calls Placer.PlaceShard: that would derive placement from
+// whatever buckets happen to be registered right now, which silently
+// changes if the config's bucket list has changed since upload (see
+// ShardBucket's doc comment). The returned bucket name is always set when
+// ShardBucket succeeds, even if the registry lookup then fails, so callers
+// can name the missing bucket in their own error/log output.
+func (s *FileService) resolveShardRepo(meta domain.ObjectMetadata, seed uint64, segIdx, shard int) (objectstore.ObjectRepository, string, error) {
+	bucketName, err := meta.ShardBucket(seed, segIdx, shard)
+	if err != nil {
+		return nil, "", err
 	}
-	return m
-}
-
-// resolveShardRepo resolves the repository for one shard of one segment:
-// an explicit placement override first, the deterministic derived
-// placement otherwise. Used by both delete and download so a shard is
-// always looked up the same way it was placed at upload time.
-func (s *FileService) resolveShardRepo(seed uint64, overrides map[segShard]string, segIdx, shard int) (objectstore.ObjectRepository, error) {
-	if bucketName, ok := overrides[segShard{segIdx, shard}]; ok {
-		return s.placer.GetRepositoryForBucket(bucketName)
-	}
-	_, repo, err := s.placer.PlaceShard(seed, segIdx, shard)
-	return repo, err
+	repo, err := s.placer.GetRepositoryForBucket(bucketName)
+	return repo, bucketName, err
 }
