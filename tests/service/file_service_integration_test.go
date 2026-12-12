@@ -52,7 +52,7 @@ func setupFileService(t *testing.T) *service.FileService {
 	}
 
 	metadataRepository := db.NewMetadataRepository(dynamoDb.Client, cfg.DynamoDBTable)
-	return service.NewFileService(placer, &metadataRepository)
+	return service.NewFileService(placer, &metadataRepository, placement.RoundRobinStrategy)
 }
 
 func TestFileService_UploadDownloadDelete_Integration(t *testing.T) {

@@ -108,7 +108,7 @@ func newTestFileService(t *testing.T) (*FileService, placement.Placer) {
 		t.Fatalf("register bucket b: %v", err)
 	}
 	repo := newMemMetadataRepo()
-	return NewFileService(placer, repo), placer
+	return NewFileService(placer, repo, placement.RoundRobinStrategy), placer
 }
 
 // reconstructObject rebuilds the original file bytes from the object metadata by

@@ -49,7 +49,7 @@ func setupTestServices(b *testing.B) (*service.FileService, *service.RawFileServ
 	}
 
 	metadataRepository := db.NewMetadataRepository(dynamoDb.Client, cfg.DynamoDBTable)
-	fileService := service.NewFileService(placer, &metadataRepository)
+	fileService := service.NewFileService(placer, &metadataRepository, placement.RoundRobinStrategy)
 	rawFileService := service.NewRawFileService(factory)
 
 	return fileService, rawFileService, cfg
@@ -84,7 +84,7 @@ func BenchmarkFileService_ErasureCoded_UploadFile(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				key := "benchmark/test-file"
 				reader := bytes.NewReader(data)
-				
+
 				err := fileService.UploadFile(context.Background(), key, reader, true, 4, 2, 3, 0, "none")
 				if err != nil {
 					b.Fatalf("UploadFile failed: %v", err)
@@ -118,7 +118,7 @@ func BenchmarkFileService_ErasureCoded_DownloadFile(b *testing.B) {
 			data := make([]byte, size.size)
 			rand.Read(data)
 			key := "benchmark/download-test-file"
-			
+
 			err := fileService.UploadFile(context.Background(), key, bytes.NewReader(data), true, 4, 2, 3, 0, "none")
 			if err != nil {
 				b.Fatalf("Setup failed: %v", err)
@@ -178,7 +178,7 @@ func BenchmarkRawFileService_UploadFile(b *testing.B) {
 					for i := 0; i < b.N; i++ {
 						key := "benchmark/raw-test-file"
 						reader := bytes.NewReader(data)
-						
+
 						err := rawFileService.UploadToRepository(context.Background(), bucketConfig.BucketName, key, reader, true, objectstore.RepositoryType(bucketConfig.Platform), bucketConfig.Region)
 						if err != nil {
 							b.Fatalf("Raw UploadFile failed: %v", err)
@@ -217,7 +217,7 @@ func BenchmarkRawFileService_DownloadFile(b *testing.B) {
 					data := make([]byte, size.size)
 					rand.Read(data)
 					key := "benchmark/raw-download-test-file"
-					
+
 					err := rawFileService.UploadToRepository(context.Background(), bucketConfig.BucketName, key, bytes.NewReader(data), true, objectstore.RepositoryType(bucketConfig.Platform), bucketConfig.Region)
 					if err != nil {
 						b.Fatalf("Setup failed: %v", err)
@@ -262,7 +262,7 @@ func BenchmarkRawFileService_CrossProvider_Comparison(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				key := "benchmark/cross-provider-test"
 				reader := bytes.NewReader(data)
-				
+
 				err := rawFileService.UploadToRepository(context.Background(), bucketConfig.BucketName, key, reader, true, objectstore.RepositoryType(bucketConfig.Platform), bucketConfig.Region)
 				if err != nil {
 					b.Fatalf("Raw UploadFile failed: %v", err)
@@ -292,7 +292,7 @@ func BenchmarkFileService_ErasureCoded_ConcurrencyComparison(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				key := "benchmark/concurrency-test"
 				reader := bytes.NewReader(data)
-				
+
 				err := fileService.UploadFile(context.Background(), key, reader, true, 4, 2, concurrency, 0, "none")
 				if err != nil {
 					b.Fatalf("UploadFile failed: %v", err)

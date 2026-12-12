@@ -36,6 +36,11 @@ type Store struct {
 	// failKeys marks specific keys as unavailable - standing in for
 	// individual dropped/corrupted shard objects.
 	failKeys map[string]bool
+
+	// openReaderCalls counts OpenReader calls, successful or not - lets a
+	// test confirm a bucket is attempted at most some limit of times (see
+	// OpenReaderCalls).
+	openReaderCalls int
 }
 
 // New creates an empty in-memory repository identifying itself as
@@ -152,11 +157,23 @@ func (s *Store) Download(ctx context.Context, key string, dest io.WriterAt, quie
 	return err
 }
 
+// OpenReaderCalls returns how many times OpenReader has been called on
+// this store, successful or not.
+func (s *Store) OpenReaderCalls() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.openReaderCalls
+}
+
 // OpenReader opens a ranged read of [offset, offset+length) of key.
 func (s *Store) OpenReader(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+
+	s.mu.Lock()
+	s.openReaderCalls++
+	s.mu.Unlock()
 
 	s.mu.RLock()
 	err := s.checkAvailable(key)
