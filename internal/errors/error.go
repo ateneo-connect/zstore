@@ -12,6 +12,8 @@ var (
 	ErrInsufficientShards       = errors.New("insufficient shards available for reconstruction")
 	ErrEmptyFile                = errors.New("cannot upload empty file")
 	ErrFileIntegrityCheck       = errors.New("file integrity check failed")
+	ErrBlockChecksum            = errors.New("shard object: block checksum mismatch")
+	ErrBadShardHeader           = errors.New("shard object: bad header")
 	ErrStripeUnrecoverable      = errors.New("stripe unrecoverable: too few blocks available for reconstruction")
 	ErrObjectHashMismatch       = errors.New("reconstructed object sha-256 does not match stored hash")
 	ErrUnknownPlacementStrategy = errors.New("unknown placement strategy")

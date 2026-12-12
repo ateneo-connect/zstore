@@ -99,6 +99,10 @@ Storage backend implementations. Defines the `ObjectRepository` interface (`Uplo
 
 An in-memory `ObjectRepository` fake used by service-layer tests: upload/download/delete against a plain map, plus `SetFailing`/`FailKey` to inject a dead bucket or a dead shard without touching real storage. It lives in its own package (not a `_test.go` helper) because several `internal/service` test files import it and a `_test.go`-defined type cannot be exported across files outside its own package.
 
+### `internal/shardobjectformat/`
+
+The on-disk byte format of one shard object: a 40-byte header (magic, version, shard/segment/upload identity, segment length, header CRC) followed by a sequence of `[crc32c][block]` frames. `Writer` frames a shard's blocks onto an `io.Writer`; `Reader` serves blocks back from a ranged-read `Opener`, validating the header once and reusing one open stream for sequential access or a single ranged read for an out-of-order block (a spare shard filling in for a missing one). It does no I/O of its own — storage of the bytes is `objectstore`'s job — and is standard library only: it implements the shared `BlockWriter`/`BlockSource` contract (defined in `internal/striping`) structurally, without importing `striping`, Reed-Solomon or any storage SDK. See [DATA_MODEL.md](DATA_MODEL.md#shard-object-format-version-2) for the byte layout.
+
 ### `internal/service/`
 
 Business logic layer.
