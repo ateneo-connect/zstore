@@ -348,7 +348,6 @@ Zstore automatically distributes shards across all configured buckets using roun
 
 Chunked objects (`--chunk-method fixed`/`equal-split`) have a few known gaps, tracked upstream:
 
-- Chunked downloads fetch all shards of every chunk instead of stopping once enough data shards are in ([#11](https://github.com/ateneo-connect/zstore/issues/11)).
 - Each chunk's shards are stored as a single DynamoDB item, so very large files (many chunks) can run into DynamoDB's 400 KB item size ceiling ([#13](https://github.com/ateneo-connect/zstore/issues/13)).
 - Passing `--chunked=false` against an object that was uploaded chunked does not work ([#14](https://github.com/ateneo-connect/zstore/issues/14)).
 
