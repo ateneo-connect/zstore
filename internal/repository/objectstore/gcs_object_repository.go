@@ -143,8 +143,13 @@ func (r *GCSObjectRepository) Delete(ctx context.Context, key string) error {
 	return nil
 }
 
-// DeletePrefix deletes all objects with the given prefix from GCS
+// DeletePrefix deletes all objects with the given prefix from GCS. prefix
+// must end in "/"; see RequireTrailingSlash.
 func (r *GCSObjectRepository) DeletePrefix(ctx context.Context, prefix string) error {
+	if err := RequireTrailingSlash(prefix); err != nil {
+		return err
+	}
+
 	bucket := r.client.Bucket(r.bucketName)
 
 	// List objects with prefix

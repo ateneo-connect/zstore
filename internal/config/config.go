@@ -5,7 +5,6 @@ import (
 	"crypto/ecdsa"
 	"fmt"
 	"os"
-	"time"
 
 	"cloud.google.com/go/storage"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -38,26 +37,9 @@ type Config struct {
 	GcsClient     *storage.Client
 	DynamoDBTable string                  `yaml:"dynamodb_table"`
 	Buckets       map[string]BucketConfig `yaml:"buckets"`
-	// UploadPartSize and UploadConcurrency tune the S3 multipart uploader
-	// used by the version-2 streaming upload path (see
-	// internal/repository/objectstore.S3ObjectRepository.SetUploadTuning).
-	UploadPartSize    int64 `yaml:"upload_part_size"`
-	UploadConcurrency int   `yaml:"upload_concurrency"`
 	// PlacementStrategy selects the placement algorithm (see
-	// internal/placement.Strategies) new version-2 uploads use.
+	// internal/placement.Strategies) new uploads use.
 	PlacementStrategy string `yaml:"placement_strategy"`
-	// ShardRetryAttempts is the maximum number of attempts (the first try
-	// plus retries) for one shard's upload before the version-2 upload
-	// path fails it.
-	ShardRetryAttempts int `yaml:"shard_retry_attempts"`
-	// CleanupTimeout bounds how long the version-2 upload path's
-	// asynchronous best-effort cleanup (after a failed upload) is allowed
-	// to run, and how long the CLI waits for it before exiting.
-	CleanupTimeout time.Duration `yaml:"cleanup_timeout"`
-	// BucketFailureLimit is how many read failures from one bucket a
-	// single version-2 download tolerates before treating it as down for
-	// the rest of that download.
-	BucketFailureLimit int `yaml:"bucket_failure_limit"`
 }
 
 // LoadConfig loads configuration from config.yaml, environment variables, or CLI flags
@@ -89,41 +71,14 @@ func LoadConfig(configPath string, rootCmd *cobra.Command) (*Config, error) {
 
 	buckets := parseBuckets()
 
-	uploadPartSize, err := ParseSize(viper.GetString("upload_part_size"))
-	if err != nil || uploadPartSize <= 0 {
-		uploadPartSize = 5 * 1024 * 1024
-	}
-	uploadConcurrency := viper.GetInt("upload_concurrency")
-	if uploadConcurrency < 1 {
-		uploadConcurrency = 1
-	}
-
-	shardRetryAttempts := viper.GetInt("shard_retry_attempts")
-	if shardRetryAttempts < 1 {
-		shardRetryAttempts = 1
-	}
-	bucketFailureLimit := viper.GetInt("bucket_failure_limit")
-	if bucketFailureLimit < 1 {
-		bucketFailureLimit = 1
-	}
-	cleanupTimeout, err := time.ParseDuration(viper.GetString("cleanup_timeout"))
-	if err != nil || cleanupTimeout <= 0 {
-		cleanupTimeout = 60 * time.Second
-	}
-
 	return &Config{
-		LogLevel:           viper.GetString("log_level"),
-		AwsConfig:          awsConfig,
-		DynamoDBRegion:     dynamoDBRegion,
-		GcsClient:          gcsClient,
-		DynamoDBTable:      viper.GetString("dynamodb_table"),
-		Buckets:            buckets,
-		UploadPartSize:     uploadPartSize,
-		UploadConcurrency:  uploadConcurrency,
-		PlacementStrategy:  viper.GetString("placement_strategy"),
-		ShardRetryAttempts: shardRetryAttempts,
-		CleanupTimeout:     cleanupTimeout,
-		BucketFailureLimit: bucketFailureLimit,
+		LogLevel:          viper.GetString("log_level"),
+		AwsConfig:         awsConfig,
+		DynamoDBRegion:    dynamoDBRegion,
+		GcsClient:         gcsClient,
+		DynamoDBTable:     viper.GetString("dynamodb_table"),
+		Buckets:           buckets,
+		PlacementStrategy: viper.GetString("placement_strategy"),
 	}, nil
 }
 
@@ -141,8 +96,20 @@ func setupViper(configPath string, rootCmd *cobra.Command) error {
 	setDefaults()
 	viper.AutomaticEnv()
 
-	if err := viper.BindPFlags(rootCmd.PersistentFlags()); err != nil {
-		return fmt.Errorf("failed to bind flags: %w", err)
+	// Bind each flag to the exact underscored key the config reads above,
+	// rather than viper.BindPFlags, which would key it by the flag's own
+	// hyphenated name - a key config.go never looks up, so the flag would
+	// be silently ignored.
+	flags := rootCmd.PersistentFlags()
+	flagBindings := map[string]string{
+		"log_level":          "log-level",
+		"dynamodb_table":     "dynamodb-table",
+		"placement_strategy": "placement-strategy",
+	}
+	for configKey, flagName := range flagBindings {
+		if err := viper.BindPFlag(configKey, flags.Lookup(flagName)); err != nil {
+			return fmt.Errorf("failed to bind flag %q: %w", flagName, err)
+		}
 	}
 
 	if err := viper.ReadInConfig(); err != nil {
@@ -164,16 +131,7 @@ func setDefaults() {
 			"platform":    "s3",
 		},
 	})
-	viper.SetDefault("upload_part_size", "5MB")
-	// 3 was the fastest setting within ~5% of the quickest run that also
-	// had the lowest peak RSS, measured on a 10 GiB upload at
-	// --parallel-segments default (see feedback-striping-1.md item 3 and
-	// the final report for the full 1/2/3/5 matrix).
-	viper.SetDefault("upload_concurrency", 3)
 	viper.SetDefault("placement_strategy", placement.RoundRobinStrategy)
-	viper.SetDefault("shard_retry_attempts", 3)
-	viper.SetDefault("cleanup_timeout", "60s")
-	viper.SetDefault("bucket_failure_limit", 3)
 }
 
 // loadAWSConfig loads AWS SDK configuration for DynamoDB with explicit region handling

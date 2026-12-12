@@ -13,19 +13,6 @@ import (
 	"github.com/schollz/progressbar/v3"
 )
 
-// DefaultUploadPartSize is the smallest part size S3 multipart upload
-// accepts (except for the final part), used as the default for version-2
-// segment uploads so that in-flight part buffers stay bounded: with
-// DefaultUploadConcurrency and one uploader per shard pipe, memory for
-// uploads scales as (data_shards+parity_shards) x parallel_segments x
-// DefaultUploadPartSize x DefaultUploadConcurrency.
-const DefaultUploadPartSize = manager.DefaultUploadPartSize
-
-// DefaultUploadConcurrency is the default number of concurrent parts each
-// uploader sends, kept at 1 since concurrency across segments and shards
-// already comes from running multiple uploaders in parallel.
-const DefaultUploadConcurrency = 1
-
 // S3ObjectRepository manages S3 interactions for objects.
 type S3ObjectRepository struct {
 	client            *s3.Client
@@ -183,8 +170,13 @@ func (r *S3ObjectRepository) Delete(ctx context.Context, key string) error {
 	return err
 }
 
-// DeletePrefix removes all objects with the given prefix from S3
+// DeletePrefix removes all objects with the given prefix from S3. prefix
+// must end in "/"; see RequireTrailingSlash.
 func (r *S3ObjectRepository) DeletePrefix(ctx context.Context, prefix string) error {
+	if err := RequireTrailingSlash(prefix); err != nil {
+		return err
+	}
+
 	// List objects with the prefix
 	listInput := &s3.ListObjectsV2Input{
 		Bucket: aws.String(r.bucketName),

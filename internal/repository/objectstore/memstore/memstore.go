@@ -20,6 +20,8 @@ import (
 	"io"
 	"strings"
 	"sync"
+
+	"github.com/zzenonn/zstore/internal/repository/objectstore"
 )
 
 // Store is an in-memory, goroutine-safe ObjectRepository.
@@ -243,8 +245,12 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 	return nil
 }
 
-// DeletePrefix removes every key starting with prefix.
+// DeletePrefix removes every key starting with prefix. prefix must end
+// in "/"; see objectstore.RequireTrailingSlash.
 func (s *Store) DeletePrefix(ctx context.Context, prefix string) error {
+	if err := objectstore.RequireTrailingSlash(prefix); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

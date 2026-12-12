@@ -32,6 +32,19 @@ type ObjectRepository interface {
 	GetStorageType() string
 }
 
+// RequireTrailingSlash rejects a prefix that does not end in "/": callers
+// build prefixes that end in "/", and a DeletePrefix implementation must
+// not append anything to a caller-supplied prefix itself (appending "/"
+// here would silently turn "data/a" into a sweep that also catches
+// sibling keys like "data/ab/..."). Every DeletePrefix implementation
+// calls this before listing anything.
+func RequireTrailingSlash(prefix string) error {
+	if !strings.HasSuffix(prefix, "/") {
+		return fmt.Errorf("DeletePrefix: prefix %q must end in \"/\"", prefix)
+	}
+	return nil
+}
+
 // IsNotFound reports whether err is the specific failure of deleting (or
 // otherwise addressing) an object that doesn't exist - treated as success,
 // not failure, by delete paths that may be asked to remove a shard more
