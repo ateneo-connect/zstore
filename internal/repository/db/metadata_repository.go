@@ -2,7 +2,6 @@ package db
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -10,6 +9,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/zzenonn/zstore/internal/domain"
+	zerrors "github.com/zzenonn/zstore/internal/errors"
 )
 
 // MetadataRepository manages DynamoDB interactions for ObjectMetadata.
@@ -61,7 +61,7 @@ func (repo *MetadataRepository) GetMetadata(ctx context.Context, prefix, fileNam
 	}
 
 	if result.Item == nil {
-		return domain.ObjectMetadata{}, errors.New("metadata not found")
+		return domain.ObjectMetadata{}, zerrors.ErrMetadataNotFound
 	}
 
 	var metadata domain.ObjectMetadata

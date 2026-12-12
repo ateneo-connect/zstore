@@ -18,16 +18,16 @@ import (
 )
 
 // shardStoreAndKey resolves the bucket's *memstore.Store and the shard's
-// key for one (segment, shard) pair of a stored version-2 object, using
-// the same placement the service itself would.
-func shardStoreAndKey(t *testing.T, fileService *FileService, stores map[string]*memstore.Store, meta domain.ObjectMetadata, segIdx, shard int) (*memstore.Store, string) {
+// key for one shard of a stored object, using the same placement the
+// service itself would.
+func shardStoreAndKey(t *testing.T, fileService *FileService, stores map[string]*memstore.Store, meta domain.ObjectMetadata, shard int) (*memstore.Store, string) {
 	t.Helper()
 	seed := placement.SeedFromUploadID(meta.UploadID)
-	bucketName, err := fileService.shardBucket(meta, seed, segIdx, shard)
+	bucketName, err := fileService.shardBucket(meta, seed, shard)
 	if err != nil {
 		t.Fatalf("shardBucket: %v", err)
 	}
-	key := domain.ShardKey(meta.Prefix, meta.FileName, meta.UploadID, segIdx, shard)
+	key := domain.ShardKey(meta.Prefix, meta.FileName, meta.UploadID, shard)
 	return stores[bucketName], key
 }
 
@@ -45,11 +45,10 @@ func blockDataOffset(blockSize int, idx int) int {
 }
 
 func TestUploadFileV2_FramedRoundTrip_VariousSizes(t *testing.T) {
-	p := testV2Params()                            // DataShards=4, ParityShards=2, SegmentSize=200, BlockSize=16
+	p := testV2Params()                            // DataShards=4, ParityShards=2, BlockSize=16
 	stripeBytes := p.DataShards * int(p.BlockSize) // 64
-	segmentBytes := int(p.SegmentSize)             // 200
 
-	sizes := []int{1, stripeBytes - 1, stripeBytes, stripeBytes + 1, segmentBytes - 1, segmentBytes, segmentBytes + 1, segmentBytes*3 + 7}
+	sizes := []int{1, stripeBytes - 1, stripeBytes, stripeBytes + 1, stripeBytes*3 - 1, stripeBytes * 3, stripeBytes*3 + 7}
 
 	for _, size := range sizes {
 		size := size
@@ -68,25 +67,21 @@ func TestUploadFileV2_FramedRoundTrip_VariousSizes(t *testing.T) {
 			}
 
 			total := p.DataShards + p.ParityShards
-			segCount := domain.SegmentCount(meta.OriginalSize, meta.SegmentSize)
-			for seg := 0; seg < segCount; seg++ {
-				segLen := domain.SegmentLength(meta.OriginalSize, meta.SegmentSize, seg)
-				stripes := domain.StripesIn(segLen, int(meta.BlockSize), meta.DataShards)
-				wantSize := int64(shardobjectformat.HeaderSize) + stripes*(4+meta.BlockSize)
-				for shard := 0; shard < total; shard++ {
-					store, shardKey := shardStoreAndKey(t, fileService, stores, meta, seg, shard)
-					raw, ok := store.Get(shardKey)
-					if !ok {
-						t.Fatalf("segment %d shard %d: shard object missing", seg, shard)
-					}
-					if int64(len(raw)) != wantSize {
-						t.Errorf("segment %d shard %d: stored size %d, want %d (40 + %d stripes * (4+%d))", seg, shard, len(raw), wantSize, stripes, meta.BlockSize)
-					}
+			for shard := 0; shard < total; shard++ {
+				store, shardKey := shardStoreAndKey(t, fileService, stores, meta, shard)
+				raw, ok := store.Get(shardKey)
+				if !ok {
+					t.Fatalf("shard %d object missing", shard)
+				}
+				header := shardHeader(meta.DataShards, meta.ParityShards, shard, uint32(meta.BlockSize), meta.UploadID, meta.OriginalSize)
+				wantSize := shardobjectformat.ObjectSize(header)
+				if int64(len(raw)) != wantSize {
+					t.Errorf("shard %d: stored size %d, want %d", shard, len(raw), wantSize)
 				}
 			}
 
 			var out bytes.Buffer
-			if err := fileService.DownloadFile(ctx, key, &out, true, false, true); err != nil {
+			if err := fileService.DownloadFile(ctx, key, &out); err != nil {
 				t.Fatalf("DownloadFile: %v", err)
 			}
 			if !bytes.Equal(out.Bytes(), data) {
@@ -101,7 +96,7 @@ func TestDownloadFileV2_OneFlippedBlockByte_RecoversAndLogsWarning(t *testing.T)
 	ctx := context.Background()
 	p := testV2Params()
 
-	data := makeTestData(900) // several stripes across 5 segments
+	data := makeTestData(900) // several stripes
 	key := "unittest/v2-one-flip.bin"
 	if err := fileService.UploadFileV2(ctx, key, tempFileWithData(t, data), p); err != nil {
 		t.Fatalf("UploadFileV2: %v", err)
@@ -111,7 +106,7 @@ func TestDownloadFileV2_OneFlippedBlockByte_RecoversAndLogsWarning(t *testing.T)
 		t.Fatalf("GetMetadata: %v", err)
 	}
 
-	store, shardKey := shardStoreAndKey(t, fileService, stores, meta, 0, 0)
+	store, shardKey := shardStoreAndKey(t, fileService, stores, meta, 0)
 	raw, ok := store.Get(shardKey)
 	if !ok {
 		t.Fatalf("shard object missing before corruption")
@@ -126,7 +121,7 @@ func TestDownloadFileV2_OneFlippedBlockByte_RecoversAndLogsWarning(t *testing.T)
 	defer log.SetLevel(prevLevel)
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out, true, false, true); err != nil {
+	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
 		t.Fatalf("DownloadFile after flipping one block byte: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
@@ -145,13 +140,12 @@ func TestDownloadFileV2_OneFlippedBlockByte_RecoversAndLogsWarning(t *testing.T)
 	}
 }
 
-// TestDownloadFileV2_ChecksumMismatchDoesNotCountTowardBucketFailureLimit
-// covers the brief's explicit rule: a checksum mismatch is data damage,
-// not a bucket failure. Three different stripes of the same shard are
-// each given one bad block (well within the bucket failure limit of 1),
-// and the download must still succeed because none of those failures
-// mark the bucket down.
-func TestDownloadFileV2_ChecksumMismatchDoesNotCountTowardBucketFailureLimit(t *testing.T) {
+// TestDownloadFileV2_RepeatedChecksumMissesInOneShard_StillSucceeds covers
+// the rule that a checksum mismatch is data damage, not a bucket failure:
+// three different stripes of the same shard are each given one bad block,
+// and the download must still succeed, substituting a spare for just
+// those three stripes while every other stripe keeps using the shard.
+func TestDownloadFileV2_RepeatedChecksumMissesInOneShard_StillSucceeds(t *testing.T) {
 	fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
 	p := testV2Params()
@@ -166,14 +160,15 @@ func TestDownloadFileV2_ChecksumMismatchDoesNotCountTowardBucketFailureLimit(t *
 		t.Fatalf("GetMetadata: %v", err)
 	}
 
-	store, shardKey := shardStoreAndKey(t, fileService, stores, meta, 0, 0)
+	store, shardKey := shardStoreAndKey(t, fileService, stores, meta, 0)
 	raw, ok := store.Get(shardKey)
 	if !ok {
 		t.Fatalf("shard object missing before corruption")
 	}
-	stripes := int(domain.StripesIn(domain.SegmentLength(meta.OriginalSize, meta.SegmentSize, 0), int(meta.BlockSize), meta.DataShards))
+	header := shardHeader(meta.DataShards, meta.ParityShards, 0, uint32(meta.BlockSize), meta.UploadID, meta.OriginalSize)
+	stripes := int(shardobjectformat.StripeCount(header))
 	if stripes < 3 {
-		t.Fatalf("test needs at least 3 stripes in segment 0, got %d", stripes)
+		t.Fatalf("test needs at least 3 stripes, got %d", stripes)
 	}
 	corrupted := raw
 	for _, stripeIdx := range []int{0, 1, 2} {
@@ -181,11 +176,9 @@ func TestDownloadFileV2_ChecksumMismatchDoesNotCountTowardBucketFailureLimit(t *
 	}
 	store.Put(shardKey, corrupted)
 
-	fileService.SetBucketFailureLimit(1)
-
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out, true, false, true); err != nil {
-		t.Fatalf("DownloadFile with 3 checksum mismatches (limit=1): %v", err)
+	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
+		t.Fatalf("DownloadFile with 3 checksum mismatches in one shard: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
 		t.Fatal("round trip mismatch with repeated checksum mismatches in one shard")
@@ -208,11 +201,11 @@ func TestDownloadFileV2_BadBlocksAcrossDifferentShards_WithinParity_Succeeds(t *
 	}
 
 	// One bad block each in parityShards different shards, each at a
-	// different stripe of segment 0 - no single stripe has more than one
-	// bad block, but the shard-level spread exercises substitution across
-	// several distinct shards within one segment.
+	// different stripe - no single stripe has more than one bad block,
+	// but the shard-level spread exercises substitution across several
+	// distinct shards.
 	for shard := 0; shard < p.ParityShards; shard++ {
-		store, shardKey := shardStoreAndKey(t, fileService, stores, meta, 0, shard)
+		store, shardKey := shardStoreAndKey(t, fileService, stores, meta, shard)
 		raw, ok := store.Get(shardKey)
 		if !ok {
 			t.Fatalf("shard %d object missing before corruption", shard)
@@ -221,7 +214,7 @@ func TestDownloadFileV2_BadBlocksAcrossDifferentShards_WithinParity_Succeeds(t *
 	}
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out, true, false, true); err != nil {
+	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
 		t.Fatalf("DownloadFile with bad blocks spread across %d shards: %v", p.ParityShards, err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
@@ -246,7 +239,7 @@ func TestDownloadFileV2_ParityManyBadBlocksInOneStripe_Succeeds(t *testing.T) {
 
 	const stripeIdx = 0
 	for shard := 0; shard < p.ParityShards; shard++ {
-		store, shardKey := shardStoreAndKey(t, fileService, stores, meta, 0, shard)
+		store, shardKey := shardStoreAndKey(t, fileService, stores, meta, shard)
 		raw, ok := store.Get(shardKey)
 		if !ok {
 			t.Fatalf("shard %d object missing before corruption", shard)
@@ -255,7 +248,7 @@ func TestDownloadFileV2_ParityManyBadBlocksInOneStripe_Succeeds(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out, true, false, true); err != nil {
+	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
 		t.Fatalf("DownloadFile with %d bad blocks in one stripe (= parity_shards): %v", p.ParityShards, err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
@@ -280,7 +273,7 @@ func TestDownloadFileV2_TooManyBadBlocksInOneStripe_FailsUnrecoverable(t *testin
 
 	const stripeIdx = 0
 	for shard := 0; shard < p.ParityShards+1; shard++ {
-		store, shardKey := shardStoreAndKey(t, fileService, stores, meta, 0, shard)
+		store, shardKey := shardStoreAndKey(t, fileService, stores, meta, shard)
 		raw, ok := store.Get(shardKey)
 		if !ok {
 			t.Fatalf("shard %d object missing before corruption", shard)
@@ -289,15 +282,12 @@ func TestDownloadFileV2_TooManyBadBlocksInOneStripe_FailsUnrecoverable(t *testin
 	}
 
 	var out bytes.Buffer
-	err = fileService.DownloadFile(ctx, key, &out, true, false, true)
+	err = fileService.DownloadFile(ctx, key, &out)
 	if err == nil {
 		t.Fatal("expected an error with more than parity_shards bad blocks in one stripe, got nil")
 	}
 	if !errors.Is(err, zerrors.ErrStripeUnrecoverable) {
 		t.Fatalf("expected ErrStripeUnrecoverable, got: %v", err)
-	}
-	if !strings.Contains(err.Error(), "segment 0") {
-		t.Errorf("expected the error to name the segment, got: %v", err)
 	}
 }
 
@@ -337,7 +327,7 @@ func TestDownloadFileV2_WholeShardCorruptionVariants_TreatedAsMissing(t *testing
 				t.Fatalf("GetMetadata: %v", err)
 			}
 
-			store, shardKey := shardStoreAndKey(t, fileService, stores, meta, 0, 0)
+			store, shardKey := shardStoreAndKey(t, fileService, stores, meta, 0)
 			raw, ok := store.Get(shardKey)
 			if !ok {
 				t.Fatalf("shard object missing before corruption")
@@ -345,7 +335,7 @@ func TestDownloadFileV2_WholeShardCorruptionVariants_TreatedAsMissing(t *testing
 			store.Put(shardKey, corruptWholeShard(kind)(raw))
 
 			var out bytes.Buffer
-			if err := fileService.DownloadFile(ctx, key, &out, true, false, true); err != nil {
+			if err := fileService.DownloadFile(ctx, key, &out); err != nil {
 				t.Fatalf("DownloadFile with one %s shard (within parity): %v", kind, err)
 			}
 			if !bytes.Equal(out.Bytes(), data) {
@@ -358,9 +348,8 @@ func TestDownloadFileV2_WholeShardCorruptionVariants_TreatedAsMissing(t *testing
 // TestDownloadFileV2_ShardFromAnotherUpload_TreatedAsMissing covers the
 // specific case of a shard whose header is internally valid (correct
 // magic, version and header CRC - it really was written by this package)
-// but belongs to a different upload: copying another object's shard 0 of
-// segment 0 into this object's key simulates a shard stored under the
-// wrong key.
+// but belongs to a different upload: copying another object's shard 0
+// into this object's key simulates a shard stored under the wrong key.
 func TestDownloadFileV2_ShardFromAnotherUpload_TreatedAsMissing(t *testing.T) {
 	fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
@@ -376,7 +365,7 @@ func TestDownloadFileV2_ShardFromAnotherUpload_TreatedAsMissing(t *testing.T) {
 		t.Fatalf("GetMetadata A: %v", err)
 	}
 
-	dataB := makeTestData(901) // same segment/shard layout at segment 0, different upload_id
+	dataB := makeTestData(901) // same shard layout, different upload_id
 	keyB := "unittest/v2-swap-b.bin"
 	if err := fileService.UploadFileV2(ctx, keyB, tempFileWithData(t, dataB), p); err != nil {
 		t.Fatalf("UploadFileV2 B: %v", err)
@@ -386,8 +375,8 @@ func TestDownloadFileV2_ShardFromAnotherUpload_TreatedAsMissing(t *testing.T) {
 		t.Fatalf("GetMetadata B: %v", err)
 	}
 
-	storeA, shardKeyA := shardStoreAndKey(t, fileService, stores, metaA, 0, 0)
-	storeB, shardKeyB := shardStoreAndKey(t, fileService, stores, metaB, 0, 0)
+	storeA, shardKeyA := shardStoreAndKey(t, fileService, stores, metaA, 0)
+	storeB, shardKeyB := shardStoreAndKey(t, fileService, stores, metaB, 0)
 	rawB, ok := storeB.Get(shardKeyB)
 	if !ok {
 		t.Fatalf("shard object for B missing")
@@ -395,7 +384,7 @@ func TestDownloadFileV2_ShardFromAnotherUpload_TreatedAsMissing(t *testing.T) {
 	storeA.Put(shardKeyA, rawB)
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, keyA, &out, true, false, true); err != nil {
+	if err := fileService.DownloadFile(ctx, keyA, &out); err != nil {
 		t.Fatalf("DownloadFile A after shard 0 was overwritten with B's shard: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), dataA) {

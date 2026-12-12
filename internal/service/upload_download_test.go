@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -54,11 +55,9 @@ func tempFileWithData(t *testing.T, data []byte) *os.File {
 
 func testV2Params() UploadV2Params {
 	return UploadV2Params{
-		DataShards:       4,
-		ParityShards:     2,
-		SegmentSize:      200,
-		BlockSize:        16,
-		ParallelSegments: 2,
+		DataShards:   4,
+		ParityShards: 2,
+		BlockSize:    16,
 	}
 }
 
@@ -66,7 +65,7 @@ func TestUploadFileV2_DownloadRoundTrip(t *testing.T) {
 	fileService, _ := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
 
-	data := makeTestData(1000) // spans several segments and stripes at SegmentSize=200, BlockSize=16
+	data := makeTestData(1000) // spans many stripes at BlockSize=16
 	src := tempFileWithData(t, data)
 	key := "unittest/v2-roundtrip.bin"
 
@@ -78,38 +77,19 @@ func TestUploadFileV2_DownloadRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetMetadata: %v", err)
 	}
-	if meta.FormatVersion != 2 {
-		t.Fatalf("expected FormatVersion 2, got %d", meta.FormatVersion)
+	if meta.FormatVersion != domain.FormatVersion {
+		t.Fatalf("expected FormatVersion %d, got %d", domain.FormatVersion, meta.FormatVersion)
 	}
 	if meta.FileSHA256 == "" {
 		t.Error("expected FileSHA256 to be populated")
 	}
 
-	// Download via a WriterAt+ReaderAt destination (a real file).
-	outFile, err := os.CreateTemp(t.TempDir(), "zstore-v2-out-*")
-	if err != nil {
-		t.Fatalf("create output file: %v", err)
+	var out bytes.Buffer
+	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
+		t.Fatalf("DownloadFile: %v", err)
 	}
-	fileService.SetParallelSegments(2)
-	if err := fileService.DownloadFile(ctx, key, outFile, true, false, true); err != nil {
-		t.Fatalf("DownloadFile (file dest): %v", err)
-	}
-	got, err := os.ReadFile(outFile.Name())
-	if err != nil {
-		t.Fatalf("read output file: %v", err)
-	}
-	if !bytes.Equal(got, data) {
-		t.Fatalf("file-dest round trip mismatch: got %d bytes, want %d", len(got), len(data))
-	}
-
-	// Download via a plain io.Writer destination (exercises the ordered
-	// reorder-buffer path, since bytes.Buffer is not an io.WriterAt).
-	var buf bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &buf, true, false, true); err != nil {
-		t.Fatalf("DownloadFile (writer dest): %v", err)
-	}
-	if !bytes.Equal(buf.Bytes(), data) {
-		t.Fatalf("writer-dest round trip mismatch: got %d bytes, want %d", buf.Len(), len(data))
+	if !bytes.Equal(out.Bytes(), data) {
+		t.Fatalf("round trip mismatch: got %d bytes, want %d", out.Len(), len(data))
 	}
 }
 
@@ -130,16 +110,16 @@ func TestUploadFileV2_DownloadWithDroppedShards(t *testing.T) {
 		t.Fatalf("GetMetadata: %v", err)
 	}
 
-	// Drop up to parityShards (2) shards of segment 0, one data and one
-	// parity index, by deleting their stored objects outright.
+	// Drop up to parityShards (2) shards, one data and one parity index,
+	// by deleting their stored objects outright.
 	seed := placement.SeedFromUploadID(meta.UploadID)
 	droppedKeys := 0
 	for _, shard := range []int{0, p.DataShards} { // one data shard, one parity shard
-		bucketName, err := fileService.shardBucket(meta, seed, 0, shard)
+		bucketName, err := fileService.shardBucket(meta, seed, shard)
 		if err != nil {
 			t.Fatalf("shardBucket: %v", err)
 		}
-		shardKey := domain.ShardKey(meta.Prefix, meta.FileName, meta.UploadID, 0, shard)
+		shardKey := domain.ShardKey(meta.Prefix, meta.FileName, meta.UploadID, shard)
 		if err := stores[bucketName].Delete(ctx, shardKey); err != nil {
 			t.Fatalf("drop shard: %v", err)
 		}
@@ -150,7 +130,7 @@ func TestUploadFileV2_DownloadWithDroppedShards(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out, true, false, true); err != nil {
+	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
 		t.Fatalf("DownloadFile after dropping 2 shards: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
@@ -158,10 +138,10 @@ func TestUploadFileV2_DownloadWithDroppedShards(t *testing.T) {
 	}
 }
 
-// TestUploadFileV2_FailingBucketFailsAndCleansUp covers the brief's "no
-// fallback bucket any more" design: a bucket that still fails after every
-// retry fails the whole upload (naming the bucket), writes no metadata,
-// and leaves no shards behind once WaitForCleanup returns.
+// TestUploadFileV2_FailingBucketFailsAndCleansUp covers the "no fallback
+// bucket" design: a bucket that still fails after every retry fails the
+// whole upload (naming the bucket), writes no metadata, and leaves no
+// shards behind once WaitForCleanup returns.
 func TestUploadFileV2_FailingBucketFailsAndCleansUp(t *testing.T) {
 	fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
@@ -196,6 +176,44 @@ func TestUploadFileV2_FailingBucketFailsAndCleansUp(t *testing.T) {
 	}
 }
 
+// TestUploadFileV2_GoroutineLeakOnFailure checks that a failed upload
+// leaves no goroutines behind: every pipe opened during uploadV2 is
+// closed and every shard-upload goroutine is waited for on every return
+// path (see uploadV2's closePipes).
+func TestUploadFileV2_GoroutineLeakOnFailure(t *testing.T) {
+	fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
+	ctx := context.Background()
+	stores["bucket-b"].SetFailing(true)
+
+	runtime.GC()
+	baseline := runtime.NumGoroutine()
+
+	src := tempFileWithData(t, makeTestData(700))
+	if err := fileService.UploadFileV2(ctx, "unittest/v2-goroutine-leak.bin", src, testV2Params()); err == nil {
+		t.Fatal("expected an error with one permanently failing bucket")
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := fileService.WaitForCleanup(waitCtx); err != nil {
+		t.Fatalf("WaitForCleanup: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	var after int
+	for {
+		runtime.GC()
+		after = runtime.NumGoroutine()
+		if after <= baseline || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if after > baseline {
+		t.Errorf("goroutine count after failed upload = %d, want <= baseline %d", after, baseline)
+	}
+}
+
 // TestUploadFileV2_BucketRecoversWithinRetryLimit covers the "retry, then
 // fail" half of the same design: a bucket that fails only at first, and
 // recovers before the shard retry limit is exhausted, must still let the
@@ -219,7 +237,7 @@ func TestUploadFileV2_BucketRecoversWithinRetryLimit(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out, true, false, true); err != nil {
+	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
 		t.Fatalf("DownloadFile: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
@@ -231,9 +249,8 @@ func TestUploadFileV2_BucketRecoversWithinRetryLimit(t *testing.T) {
 // registering exactly the given stores, sharing metadataRepo with any other
 // FileService built the same way. This lets a test upload with one set of
 // registered buckets and then download/delete with a different set, while
-// still reading the same stored metadata item - the scenario item 1 of
-// feedback-striping-1.md is about: placement must be derived from
-// meta.Buckets, not from whatever the live Placer happens to have
+// still reading the same stored metadata item: placement must be derived
+// from meta.Buckets, not from whatever the live Placer happens to have
 // registered right now.
 func newFileServiceWithStores(t *testing.T, metadataRepo MetadataRepository, stores map[string]*memstore.Store) *FileService {
 	t.Helper()
@@ -249,8 +266,8 @@ func newFileServiceWithStores(t *testing.T, metadataRepo MetadataRepository, sto
 // TestVersion2Placement_BucketAddedAfterUpload uploads with buckets [a b c]
 // and then downloads and deletes with a Placer that additionally has bucket
 // d registered. Both must still resolve placement from the upload-time
-// meta.Buckets snapshot ([a b c]), not recompute (seed+seg+shard)%4 against
-// the now-4-bucket registry - which would scatter lookups onto the wrong
+// meta.Buckets snapshot ([a b c]), not recompute (seed+shard)%4 against the
+// now-4-bucket registry - which would scatter lookups onto the wrong
 // buckets (including d, which was never written to).
 func TestVersion2Placement_BucketAddedAfterUpload(t *testing.T) {
 	ctx := context.Background()
@@ -278,7 +295,7 @@ func TestVersion2Placement_BucketAddedAfterUpload(t *testing.T) {
 	readSvc := newFileServiceWithStores(t, metadataRepo, map[string]*memstore.Store{"a": storeA, "b": storeB, "c": storeC, "d": storeD})
 
 	var out bytes.Buffer
-	if err := readSvc.DownloadFile(ctx, key, &out, true, false, true); err != nil {
+	if err := readSvc.DownloadFile(ctx, key, &out); err != nil {
 		t.Fatalf("download with bucket d added to the config: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
@@ -324,7 +341,7 @@ func TestVersion2Placement_OneBucketRemoved_StillTolerable(t *testing.T) {
 	readSvc := newFileServiceWithStores(t, metadataRepo, map[string]*memstore.Store{"a": storeA, "c": storeC})
 
 	var out bytes.Buffer
-	if err := readSvc.DownloadFile(ctx, key, &out, true, false, true); err != nil {
+	if err := readSvc.DownloadFile(ctx, key, &out); err != nil {
 		t.Fatalf("download with bucket b removed from the config (should still be tolerable): %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
@@ -355,7 +372,7 @@ func TestVersion2Placement_TwoBucketsRemoved_FailsClearly(t *testing.T) {
 	readSvc := newFileServiceWithStores(t, metadataRepo, map[string]*memstore.Store{"a": storeA})
 
 	var out bytes.Buffer
-	err := readSvc.DownloadFile(ctx, key, &out, true, false, true)
+	err := readSvc.DownloadFile(ctx, key, &out)
 	if err == nil {
 		t.Fatal("expected an error downloading with 2 of 3 buckets removed, got nil")
 	}
@@ -392,7 +409,7 @@ func TestUploadFileV2_Overwrite(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out, true, false, true); err != nil {
+	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
 		t.Fatalf("DownloadFile after overwrite: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), dataB) {
@@ -401,16 +418,45 @@ func TestUploadFileV2_Overwrite(t *testing.T) {
 
 	// The previous upload's shards must be gone from every store.
 	total := p.DataShards + p.ParityShards
-	segCountA := domain.SegmentCount(metaA.OriginalSize, metaA.SegmentSize)
-	for seg := 0; seg < segCountA; seg++ {
-		for shard := 0; shard < total; shard++ {
-			oldKey := domain.ShardKey(metaA.Prefix, metaA.FileName, metaA.UploadID, seg, shard)
-			for name, store := range stores {
-				if store.Has(oldKey) {
-					t.Errorf("old shard %s still present in bucket %s after overwrite", oldKey, name)
-				}
+	for shard := 0; shard < total; shard++ {
+		oldKey := domain.ShardKey(metaA.Prefix, metaA.FileName, metaA.UploadID, shard)
+		for name, store := range stores {
+			if store.Has(oldKey) {
+				t.Errorf("old shard %s still present in bucket %s after overwrite", oldKey, name)
 			}
 		}
+	}
+}
+
+// TestUploadFileV2_OverwriteSurvivesFailedUpload checks that overwriting an
+// existing key with an upload that then fails never destroys the old
+// object: the old upload's shards are only deleted after the new metadata
+// item has replaced the old one, and a failed upload never reaches that
+// point.
+func TestUploadFileV2_OverwriteSurvivesFailedUpload(t *testing.T) {
+	fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
+	ctx := context.Background()
+	key := "unittest/v2-overwrite-failed.bin"
+	p := testV2Params()
+
+	dataA := makeTestData(600)
+	if err := fileService.UploadFileV2(ctx, key, tempFileWithData(t, dataA), p); err != nil {
+		t.Fatalf("first UploadFileV2: %v", err)
+	}
+
+	stores["bucket-b"].SetFailing(true)
+	dataB := makeTestData(1300)
+	if err := fileService.UploadFileV2(ctx, key, tempFileWithData(t, dataB), p); err == nil {
+		t.Fatal("expected the overwrite upload to fail with bucket-b permanently failing")
+	}
+	stores["bucket-b"].SetFailing(false)
+
+	var out bytes.Buffer
+	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
+		t.Fatalf("DownloadFile after a failed overwrite: %v", err)
+	}
+	if !bytes.Equal(out.Bytes(), dataA) {
+		t.Fatal("expected the original content to still be readable after a failed overwrite")
 	}
 }
 
@@ -455,7 +501,7 @@ func TestDownloadFileV2_CancelledContext(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		var out bytes.Buffer
-		done <- fileService.DownloadFile(cancelledCtx, key, &out, true, false, true)
+		done <- fileService.DownloadFile(cancelledCtx, key, &out)
 	}()
 
 	select {
@@ -468,30 +514,24 @@ func TestDownloadFileV2_CancelledContext(t *testing.T) {
 	}
 }
 
-func TestDownloadFile_StoredVersion1ItemStillDownloads(t *testing.T) {
+// TestDownloadFile_UnsupportedFormatVersionRejected checks that a stored
+// item carrying any format_version other than domain.FormatVersion is
+// rejected with a clear error instead of being read some other way: every
+// object this binary writes or accepts is version domain.FormatVersion.
+func TestDownloadFile_UnsupportedFormatVersionRejected(t *testing.T) {
 	fileService, _ := newTestFileServiceV2(t, "bucket-a", "bucket-b")
 	ctx := context.Background()
 
-	key := "unittest/v1-fixture.bin"
-	data := makeTestData(512)
-	if err := fileService.UploadFile(ctx, key, bytes.NewReader(data), true, 4, 2, 3, 0, "none"); err != nil {
-		t.Fatalf("UploadFile (legacy): %v", err)
-	}
-
-	meta, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))
-	if err != nil {
-		t.Fatalf("GetMetadata: %v", err)
-	}
-	if meta.FormatVersion != 0 {
-		t.Fatalf("expected a version-1-style item (FormatVersion 0), got %d", meta.FormatVersion)
+	key := "unittest/unsupported-version.bin"
+	meta := domain.ObjectMetadata{Prefix: dirOf(key), FileName: baseOf(key), FormatVersion: 1}
+	if _, err := fileService.metadataRepo.CreateMetadata(ctx, meta); err != nil {
+		t.Fatalf("CreateMetadata: %v", err)
 	}
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out, true, false, true); err != nil {
-		t.Fatalf("DownloadFile on a stored version-1 item: %v", err)
-	}
-	if !bytes.Equal(out.Bytes(), data) {
-		t.Fatal("version-1 item round trip mismatch")
+	err := fileService.DownloadFile(ctx, key, &out)
+	if !errors.Is(err, zerrors.ErrUnsupportedFormatVersion) {
+		t.Fatalf("DownloadFile on a format_version=1 item: expected ErrUnsupportedFormatVersion, got %v", err)
 	}
 }
 
@@ -538,12 +578,11 @@ func TestObjectMetadata_ItemSizeIndependentOfObjectSize(t *testing.T) {
 	base := domain.ObjectMetadata{
 		Prefix:        "data",
 		FileName:      "big.bin",
-		FormatVersion: 2,
+		FormatVersion: domain.FormatVersion,
 		UploadID:      "0123456789abcdef0123456789abcdef",
 		FileSHA256:    fmt.Sprintf("%064x", 0), // 64 hex chars, like a real sha256
 		DataShards:    4,
 		ParityShards:  2,
-		SegmentSize:   1 << 30,
 		BlockSize:     1 << 20,
 		Buckets: []domain.BucketRef{
 			{StorageType: "s3", BucketName: "primary"},
@@ -581,7 +620,7 @@ func TestObjectMetadata_ItemSizeIndependentOfObjectSize(t *testing.T) {
 		t.Errorf("item size differs by %d bytes between a 1 MiB and a 100 GiB object; want it roughly constant", diff)
 	}
 	if smallSize > 1000 {
-		t.Errorf("approx item size %d bytes is larger than expected for fixed-size version-2 metadata", smallSize)
+		t.Errorf("approx item size %d bytes is larger than expected for fixed-size metadata", smallSize)
 	}
 
 	// Sanity check the digit-count assumption the test above relies on.
@@ -614,6 +653,20 @@ func TestUploadFileV2_AllBucketsFailingFails(t *testing.T) {
 	err := fileService.UploadFileV2(ctx, "unittest/v2-all-buckets-failing.bin", src, testV2Params())
 	if err == nil {
 		t.Fatal("expected an error with every bucket failing, got nil")
+	}
+}
+
+// TestUploadFileV2_NoBucketsConfigured checks that an upload with zero
+// registered buckets fails with a clear error instead of panicking on
+// the division ComputePlacement would otherwise need to do.
+func TestUploadFileV2_NoBucketsConfigured(t *testing.T) {
+	fileService, _ := newTestFileServiceV2(t) // no buckets
+	ctx := context.Background()
+
+	src := tempFileWithData(t, makeTestData(500))
+	err := fileService.UploadFileV2(ctx, "unittest/v2-no-buckets.bin", src, testV2Params())
+	if !errors.Is(err, zerrors.ErrNoBucketsConfigured) {
+		t.Fatalf("expected ErrNoBucketsConfigured, got %v", err)
 	}
 }
 
@@ -652,11 +705,14 @@ func TestUploadDownloadV2_StrategyStoredAndMismatchRejected(t *testing.T) {
 		}
 
 		var out bytes.Buffer
-		if err := fileService.DownloadFile(ctx, badKey, &out, true, false, true); !errors.Is(err, zerrors.ErrUnknownPlacementStrategy) {
+		if err := fileService.DownloadFile(ctx, badKey, &out); !errors.Is(err, zerrors.ErrUnknownPlacementStrategy) {
 			t.Errorf("DownloadFile with stored strategy %q: expected ErrUnknownPlacementStrategy, got %v", bad, err)
 		}
 		if err := fileService.DeleteFile(ctx, badKey); !errors.Is(err, zerrors.ErrUnknownPlacementStrategy) {
 			t.Errorf("DeleteFile with stored strategy %q: expected ErrUnknownPlacementStrategy, got %v", bad, err)
+		}
+		if _, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(badKey), baseOf(badKey)); err != nil {
+			t.Errorf("DeleteFile with an unknown strategy should leave the metadata in place, but GetMetadata failed: %v", err)
 		}
 	}
 }
@@ -696,88 +752,10 @@ func TestUploadDownloadV2_MixedStrategies(t *testing.T) {
 
 	downloadSvc := NewFileService(placer, metadataRepo, placement.RoundRobinStrategy)
 	var out bytes.Buffer
-	if err := downloadSvc.DownloadFile(ctx, key, &out, true, false, true); err != nil {
+	if err := downloadSvc.DownloadFile(ctx, key, &out); err != nil {
 		t.Fatalf("DownloadFile after the configured strategy changed to %q: %v", placement.RoundRobinStrategy, err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
 		t.Fatal("content mismatch downloading with a different configured strategy")
-	}
-}
-
-// downBucketTestParams returns upload parameters with exactly 3 shards
-// (2 data, 1 parity), so with 3 buckets each bucket holds exactly one
-// shard per segment - the per-segment granularity bucketFailureTracker
-// checks at makes the failure count exact and easy to reason about.
-func downBucketTestParams() UploadV2Params {
-	return UploadV2Params{
-		DataShards:       2,
-		ParityShards:     1,
-		SegmentSize:      200,
-		BlockSize:        16,
-		ParallelSegments: 1,
-	}
-}
-
-// TestDownloadFileV2_BucketDownAfterFailureLimit_SucceedsWithSpares covers
-// the per-bucket failure limit: a bucket that fails is attempted at most
-// the limit's number of times across the whole download (one shard per
-// segment here, so OpenReaderCalls counts attempts directly), and later
-// segments skip it immediately once the limit is reached - but with only
-// one of three buckets down, every segment still has enough shards to
-// reconstruct.
-func TestDownloadFileV2_BucketDownAfterFailureLimit_SucceedsWithSpares(t *testing.T) {
-	fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
-	ctx := context.Background()
-
-	data := makeTestData(900) // 5 segments at SegmentSize=200
-	key := "unittest/v2-bucket-down-ok.bin"
-	if err := fileService.UploadFileV2(ctx, key, tempFileWithData(t, data), downBucketTestParams()); err != nil {
-		t.Fatalf("UploadFileV2: %v", err)
-	}
-
-	stores["bucket-b"].SetFailing(true)
-	fileService.SetBucketFailureLimit(2)
-	fileService.SetParallelSegments(1)
-
-	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out, true, false, true); err != nil {
-		t.Fatalf("DownloadFile with one of three buckets down: %v", err)
-	}
-	if !bytes.Equal(out.Bytes(), data) {
-		t.Fatal("round trip mismatch with one bucket down")
-	}
-
-	if calls := stores["bucket-b"].OpenReaderCalls(); calls > 2 {
-		t.Errorf("bucket-b: OpenReader called %d times, want at most the failure limit (2)", calls)
-	}
-}
-
-// TestDownloadFileV2_BucketDownAfterFailureLimit_FailsWhenTooFewRemain
-// covers the other half: with only two buckets sharing 3 shards per
-// segment, the down bucket holds 2 of 3 shards on at least one segment
-// (the split alternates by segment parity), which is beyond parity_shards
-// (1) tolerance - the download must fail with a clear error naming the
-// down bucket.
-func TestDownloadFileV2_BucketDownAfterFailureLimit_FailsWhenTooFewRemain(t *testing.T) {
-	fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b")
-	ctx := context.Background()
-
-	data := makeTestData(900) // 5 segments at SegmentSize=200
-	key := "unittest/v2-bucket-down-fails.bin"
-	if err := fileService.UploadFileV2(ctx, key, tempFileWithData(t, data), downBucketTestParams()); err != nil {
-		t.Fatalf("UploadFileV2: %v", err)
-	}
-
-	stores["bucket-b"].SetFailing(true)
-	fileService.SetBucketFailureLimit(2)
-	fileService.SetParallelSegments(1)
-
-	var out bytes.Buffer
-	err := fileService.DownloadFile(ctx, key, &out, true, false, true)
-	if err == nil {
-		t.Fatal("expected an error with too few shards remaining after a bucket went down")
-	}
-	if !strings.Contains(err.Error(), "bucket-b") {
-		t.Errorf("expected the error to name the down bucket, got: %v", err)
 	}
 }
