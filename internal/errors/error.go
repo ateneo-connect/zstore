@@ -6,12 +6,14 @@ import (
 )
 
 var (
-	ErrNotImplemented        = errors.New("this function is not yet implemented")
-	ErrInvalidUser           = errors.New("invalid username or password")
-	ErrMissingRequiredFields = errors.New("missing required fields")
-	ErrInsufficientShards    = errors.New("insufficient shards available for reconstruction")
-	ErrEmptyFile             = errors.New("cannot upload empty file")
-	ErrFileIntegrityCheck    = errors.New("file integrity check failed")
+	ErrNotImplemented         = errors.New("this function is not yet implemented")
+	ErrInvalidUser            = errors.New("invalid username or password")
+	ErrMissingRequiredFields  = errors.New("missing required fields")
+	ErrInsufficientShards     = errors.New("insufficient shards available for reconstruction")
+	ErrEmptyFile              = errors.New("cannot upload empty file")
+	ErrFileIntegrityCheck     = errors.New("file integrity check failed")
+	ErrBlockChecksum          = errors.New("shard object: block checksum mismatch")
+	ErrBadShardHeader         = errors.New("shard object: bad header")
 	ErrAWSRegionNotConfigured = errors.New(`DynamoDB region not configured. Please set region using one of:
 1. config.yaml: dynamodb_region: us-east-1
 2. Environment: export AWS_REGION=us-east-1
