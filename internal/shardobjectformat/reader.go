@@ -35,7 +35,7 @@ type Reader struct {
 	haveLast bool
 	lastIdx  uint64
 
-	frameBuf []byte
+	crcBuf [4]byte
 }
 
 // NewReader creates a Reader over open, serving the blocks of a shard
@@ -44,10 +44,9 @@ type Reader struct {
 // needs nothing beyond the header to know the shard object's shape.
 func NewReader(open Opener, want Header) *Reader {
 	return &Reader{
-		open:     open,
-		want:     want,
-		blocks:   StripeCount(want),
-		frameBuf: make([]byte, frameSize(want.BlockSize)),
+		open:   open,
+		want:   want,
+		blocks: StripeCount(want),
 	}
 }
 
@@ -186,14 +185,18 @@ func (r *Reader) readRanged(idx uint64, buf []byte) error {
 	return r.readFrame(rc, idx, buf)
 }
 
-// readFrame reads one [crc32c][block] frame from src into buf, verifying
-// the checksum.
+// readFrame reads one [crc32c][block] frame from src directly into buf
+// (the CRC prefix into a fixed 4-byte scratch, the block itself straight
+// into the caller's buffer - no block_size-sized buffer of our own),
+// verifying the checksum.
 func (r *Reader) readFrame(src io.Reader, idx uint64, buf []byte) error {
-	if _, err := io.ReadFull(src, r.frameBuf); err != nil {
+	if _, err := io.ReadFull(src, r.crcBuf[:]); err != nil {
 		return fmt.Errorf("shardobjectformat: shard %d: block %d: %w", r.want.ShardIndex, idx, normalizeShortRead(err))
 	}
-	stored := binary.BigEndian.Uint32(r.frameBuf[:4])
-	copy(buf, r.frameBuf[4:])
+	stored := binary.BigEndian.Uint32(r.crcBuf[:])
+	if _, err := io.ReadFull(src, buf); err != nil {
+		return fmt.Errorf("shardobjectformat: shard %d: block %d: %w", r.want.ShardIndex, idx, normalizeShortRead(err))
+	}
 	computed := BlockChecksum(idx, buf)
 	if computed != stored {
 		return fmt.Errorf("shardobjectformat: shard %d: block %d: %w: stored %08x computed %08x", r.want.ShardIndex, idx, zerrors.ErrBlockChecksum, stored, computed)
