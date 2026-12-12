@@ -266,6 +266,7 @@ For large files that were uploaded with chunking, you can enable chunked downloa
 - `--config`: Config file path (default: ./config.yaml)
 - `--log-level`: Log level - debug, info, warn, error (default: info)
 - `--dynamodb-table`: DynamoDB table name (default: default-table)
+- `--placement-strategy`: Placement strategy new version-2 uploads use (default: `round_robin`; run `zstore upload --help` for the full list of valid strategies). Fails at startup, listing the valid strategies, if set to an unknown name. Download and delete always use the strategy an object was actually written with, not this setting - see [docs/DATA_MODEL.md](docs/DATA_MODEL.md#version-2-metadata-streaming-stripe-based-erasure-coding).
 
 ### Upload Options
 - `--data-shards`: Number of data shards for erasure coding (default: 4)
@@ -274,14 +275,19 @@ For large files that were uploaded with chunking, you can enable chunked downloa
 - `--segment-size`: Segment size for the version-2 path - the unit of parallelism, retry and placement (default: `1GB`)
 - `--block-size`: Stripe block size for the version-2 path - the unit of encoding and memory (default: `1MB`)
 - `--parallel-segments`: Number of segments to encode and upload at once, version-2 path only (default: `min(NumCPU, 4)`)
+- `--shard-retry-attempts`: Maximum attempts (first try plus retries) for one shard's upload before the version-2 upload fails it (default: 3)
+- `--cleanup-timeout`: Time budget for best-effort cleanup of a failed version-2 upload's shards, and how long the CLI waits for it to finish before exiting non-zero (default: `60s`)
 - `--concurrency`: Number of concurrent shard uploads, `--legacy` path only (default: 3)
 - `--chunk-size`: Target chunk size, `--legacy` path only (supports `16MB`, `1GB`, `512KB`). Default: `16MB`. Enables chunking automatically when set.
 - `--chunk-method`: Chunking strategy, `--legacy` path only: `fixed`, `equal-split`, or `none`. Default: `none`. Note: reduces memory but may increase API calls.
  - `--memory-limit`: Soft memory target for the operation (e.g., `512MB`, `1GB`). Sets a soft Go heap limit via `runtime/debug.SetMemoryLimit()`; does not cap allocations.
 
+A version-2 upload that still fails after `--shard-retry-attempts` attempts on some shard reports the error (naming the segment, shard and bucket) and writes no metadata; shards already written for that upload are deleted best-effort in the background, within `--cleanup-timeout`.
+
 ### Download Options
 - `--concurrency`: Number of concurrent shard downloads, pre-version-2 objects only (default: 3)
 - `--parallel-segments`: Number of segments to decode at once, version-2 objects only (default: `min(NumCPU, 4)`)
+- `--bucket-failure-limit`: Read failures tolerated from one bucket before treating it as down for the rest of the download, version-2 objects only (default: 3)
 - `--verify-integrity`: Enable CRC64 hash verification of downloaded shards, pre-version-2 objects only (default: false). Version-2 objects always verify the whole-object SHA-256.
 - `--chunked`: Download as chunked if available, pre-version-2 objects only (default: true)
  - `--memory-limit`: Soft memory target for the operation (e.g., `512MB`, `1GB`). Sets a soft Go heap limit via `runtime/debug.SetMemoryLimit()`; does not cap allocations.
@@ -320,6 +326,13 @@ buckets:
     bucket_name: another-bucket
     platform: gcs
     # region not needed for GCS
+
+# Version-2 (streaming) path tuning; see Command Options above for the
+# matching CLI flags, which take priority over these
+placement_strategy: round_robin   # see `zstore upload --help` for valid strategies
+shard_retry_attempts: 3
+cleanup_timeout: 60s
+bucket_failure_limit: 3
 ```
 
 ### Supported Platforms

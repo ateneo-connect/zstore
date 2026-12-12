@@ -9,6 +9,8 @@ Two upload paths exist side by side:
 - **Version 2 (default, `internal/service/segment_upload.go` + `segment_download.go`)** streams an object through fixed-size segments and stripes instead of holding a whole object or chunk in memory. `internal/chunking` turns the file's size into segment boundaries, `internal/striping` Reed-Solomon-encodes one small stripe at a time straight into per-shard upload streams, and `internal/domain`'s version-2 metadata fields (`FormatVersion`, `UploadID`, `FileSHA256`, ...) make shard keys and placement derivable instead of stored. See [DATA_MODEL.md](DATA_MODEL.md) and [FLOWS.md](FLOWS.md) for the full pipeline.
 - **Legacy (`internal/service/file_service.go`, `--legacy` on the CLI)** is the original whole-object and chunked-upload code, kept working for existing objects and as an explicit opt-out. `DownloadFile` dispatches between the two paths by checking whether stored metadata has `FormatVersion == 2`, so objects written by either path stay readable regardless of which path is current.
 
+Zstore does not judge the bucket/shard configuration it is given: it does not check or warn whether the configured bucket set and `data_shards`/`parity_shards` can survive an outage of any particular bucket or provider. That tradeoff is the operator's decision, made in `config.yaml`.
+
 ## High-Level Diagram
 
 ```
@@ -61,11 +63,11 @@ The Reed-Solomon stripe codec used by the version-2 path, built on `github.com/k
 
 ### `internal/domain/`
 
-Core data model. Defines `ObjectMetadata` (the DynamoDB record representing an erasure-coded file) and `ShardStorage` (per-shard storage location info), plus the version-2 fields (`FormatVersion`, `UploadID`, `FileSHA256`, `DataShards`, `SegmentSize`, `BlockSize`, `Buckets`, `PlacementOverrides`) and pure helpers (`ShardKey`, `SegmentCount`, `SegmentLength`, `StripesIn`) that compute segment/shard layout instead of storing it. These structs are the central data types passed between all layers. See [DATA_MODEL.md](DATA_MODEL.md) for field-by-field documentation.
+Core data model. Defines `ObjectMetadata` (the DynamoDB record representing an erasure-coded file) and `ShardStorage` (per-shard storage location info), plus the version-2 fields (`FormatVersion`, `UploadID`, `FileSHA256`, `DataShards`, `SegmentSize`, `BlockSize`, `Buckets`, `PlacementStrategy`) and pure helpers (`ShardKey`, `SegmentCount`, `SegmentLength`, `StripesIn`) that compute segment/shard layout instead of storing it. Placement itself is not computed here any more - see `internal/placement`. These structs are the central data types passed between all layers. See [DATA_MODEL.md](DATA_MODEL.md) for field-by-field documentation.
 
 ### `internal/errors/`
 
-Sentinel error definitions: `ErrInsufficientShards`, `ErrEmptyFile`, `ErrFileIntegrityCheck`, `ErrAWSRegionNotConfigured`, `ErrStripeUnrecoverable`, `ErrObjectHashMismatch`, etc.
+Sentinel error definitions: `ErrInsufficientShards`, `ErrEmptyFile`, `ErrFileIntegrityCheck`, `ErrAWSRegionNotConfigured`, `ErrStripeUnrecoverable`, `ErrObjectHashMismatch`, `ErrUnknownPlacementStrategy`, etc.
 
 ### `internal/integration/`
 
@@ -77,7 +79,9 @@ Logrus logger initialization based on config log level.
 
 ### `internal/placement/`
 
-Shard placement strategy. Defines the `Placer` interface (methods: `Place`, `PlaceShard`, `RegisterBucket`, `GetRepositoryForBucket`, `ListBuckets`) and the `RoundRobinPlacer` implementation. The placer sits between the service layer and storage layer, abstracting which bucket a shard goes to. `Place(shardIndex)` is the legacy round-robin method: shard `i` goes to bucket `i % numBuckets`. `PlaceShard(seed, segment, shard)` is the version-2 method: `(seed + segment + shard) % numBuckets` over buckets in stable (sorted-by-name) order, so upload and download derive the same bucket independently; `seed` comes from `placement.SeedFromUploadID(uploadID)`. A bucket that fails at upload time is not retried by `PlaceShard` itself - the service layer falls back to a different bucket and records the exception as a `domain.PlacementOverride`.
+Shard placement strategy. Defines the `Placer` interface (methods: `Place`, `ComputePlacement`, `RegisterBucket`, `GetRepositoryForBucket`, `ListBuckets`) and the `RoundRobinPlacer` implementation. The placer sits between the service layer and storage layer, abstracting which bucket a shard goes to. `Place(shardIndex)` is the legacy round-robin method: shard `i` goes to bucket `i % numBuckets`. `ComputePlacement(buckets, seed, segment, shard)` is the version-2 method: `(seed + segment + shard) % len(buckets)` over the exact bucket list and order given - it is pure, depending only on its arguments, never on whatever buckets happen to be registered on the Placer instance it's called on. `seed` comes from `placement.SeedFromUploadID(uploadID)`.
+
+`registry.go` holds the strategy registry: a `map[string]func() Placer` (currently just `round_robin`), `New(name)` to construct a fresh, unregistered instance of a named strategy (an unknown name wraps `errors.ErrUnknownPlacementStrategy`), and `Strategies()` for the sorted list of valid names. Adding a placer is one line in the map; there is no `init()` self-registration. The service layer uses this registry twice: `cmd` builds the *configured* strategy once at startup for new uploads, and `FileService` separately resolves each object's own *stored* strategy name on download/delete (caching one instance per name), so an object stays readable after the configuration switches strategies. A bucket that fails at upload time is retried (see `internal/service/segment_upload.go`); there is no fallback to a different bucket any more.
 
 ### `internal/repository/db/`
 
@@ -99,8 +103,8 @@ An in-memory `ObjectRepository` fake used by service-layer tests: upload/downloa
 
 Business logic layer.
 
-- **`file_service.go`** — `FileService` orchestrates the legacy erasure-coded operations: upload (shard + distribute + store metadata), download (fetch metadata + download shards with dynamic concurrency + reconstruct), delete (remove shards from all buckets + delete metadata), and list. `DownloadFile` also dispatches version-2 items (`FormatVersion == 2`) to `downloadFileV2`; everything else is unchanged.
-- **`segment_upload.go` / `segment_download.go`** — The version-2 streaming path: `UploadFileV2` plans segments, places shards, runs up to `--parallel-segments` segments at once (each striping straight into upload streams via `io.Pipe`), computes the whole-object SHA-256 concurrently, and writes metadata last. `downloadFileV2` opens each segment's shard sources, decodes straight into an `io.WriterAt` destination when available (else an ordered reorder buffer), and verifies the SHA-256 at the end. See [FLOWS.md](FLOWS.md) for the full sequence.
+- **`file_service.go`** — `FileService` orchestrates the legacy erasure-coded operations: upload (shard + distribute + store metadata), download (fetch metadata + download shards with dynamic concurrency + reconstruct), delete (remove shards from all buckets + delete metadata), and list. `DownloadFile` also dispatches version-2 items (`FormatVersion == 2`) to `downloadFileV2`; `DeleteFile` dispatches them to a version-2-specific shard delete; everything else is unchanged. Also holds `resolveStrategy`/`shardBucket` (look up an object's own stored placement strategy, cached per name, and compute one shard's bucket from it) and `WaitForCleanup` (blocks until a failed upload's asynchronous shard cleanup finishes, or a deadline passes).
+- **`segment_upload.go` / `segment_download.go`** — The version-2 streaming path: `UploadFileV2` plans segments, places shards via `ComputePlacement`, runs up to `--parallel-segments` segments at once (each striping straight into upload streams via `io.Pipe`), retries a shard that fails upload up to `--shard-retry-attempts` times, computes the whole-object SHA-256 concurrently, and writes metadata last. If a shard still fails, the whole upload fails (naming the bucket and shard) and a detached goroutine best-effort deletes every shard key the upload's segments could have written, within `--cleanup-timeout`. `downloadFileV2` opens each segment's shard sources (skipping any bucket a `bucketFailureTracker` has already marked down for this download, after `--bucket-failure-limit` failures), decodes straight into an `io.WriterAt` destination when available (else an ordered reorder buffer), and verifies the SHA-256 at the end. See [FLOWS.md](FLOWS.md) for the full sequence.
 - **`shard_stream.go`** — The seam between `striping`'s `BlockWriter`/`BlockSource` contract and the shard byte format on the wire: `newShardWriter`/`newShardSource` currently write/read a plain, unframed concatenation of blocks. This is the only place that will change when the shard object format (header + per-block CRC32C, tracked separately) lands.
 - **`erasure_coding_service.go`** — Reed-Solomon encoding/decoding functions for the legacy path. `ShardFile` splits data into shards and computes CRC64 hashes. `ReconstructFile` and `ReconstructFileFromPaths` rebuild original data from available shards.
 - **`raw_file_service.go`** — `RawFileService` provides direct upload/download/delete to a specific bucket without erasure coding or metadata, using the `ObjectRepositoryFactory`.
@@ -123,7 +127,7 @@ The `Download` method takes an `io.WriterAt` (not `io.Writer`) because the S3 do
 
 ### `Placer` (`internal/placement/`)
 
-Abstracts shard-to-bucket mapping. The `Place(shardIndex)` method (legacy) returns which bucket and repository to use via simple round robin. `PlaceShard(seed, segment, shard)` (version-2) is the deterministic, derivable equivalent described above. `GetRepositoryForBucket(name)` is used during downloads when the bucket is already known from metadata (legacy) or from a placement override (version-2).
+Abstracts shard-to-bucket mapping. The `Place(shardIndex)` method (legacy) returns which bucket and repository to use via simple round robin. `ComputePlacement(buckets, seed, segment, shard)` (version-2) is the deterministic, derivable equivalent described above - pure, so any registered strategy can compute placement for any object regardless of which buckets it was itself constructed with. `GetRepositoryForBucket(name)` is used during downloads when the bucket is already known from metadata (legacy) or computed from it (version-2).
 
 ### `MetadataRepository` (defined in `internal/service/file_service.go`)
 
@@ -137,7 +141,7 @@ Interface for metadata CRUD. Implemented by `db.MetadataRepository`. Methods: `C
 2. `loadAWSConfig()` — creates AWS SDK config with DynamoDB region
 3. `loadGCSClient()` — creates GCS client
 4. `db.NewDatabase()` — creates DynamoDB + Tagging API clients
-5. `initRepositories()` — creates `ObjectRepositoryFactory`, creates `RoundRobinPlacer`, iterates configured buckets and registers each with the placer via the factory
+5. `initRepositories()` — builds the configured placement strategy via `placement.New(cfg.PlacementStrategy)` (fails startup fast on an unknown name, listing `placement.Strategies()`), creates `ObjectRepositoryFactory`, iterates configured buckets and registers each with the placer via the factory
 6. `db.NewMetadataRepository()` — creates metadata repository with DynamoDB client
-7. `service.NewFileService(placer, metadataRepo)` — creates the erasure-coded file service
+7. `service.NewFileService(placer, metadataRepo, cfg.PlacementStrategy)` — creates the erasure-coded file service, storing the configured strategy's name for new version-2 uploads
 8. `service.NewRawFileService(factory)` — creates the raw file service
