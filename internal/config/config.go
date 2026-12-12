@@ -131,7 +131,11 @@ func setDefaults() {
 		},
 	})
 	viper.SetDefault("upload_part_size", "5MB")
-	viper.SetDefault("upload_concurrency", 2)
+	// 3 was the fastest setting within ~5% of the quickest run that also
+	// had the lowest peak RSS, measured on a 10 GiB upload at
+	// --parallel-segments default (see feedback-striping-1.md item 3 and
+	// the final report for the full 1/2/3/5 matrix).
+	viper.SetDefault("upload_concurrency", 3)
 }
 
 // loadAWSConfig loads AWS SDK configuration for DynamoDB with explicit region handling

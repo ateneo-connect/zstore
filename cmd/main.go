@@ -61,7 +61,7 @@ func setupFlags() {
 	rootCmd.PersistentFlags().String("log-level", "info", "log level (debug, info, warn, error)")
 	rootCmd.PersistentFlags().String("dynamodb-table", "default-table", "DynamoDB table name")
 	rootCmd.PersistentFlags().String("upload-part-size", "5MB", "S3 multipart upload part size for the version-2 upload path (minimum 5MB)")
-	rootCmd.PersistentFlags().Int("upload-concurrency", 2, "S3 multipart upload concurrency (parts in flight per shard) for the version-2 upload path")
+	rootCmd.PersistentFlags().Int("upload-concurrency", 3, "S3 multipart upload concurrency (parts in flight per shard) for the version-2 upload path")
 }
 
 var initCmd = &cobra.Command{
