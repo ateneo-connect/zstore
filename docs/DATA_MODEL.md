@@ -126,6 +126,45 @@ For a file uploaded with 4 data shards and 2 parity shards across 2 buckets:
 | Update metadata | `PutItem` (full replacement) | Full item |
 | Delete metadata | `DeleteItem` | PK=prefix, SK=file_name |
 
+## Version-2 metadata (streaming stripe-based erasure coding)
+
+Objects written by the version-2 upload path (`internal/service/segment_upload.go`, the default upload path) carry a second set of fields on the same `ObjectMetadata` struct and the same DynamoDB table/item - there is no separate table or migration. An item without `format_version` is a pre-version-2 item and is read entirely through the legacy fields above; `DownloadFile` checks `FormatVersion == 2` to decide which set of fields to trust.
+
+```go
+// Added to ObjectMetadata (internal/domain/object_metadata.go):
+FormatVersion      int                 `dynamodbav:"format_version,omitempty"`
+UploadID           string              `dynamodbav:"upload_id,omitempty"`
+FileSHA256         string              `dynamodbav:"file_sha256,omitempty"`
+DataShards         int                 `dynamodbav:"data_shards,omitempty"`
+SegmentSize        int64               `dynamodbav:"segment_size,omitempty"`
+BlockSize          int64               `dynamodbav:"block_size,omitempty"`
+Buckets            []BucketRef         `dynamodbav:"buckets,omitempty"`
+PlacementOverrides []PlacementOverride `dynamodbav:"placement_overrides,omitempty"`
+```
+
+`ParityShards` and `OriginalSize` are shared with the legacy fields above - a version-2 item sets those two plus the ones listed here, and leaves `ShardSize`/`ShardHashes`/`ChunkSize`/`TotalChunks`/`Chunks` at their zero values.
+
+### Fields
+
+- **`FormatVersion`** - `2` for every item this path writes. Its absence (the Go zero value, `0`) is exactly how `DownloadFile` recognizes a pre-version-2 item; this field is never written as `0` by new code.
+- **`UploadID`** - a random 32-character hex id minted once per upload attempt (`generateUploadID` in `segment_upload.go`). Nothing about shard location is stored: shard keys (`domain.ShardKey`) and placement (`placement.SeedFromUploadID` + `Placer.PlaceShard`) are both derived from it, so the metadata item does not grow with segment or shard count. Overwriting a key uploads under a fresh `UploadID`, swaps this metadata item to point at it, and only then deletes the previous `UploadID`'s shards - so a crash or failure mid-overwrite always leaves either the old or the new object fully readable, never a mix.
+- **`FileSHA256`** - the SHA-256 of the whole original object, computed while uploading (a dedicated sequential read pass, run concurrently with the per-segment encode/upload work) and re-verified while downloading. A mismatch on download returns `errors.ErrObjectHashMismatch`.
+- **`DataShards`** - the number of data shards (`ParityShards`, shared with the legacy fields, is the number of parity shards). `DataShards + ParityShards` is the total shard count per segment.
+- **`SegmentSize`** - the target size in bytes of a segment, the unit of upload parallelism, retry and placement (default 1 GiB, `--segment-size`).
+- **`BlockSize`** - the size in bytes of one stripe block - one shard's share of one stripe, the unit of encoding and memory (default 1 MiB, `--block-size`).
+- **`Buckets`** - a snapshot, in the same stable (sorted-by-name) order `PlaceShard` uses, of which buckets and storage types were registered at upload time. This is informational only: both upload and download always re-derive placement from the live `Placer`'s currently registered buckets, not from this snapshot, so a `Placer` reconfigured between upload and download (buckets added, removed, or renamed) is not reflected here and is not handled - see the final report for this decision.
+- **`PlacementOverrides`** - the exceptions, and only the exceptions: entries recorded for a shard whose derived bucket's upload failed and which was stored in a different bucket instead (`{segment, shard, bucket_name}`). Most objects have none. Both `downloadFileV2` and the overwrite cleanup path check this list first, before falling back to the derived placement, for every shard.
+
+### Why the item stays a fixed size
+
+Nothing above scales with object size:
+
+- Segment count, segment lengths, stripes per segment and shard object sizes are all *computed* from `OriginalSize`, `SegmentSize`, `BlockSize` and the shard counts (`domain.SegmentCount`, `domain.SegmentLength`, `domain.StripesIn`) - never stored.
+- Shard keys are computed (`domain.ShardKey`), not stored as a list - this is what let the old `shard_hashes`/`chunks` lists (which did grow with chunk/shard count, see #13) go away for this path.
+- `PlacementOverrides` only grows when a bucket actually failed during that upload; it is empty for the overwhelming majority of uploads.
+
+A test (`TestObjectMetadata_ItemSizeIndependentOfObjectSize` in `internal/service`) asserts this directly: the marshalled item size for synthetic 1 MiB and 100 GiB objects differs only by the few extra decimal digits in `OriginalSize`, not by anything proportional to the 100,000x size difference.
+
 ## Migration System
 
 Migrations are tracked using AWS Resource Groups Tagging API tags on DynamoDB table resources, not a separate migrations table.
