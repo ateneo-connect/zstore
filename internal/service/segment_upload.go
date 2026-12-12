@@ -188,6 +188,7 @@ func (s *FileService) UploadFileV2(ctx context.Context, key string, f *os.File, 
 				length:       domain.SegmentLength(size, p.SegmentSize, segIdx),
 				dataShards:   p.DataShards,
 				parityShards: p.ParityShards,
+				blockSize:    p.BlockSize,
 				encoder:      enc,
 			}
 			if err := s.uploadSegmentV2(uploadCtx, m, shardRetryLimit); err != nil {
@@ -329,6 +330,7 @@ type segmentUploadMeta struct {
 	file                       *os.File
 	offset, length             int64
 	dataShards, parityShards   int
+	blockSize                  int64
 	encoder                    *striping.Encoder
 }
 
@@ -369,8 +371,12 @@ func (s *FileService) uploadSegmentV2(ctx context.Context, meta segmentUploadMet
 		key := domain.ShardKey(meta.prefix, meta.fileName, meta.uploadID, meta.segIdx, i)
 		pr, pw := io.Pipe()
 		pws[i] = pw
-		wrapped[i] = &discardingShardWriter{inner: newShardWriter(pw)}
 
+		// Start the shard's upload (reading from pr) before constructing
+		// its Writer below: shardobjectformat.NewWriter writes the
+		// header to pw immediately, and io.Pipe's Write blocks until
+		// something reads - with no reader running yet, that write
+		// would deadlock this loop.
 		wg.Add(1)
 		go func(i int, key string, repo objectstore.ObjectRepository, pr *io.PipeReader) {
 			defer wg.Done()
@@ -378,6 +384,15 @@ func (s *FileService) uploadSegmentV2(ctx context.Context, meta segmentUploadMet
 			pr.Close()
 			results[i] = shardUploadResult{bucketName: bucketNames[i], err: err}
 		}(i, key, repo, pr)
+
+		header := shardHeader(meta.dataShards, meta.parityShards, i, uint32(meta.blockSize), meta.segIdx, meta.uploadID, meta.length)
+		sw, err := newShardWriter(pw, header)
+		if err != nil {
+			pw.CloseWithError(err)
+			wrapped[i] = &discardingShardWriter{err: err}
+			continue
+		}
+		wrapped[i] = &discardingShardWriter{inner: sw}
 	}
 
 	dst := make([]striping.BlockWriter, total)
@@ -456,8 +471,8 @@ func (discardBlockWriter) Close() error                        { return nil }
 // uploadSegmentV2 counts as attempt 1), with a short backoff between
 // attempts. Each attempt re-encodes meta's segment from scratch, uploading
 // only shardIdx's output (every other shard's blocks are discarded): a
-// plain unframed shard stream (see shard_stream.go) cannot be replayed from
-// a partially-consumed pipe without buffering it, and re-encoding from the
+// framed shard stream (see shard_stream.go) cannot be replayed from a
+// partially-consumed pipe without buffering it, and re-encoding from the
 // source file is simpler and still bounded to one segment's data. If every
 // attempt fails, the returned error names the segment, shard and bucket.
 func (s *FileService) retryShardUpload(ctx context.Context, meta segmentUploadMeta, shardIdx int, bucketName string, repo objectstore.ObjectRepository, maxAttempts int) error {
@@ -473,15 +488,9 @@ func (s *FileService) retryShardUpload(ctx context.Context, meta segmentUploadMe
 
 		key := domain.ShardKey(meta.prefix, meta.fileName, meta.uploadID, meta.segIdx, shardIdx)
 		pr, pw := io.Pipe()
-		dst := make([]striping.BlockWriter, total)
-		for i := range dst {
-			if i == shardIdx {
-				dst[i] = newShardWriter(pw)
-			} else {
-				dst[i] = discardBlockWriter{}
-			}
-		}
 
+		// Start the reading goroutine before constructing the shard's
+		// Writer below - see the matching comment in uploadSegmentV2.
 		uploadErrCh := make(chan error, 1)
 		go func() {
 			_, err := repo.Upload(ctx, key, pr, true)
@@ -489,8 +498,21 @@ func (s *FileService) retryShardUpload(ctx context.Context, meta segmentUploadMe
 			uploadErrCh <- err
 		}()
 
+		dst := make([]striping.BlockWriter, total)
+		for i := range dst {
+			dst[i] = discardBlockWriter{}
+		}
+		header := shardHeader(meta.dataShards, meta.parityShards, shardIdx, uint32(meta.blockSize), meta.segIdx, meta.uploadID, meta.length)
+		sw, headerErr := newShardWriter(pw, header)
+		if headerErr == nil {
+			dst[shardIdx] = sw
+		}
+
 		segReader := io.NewSectionReader(meta.file, meta.offset, meta.length)
 		encErr := meta.encoder.EncodeSegment(segReader, meta.length, dst)
+		if encErr == nil {
+			encErr = headerErr
+		}
 		if encErr != nil {
 			pw.CloseWithError(encErr)
 		} else {

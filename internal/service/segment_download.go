@@ -10,13 +10,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
 	"sync"
 
 	"github.com/zzenonn/zstore/internal/domain"
-	"github.com/zzenonn/zstore/internal/errors"
+	zerrors "github.com/zzenonn/zstore/internal/errors"
 	"github.com/zzenonn/zstore/internal/placement"
 	"github.com/zzenonn/zstore/internal/striping"
 )
@@ -96,7 +97,7 @@ func (s *FileService) downloadFileV2(ctx context.Context, dest io.Writer, meta d
 	}
 
 	if fileSHA != meta.FileSHA256 {
-		return fmt.Errorf("%w: got %s, want %s", errors.ErrObjectHashMismatch, fileSHA, meta.FileSHA256)
+		return fmt.Errorf("%w: got %s, want %s", zerrors.ErrObjectHashMismatch, fileSHA, meta.FileSHA256)
 	}
 	return nil
 }
@@ -166,7 +167,13 @@ type trackedShardSource struct {
 func (t *trackedShardSource) ReadBlock(idx uint64, buf []byte) error {
 	err := t.inner.ReadBlock(idx, buf)
 	if err != nil {
-		t.tracker.recordFailure(t.bucketName)
+		// A block checksum mismatch is data damage, not a bucket
+		// failure - the read itself succeeded, the bytes it returned
+		// didn't check out. Only count failures that mean the bucket
+		// or shard was actually unreachable toward the limit.
+		if !errors.Is(err, zerrors.ErrBlockChecksum) {
+			t.tracker.recordFailure(t.bucketName)
+		}
 		t.notes.add(fmt.Sprintf("bucket %q: read failed: %v", t.bucketName, err))
 	}
 	return err
@@ -203,7 +210,6 @@ func (m missingShardSource) ReadBlock(_ uint64, _ []byte) error { return m.err }
 // lists if the segment ultimately can't be rebuilt (see wrapSegmentError).
 func (s *FileService) buildSegmentSources(ctx context.Context, meta domain.ObjectMetadata, seed uint64, segIdx, total int, tracker *bucketFailureTracker) ([]striping.BlockSource, []string, *failureNotes) {
 	length := domain.SegmentLength(meta.OriginalSize, meta.SegmentSize, segIdx)
-	totalBlocks := uint64(domain.StripesIn(length, int(meta.BlockSize), meta.DataShards))
 
 	srcs := make([]striping.BlockSource, total)
 	notes := &failureNotes{}
@@ -230,7 +236,8 @@ func (s *FileService) buildSegmentSources(ctx context.Context, meta domain.Objec
 			continue
 		}
 		key := domain.ShardKey(meta.Prefix, meta.FileName, meta.UploadID, segIdx, shard)
-		inner := newShardSource(ctx, repo, key, int(meta.BlockSize), totalBlocks)
+		want := shardHeader(meta.DataShards, meta.ParityShards, shard, uint32(meta.BlockSize), segIdx, meta.UploadID, length)
+		inner := newShardSource(ctx, repo, bucketName, key, segIdx, want)
 		srcs[shard] = &trackedShardSource{inner: inner, bucketName: bucketName, tracker: tracker, notes: notes}
 	}
 	return srcs, unavailable, notes

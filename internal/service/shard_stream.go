@@ -1,114 +1,120 @@
 // Package service provides the core business logic for the erasure coding
 // object storage system. This file is the single seam between the
 // striping codec's BlockWriter/BlockSource contract and the shard byte
-// format on the wire.
-//
-// Issue #16 (shardobjectformat, built in parallel on another branch) adds a
-// framed shard format: a header plus a CRC32C in front of every block.
-// Until that package merges, version-2 shards are written and read as a
-// plain, unframed concatenation of blocks - newShardWriter and
-// newShardSource are the only two places that know this. Switching to the
-// framed format later means replacing the bodies of these two functions
-// with shardobjectformat.Writer / shardobjectformat.Reader; nothing else in
-// the upload/download paths needs to change.
+// format on the wire: every version-2 shard object is framed with
+// internal/shardobjectformat - a 40-byte header plus a CRC32C in front of
+// every block - so every block is checksummed on write and verified on
+// read.
 package service
 
 import (
 	"context"
+	"fmt"
 	"io"
 
+	log "github.com/sirupsen/logrus"
 	"github.com/zzenonn/zstore/internal/repository/objectstore"
+	"github.com/zzenonn/zstore/internal/shardobjectformat"
 	"github.com/zzenonn/zstore/internal/striping"
 )
 
-// newShardWriter adapts a plain io.WriteCloser (the write side of a shard
-// stream) into a striping.BlockWriter. It writes each block as-is, with no
-// header and no per-block checksum, relying on the contract that blocks
-// arrive in index order.
-func newShardWriter(w io.WriteCloser) striping.BlockWriter {
-	return &plainShardWriter{w: w}
+// shardHeader builds the header a shard object at this position is
+// expected to carry, for both the write side (so the header actually
+// written matches) and the read side (so Reader.Validate catches a shard
+// stored under the wrong key, segment, shard index or upload).
+func shardHeader(dataShards, parityShards, shardIndex int, blockSize uint32, segIdx int, uploadID string, segmentLength int64) shardobjectformat.Header {
+	return shardobjectformat.Header{
+		Version:       shardobjectformat.FormatVersion,
+		DataShards:    uint8(dataShards),
+		ParityShards:  uint8(parityShards),
+		ShardIndex:    uint8(shardIndex),
+		BlockSize:     blockSize,
+		SegmentIndex:  uint32(segIdx),
+		UploadHash:    shardobjectformat.UploadHash(uploadID),
+		SegmentLength: uint64(segmentLength),
+	}
 }
 
-type plainShardWriter struct {
-	w io.WriteCloser
-}
-
-func (p *plainShardWriter) WriteBlock(_ uint64, block []byte) error {
-	_, err := p.w.Write(block)
-	return err
-}
-
-func (p *plainShardWriter) Close() error {
-	return p.w.Close()
+// newShardWriter frames w, the write side of a shard stream, with the
+// shard object format: shardobjectformat.Writer already implements
+// striping.BlockWriter structurally (WriteBlock, Close), so this only
+// writes h's header immediately. The caller must already have a reader
+// draining the other end of w before calling this - see
+// uploadSegmentV2's and retryShardUpload's goroutine order, which starts
+// the shard's upload (reading) goroutine before constructing its writer.
+func newShardWriter(w io.Writer, h shardobjectformat.Header) (striping.BlockWriter, error) {
+	return shardobjectformat.NewWriter(w, h)
 }
 
 // newShardSource adapts a ranged-read object repository into a
-// striping.BlockSource for a plain, unframed shard stream: block idx lives
-// at byte offset idx*blockSize in the object, with no header to skip, and
-// the object is exactly totalBlocks*blockSize bytes long (the last block is
-// zero-padded, never partial - see Encoder.EncodeSegment).
+// striping.BlockSource for one shard object in the shard object format,
+// verifying every block's checksum on read. want is the header this shard
+// is expected to carry. A bad or mismatching header, or an object whose
+// size disagrees with what want's segment length implies, makes every
+// read of this shard fail - the decoder then treats the whole shard as
+// missing for the segment, not just one block of it. A single block whose
+// checksum doesn't match fails only that one read; the decoder retries
+// the same shard at the next stripe (see Decoder.DecodeSegment).
 //
-// The healthy case - the decoder reading blocks 0, 1, 2, ... in order - is
-// the common one, so ReadBlock keeps one ranged read open across
-// sequential calls instead of opening a new one per block; a single shard
-// then costs one GET, not one per block. Only a call for an index other
-// than the one the open read is positioned at (random access, which only
-// happens when the decoder is substituting a spare after a failure) closes
-// it and opens a fresh ranged read at the new position.
-func newShardSource(ctx context.Context, repo objectstore.ObjectRepository, key string, blockSize int, totalBlocks uint64) striping.BlockSource {
-	return &plainShardSource{ctx: ctx, repo: repo, key: key, blockSize: int64(blockSize), totalBlocks: totalBlocks}
+// Every rejected block or shard is logged at warn level, naming the
+// bucket, key, segment and stripe.
+func newShardSource(ctx context.Context, repo objectstore.ObjectRepository, bucketName, key string, segIdx int, want shardobjectformat.Header) striping.BlockSource {
+	s := &formattedShardSource{
+		ctx: ctx, repo: repo, bucketName: bucketName, key: key, segIdx: segIdx,
+		wantSize: shardobjectformat.ObjectSize(want),
+	}
+	s.reader = shardobjectformat.NewReader(s.open, want)
+	return s
 }
 
-type plainShardSource struct {
-	ctx         context.Context
-	repo        objectstore.ObjectRepository
-	key         string
-	blockSize   int64
-	totalBlocks uint64
+type formattedShardSource struct {
+	ctx        context.Context
+	repo       objectstore.ObjectRepository
+	bucketName string
+	key        string
+	segIdx     int
+	wantSize   int64
 
-	stream  io.ReadCloser
-	nextIdx uint64
+	reader *shardobjectformat.Reader
+
+	sizeErr error
 }
 
-func (p *plainShardSource) ReadBlock(idx uint64, buf []byte) error {
-	if p.stream != nil && idx != p.nextIdx {
-		p.stream.Close()
-		p.stream = nil
+// open implements shardobjectformat.Opener over repo.OpenReader, latching
+// a permanent error the first time the backend reports a total object
+// size that disagrees with what the header implies: an object stored with
+// the wrong number of stripes (truncated, or with extra trailing bytes)
+// is invalid regardless of which individual blocks within it still check
+// out.
+func (s *formattedShardSource) open(off, n int64) (io.ReadCloser, error) {
+	if s.sizeErr != nil {
+		return nil, s.sizeErr
 	}
-
-	if p.stream == nil {
-		if idx >= p.totalBlocks {
-			return io.EOF
-		}
-		off := int64(idx) * p.blockSize
-		length := int64(p.totalBlocks-idx) * p.blockSize
-		rc, err := p.repo.OpenReader(p.ctx, p.key, off, length)
-		if err != nil {
-			return err
-		}
-		p.stream = rc
-		p.nextIdx = idx
+	rc, total, err := s.repo.OpenReader(s.ctx, s.key, off, n)
+	if err != nil {
+		return nil, err
 	}
-
-	if _, err := io.ReadFull(p.stream, buf); err != nil {
-		p.stream.Close()
-		p.stream = nil
-		return err
+	if total >= 0 && total != s.wantSize {
+		rc.Close()
+		s.sizeErr = fmt.Errorf("shard object size %d, want %d", total, s.wantSize)
+		return nil, s.sizeErr
 	}
-	p.nextIdx++
-	return nil
+	return rc, nil
 }
 
-// Close releases the open ranged read, if any. The striping.BlockSource
-// contract has no Close method (a source may be a cheap, stateless value),
-// so callers that construct a source holding a real resource - like this
-// one - must close it this way once they are done with it; see
-// closeShardSources in segment_download.go.
-func (p *plainShardSource) Close() error {
-	if p.stream == nil {
-		return nil
+// ReadBlock implements striping.BlockSource, logging a warning naming the
+// bucket, key, segment and stripe whenever a block or the whole shard is
+// rejected.
+func (s *formattedShardSource) ReadBlock(idx uint64, buf []byte) error {
+	err := s.reader.ReadBlock(idx, buf)
+	if err != nil {
+		log.Warnf("segment %d stripe %d: shard rejected: bucket=%q key=%q: %v", s.segIdx, idx, s.bucketName, s.key, err)
 	}
-	err := p.stream.Close()
-	p.stream = nil
 	return err
+}
+
+// Close releases any ranged read this shard's Reader currently has open -
+// see closeShardSources in segment_download.go.
+func (s *formattedShardSource) Close() error {
+	return s.reader.Close()
 }
