@@ -74,12 +74,14 @@ type Chunker interface {
 	// For files of zero bytes, the estimate is 0.
 	TotalChunksEstimate(size int64) int
 
-	// SetTotalChunks reconfigures the target number of chunks for chunkers
-	// that support chunk-count-based splitting (such as EqualSplitChunker).
-	// It recalculates internal chunk boundaries accordingly.
+	// SetTotalChunks reconfigures the max chunk size (in bytes) for chunkers
+	// that support resizing after construction (such as EqualSplitChunker).
+	// Despite the "total" name inherited from this interface, the argument
+	// is a new max chunk size, not a chunk count; it recalculates internal
+	// chunk boundaries accordingly.
 	//
-	// For chunkers that do not support chunk-count configuration (such as
-	// FixedChunker), this method returns ErrUnsupported.
+	// For chunkers that do not support this (such as FixedChunker), this
+	// method returns ErrUnsupported.
 	//
 	// After calling SetTotalChunks, Reset should be called before processing
 	// a new file.

@@ -144,29 +144,31 @@ Upload with equally-sized chunks (max 1 byte difference between them):
 - `--chunk-method`: Chunking strategy: `fixed`, `equal-split`, `none`. Note: reduces memory but may increase API calls.
 
 **Memory Limit Options:**
-- `--memory-limit`: Memory limit for the operation (e.g., `512MB`, `1GB`, `1TB`). Implemented using Go's `runtime/debug.SetMemoryLimit()` (Go 1.21+). Prevents OOM errors by setting a soft heap limit. Use with `--chunk-size` for large files.
+- `--memory-limit`: Soft memory target for the operation (e.g., `512MB`, `1GB`, `1TB`). Implemented using Go's `runtime/debug.SetMemoryLimit()` (Go 1.21+).
+
 #### Usage Examples
 ```bash
- # Limit upload memory to 512MB
+ # Set a soft memory target of 512MB for the upload
  ./zstore upload large_file.zip zs://bucket/large_file.zip --memory-limit 512MB
 
- # Limit download memory to 1GB during reconstruction
+ # Set a soft memory target of 1GB during reconstruction
  ./zstore download zs://bucket/huge_file.zip /output/huge_file.zip --memory-limit 1GB
 
-# Combine with chunking for maximum memory control
+# Combine with chunking, which is what actually bounds peak memory usage
 ./zstore upload huge_file.zip zs://bucket/huge_file.zip --chunk-size 32MB --memory-limit 512MB
  ```
 
  #### How It Works
- - **Soft enforcement**: Go's garbage collector triggers more aggressively as memory approaches the limit
- - **Graceful handling**: Operations slow down rather than crash with OOM
- - **Concurrency aware**: Works with `--concurrency` to control parallel memory usage
+ - `--memory-limit` sets a soft target for the Go heap via `runtime/debug.SetMemoryLimit()`. As the heap approaches this target, the garbage collector runs more often to try to stay under it.
+ - It does **not** cap allocations and cannot prevent an out-of-memory crash on its own — a program that allocates faster than the GC can reclaim memory will still OOM. Use it as a GC tuning hint, not a memory ceiling.
+ - **Chunking is what bounds memory**: `--chunk-size` / `--chunk-method` limit how much of a file is held in memory at once (roughly one chunk at a time). Use `--memory-limit` alongside chunking to encourage more frequent GC, not as a substitute for it.
 
  #### Supported Formats
- - `512KB` - Kilobytes
- - `1MB` or `1M` - Megabytes  
- - `1GB` or `1G` - Gigabytes
-- `1TB` or `1T` - Terabytes
+ Sizes use binary units (`MB` = 1024×1024 bytes, etc.), not decimal (SI) units:
+ - `512KB` - Kibibytes (1024 bytes)
+ - `1MB` or `1M` - Mebibytes (1024×1024 bytes)
+ - `1GB` or `1G` - Gibibytes (1024×1024×1024 bytes)
+- `1TB` or `1T` - Tebibytes (1024×1024×1024×1024 bytes)
 
 **Upload Raw Files (without erasure coding)**
 ```bash
@@ -262,14 +264,14 @@ For large files that were uploaded with chunking, you can enable chunked downloa
 - `--parity-shards`: Number of parity shards for erasure coding (default: 2)
 - `--concurrency`: Number of concurrent shard uploads (default: 3)
 - `--chunk-size`: Target chunk size (supports `16MB`, `1GB`, `512KB`). Default: `16MB`. Enables chunking automatically when set.
-- `--chunk-method`: Chunking strategy: `fixed`, `equal-split`, or `none`. Default: `fixed` with `--chunk-size`. Note: reduces memory but may increase API calls.
- - `--memory-limit`: Memory limit for operation (e.g., `512MB`, `1GB`). Uses Go runtime memory limit. Set to prevent OOM errors on large files.
+- `--chunk-method`: Chunking strategy: `fixed`, `equal-split`, or `none`. Default: `none`. Note: reduces memory but may increase API calls.
+ - `--memory-limit`: Soft memory target for the operation (e.g., `512MB`, `1GB`). Sets a soft Go heap limit via `runtime/debug.SetMemoryLimit()`; does not cap allocations. Use with `--chunk-size` to actually bound memory.
 
 ### Download Options
 - `--concurrency`: Number of concurrent shard downloads (default: 3)
 - `--verify-integrity`: Enable CRC64 hash verification of downloaded shards (default: false)
 - `--chunked`: Download as chunked if available (default: true)
- - `--memory-limit`: Memory limit for reconstruction (e.g., `512MB`, `1GB`). Helps prevent OOM during large file downloads.
+ - `--memory-limit`: Soft memory target for the operation (e.g., `512MB`, `1GB`). Sets a soft Go heap limit via `runtime/debug.SetMemoryLimit()`; does not cap allocations.
 
 ### Raw Operations
 - `upload-raw`: Upload files directly to S3/GCS without erasure coding (uses s3:// or gs:// URLs, --region required for S3)
@@ -339,7 +341,16 @@ Zstore automatically distributes shards across all configured buckets using roun
 - **Dynamic concurrency control** for optimal performance
 - **Early termination** when sufficient shards are available
 - **Progress indicators** for large file operations
-- **Memory limit control** via `--memory-limit` flag to prevent OOM errors
+- **Chunked uploads/downloads** via `--chunk-size`/`--chunk-method` to bound peak memory to roughly one chunk at a time
+- **Soft GC tuning** via `--memory-limit` (makes the garbage collector run more often near the limit; does not cap allocations)
+
+## Known Limitations
+
+Chunked objects (`--chunk-method fixed`/`equal-split`) have a few known gaps, tracked upstream:
+
+- Chunked downloads fetch all shards of every chunk instead of stopping once enough data shards are in ([#11](https://github.com/ateneo-connect/zstore/issues/11)).
+- Each chunk's shards are stored as a single DynamoDB item, so very large files (many chunks) can run into DynamoDB's 400 KB item size ceiling ([#13](https://github.com/ateneo-connect/zstore/issues/13)).
+- Passing `--chunked=false` against an object that was uploaded chunked does not work ([#14](https://github.com/ateneo-connect/zstore/issues/14)).
 
 ## Testing
 
