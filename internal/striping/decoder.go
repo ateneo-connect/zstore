@@ -9,9 +9,9 @@ import (
 	zerrors "github.com/zzenonn/zstore/internal/errors"
 )
 
-// Decoder reconstructs a segment's bytes from its shard streams, stripe by
+// Decoder reconstructs an object's bytes from its shard streams, stripe by
 // stripe. Like Encoder, a Decoder holds no mutable per-call state, so it may
-// be reused and called concurrently for different segments.
+// be reused and called concurrently.
 type Decoder struct {
 	rs                       reedsolomon.Encoder
 	dataShards, parityShards int
@@ -32,11 +32,11 @@ func NewDecoder(dataShards, parityShards, blockSize int) (*Decoder, error) {
 	return &Decoder{rs: rs, dataShards: dataShards, parityShards: parityShards, blockSize: blockSize}, nil
 }
 
-// DecodeSegment reconstructs length bytes into dst from srcs, one block per
+// Decode reconstructs length bytes into dst from srcs, one block per
 // shard per stripe. srcs must have data_shards+parity_shards entries in
 // shard-index order.
 //
-// For each stripe, DecodeSegment reads from the data_shards sources
+// For each stripe, Decode reads from the data_shards sources
 // currently assigned to that stripe's data slots (initially sources
 // 0..data_shards-1). A source error is treated one of two ways:
 //
@@ -46,22 +46,21 @@ func NewDecoder(dataShards, parityShards, blockSize int) (*Decoder, error) {
 //     same source again at its own slot - a shard with one bad block
 //     elsewhere is otherwise still fully used.
 //   - Any other error (the shard itself is unreachable, or its header or
-//     size is wrong) retires that source for the rest of the segment and
+//     size is wrong) retires that source for the rest of the object and
 //     permanently hands its slot the next source from the unused pool (the
 //     parity shards and any further spares), never retrying a source that
 //     has already failed this way.
 //
 // If the unused pool is exhausted and a slot still has no data, the stripe -
-// and therefore the segment - is unrecoverable: DecodeSegment returns an
-// error wrapping zerrors.ErrStripeUnrecoverable naming the stripe index (the
-// caller, which knows the segment index, should wrap this further).
-func (d *Decoder) DecodeSegment(srcs []BlockSource, dst io.Writer, length int64) error {
+// and therefore the object - is unrecoverable: Decode returns an
+// error wrapping zerrors.ErrStripeUnrecoverable naming the stripe index.
+func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error {
 	total := d.dataShards + d.parityShards
 	if len(srcs) != total {
 		return fmt.Errorf("striping: expected %d block sources, got %d", total, len(srcs))
 	}
 	if length < 0 {
-		return fmt.Errorf("striping: negative segment length %d", length)
+		return fmt.Errorf("striping: negative length %d", length)
 	}
 	if length == 0 {
 		return nil

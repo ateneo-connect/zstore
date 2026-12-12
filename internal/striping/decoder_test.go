@@ -40,7 +40,7 @@ func newChecksumFailSource(blocks [][]byte, badIdxs ...uint64) *checksumFailSour
 	return &checksumFailSource{blocks: blocks, badIdxs: bad}
 }
 
-func TestDecodeSegment_ChecksumMissRetriesSameSourceNextStripe(t *testing.T) {
+func TestDecode_ChecksumMissRetriesSameSourceNextStripe(t *testing.T) {
 	data := make([]byte, testBlock*testData*4) // 4 stripes
 	rand.New(rand.NewSource(11)).Read(data)
 	blocks := encodeToMemory(t, data, testBlock)
@@ -55,8 +55,8 @@ func TestDecodeSegment_ChecksumMissRetriesSameSourceNextStripe(t *testing.T) {
 	srcs[0] = bad
 
 	var out bytes.Buffer
-	if err := dec.DecodeSegment(srcs, &out, int64(len(data))); err != nil {
-		t.Fatalf("DecodeSegment: %v", err)
+	if err := dec.Decode(srcs, &out, int64(len(data))); err != nil {
+		t.Fatalf("Decode: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
 		t.Fatal("round trip mismatch with one checksum-only miss")
@@ -73,7 +73,7 @@ func TestDecodeSegment_ChecksumMissRetriesSameSourceNextStripe(t *testing.T) {
 	}
 }
 
-func TestDecodeSegment_ChecksumMissesSpreadAcrossShards_WithinParity(t *testing.T) {
+func TestDecode_ChecksumMissesSpreadAcrossShards_WithinParity(t *testing.T) {
 	data := make([]byte, testBlock*testData*3)
 	rand.New(rand.NewSource(12)).Read(data)
 	blocks := encodeToMemory(t, data, testBlock)
@@ -91,15 +91,15 @@ func TestDecodeSegment_ChecksumMissesSpreadAcrossShards_WithinParity(t *testing.
 	srcs[1] = newChecksumFailSource(blocks[1], 1)
 
 	var out bytes.Buffer
-	if err := dec.DecodeSegment(srcs, &out, int64(len(data))); err != nil {
-		t.Fatalf("DecodeSegment: %v", err)
+	if err := dec.Decode(srcs, &out, int64(len(data))); err != nil {
+		t.Fatalf("Decode: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
 		t.Fatal("round trip mismatch with checksum misses spread across shards")
 	}
 }
 
-func TestDecodeSegment_ParityChecksumMissesInOneStripe_Succeeds(t *testing.T) {
+func TestDecode_ParityChecksumMissesInOneStripe_Succeeds(t *testing.T) {
 	data := make([]byte, testBlock*testData*2)
 	rand.New(rand.NewSource(13)).Read(data)
 	blocks := encodeToMemory(t, data, testBlock)
@@ -115,15 +115,15 @@ func TestDecodeSegment_ParityChecksumMissesInOneStripe_Succeeds(t *testing.T) {
 	srcs[1] = newChecksumFailSource(blocks[1], 0)
 
 	var out bytes.Buffer
-	if err := dec.DecodeSegment(srcs, &out, int64(len(data))); err != nil {
-		t.Fatalf("DecodeSegment with parity_shards checksum misses in one stripe: %v", err)
+	if err := dec.Decode(srcs, &out, int64(len(data))); err != nil {
+		t.Fatalf("Decode with parity_shards checksum misses in one stripe: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
 		t.Fatal("round trip mismatch with parity_shards checksum misses in one stripe")
 	}
 }
 
-func TestDecodeSegment_TooManyChecksumMissesInOneStripe_FailsUnrecoverable(t *testing.T) {
+func TestDecode_TooManyChecksumMissesInOneStripe_FailsUnrecoverable(t *testing.T) {
 	data := make([]byte, testBlock*testData*2)
 	rand.New(rand.NewSource(14)).Read(data)
 	blocks := encodeToMemory(t, data, testBlock)
@@ -141,7 +141,7 @@ func TestDecodeSegment_TooManyChecksumMissesInOneStripe_FailsUnrecoverable(t *te
 	srcs[2] = newChecksumFailSource(blocks[2], 0)
 
 	var out bytes.Buffer
-	err = dec.DecodeSegment(srcs, &out, int64(len(data)))
+	err = dec.Decode(srcs, &out, int64(len(data)))
 	if err == nil {
 		t.Fatal("expected an error with more than parity_shards checksum misses in one stripe, got nil")
 	}
@@ -150,11 +150,11 @@ func TestDecodeSegment_TooManyChecksumMissesInOneStripe_FailsUnrecoverable(t *te
 	}
 }
 
-// TestDecodeSegment_PermanentFailureStaysRetired checks that a
+// TestDecode_PermanentFailureStaysRetired checks that a
 // non-checksum failure (the shard itself unreachable) is never retried:
 // after it fails once, every later stripe goes straight to its
 // substitute without calling the dead source again.
-func TestDecodeSegment_PermanentFailureStaysRetired(t *testing.T) {
+func TestDecode_PermanentFailureStaysRetired(t *testing.T) {
 	data := make([]byte, testBlock*testData*4)
 	rand.New(rand.NewSource(15)).Read(data)
 	blocks := encodeToMemory(t, data, testBlock)
@@ -168,8 +168,8 @@ func TestDecodeSegment_PermanentFailureStaysRetired(t *testing.T) {
 	srcs[0].(*memSource).fail = true
 
 	var out bytes.Buffer
-	if err := dec.DecodeSegment(srcs, &out, int64(len(data))); err != nil {
-		t.Fatalf("DecodeSegment: %v", err)
+	if err := dec.Decode(srcs, &out, int64(len(data))); err != nil {
+		t.Fatalf("Decode: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
 		t.Fatal("round trip mismatch with one permanently failing shard")

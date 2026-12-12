@@ -40,7 +40,7 @@ type Reader struct {
 
 // NewReader creates a Reader over open, serving the blocks of a shard
 // object expected to have header want. The block count is derived from
-// want's segment length and block size via StripeCount, so the reader
+// want's object length and block size via StripeCount, so the reader
 // needs nothing beyond the header to know the shard object's shape.
 func NewReader(open Opener, want Header) *Reader {
 	return &Reader{

@@ -23,8 +23,8 @@ func encodeToMemory(t *testing.T, data []byte, blockSize int) [][][]byte {
 		t.Fatalf("NewEncoder: %v", err)
 	}
 	writers, blocks := newCaptureWriters(testTotal)
-	if err := enc.EncodeSegment(bytes.NewReader(data), int64(len(data)), writers); err != nil {
-		t.Fatalf("EncodeSegment: %v", err)
+	if err := enc.Encode(bytes.NewReader(data), int64(len(data)), writers); err != nil {
+		t.Fatalf("Encode: %v", err)
 	}
 	return blocks
 }
@@ -40,8 +40,8 @@ func decodeFromMemory(t *testing.T, blocks [][][]byte, blockSize int, length int
 		srcs[d].(*memSource).fail = true
 	}
 	var out bytes.Buffer
-	if err := dec.DecodeSegment(srcs, &out, length); err != nil {
-		t.Fatalf("DecodeSegment drop=%v: %v", drop, err)
+	if err := dec.Decode(srcs, &out, length); err != nil {
+		t.Fatalf("Decode drop=%v: %v", drop, err)
 	}
 	return out.Bytes()
 }
@@ -85,12 +85,12 @@ func TestRoundTripSizesAndDrops(t *testing.T) {
 	}
 }
 
-// TestRoundTripOneSegment exercises a size spanning multiple stripes well
-// beyond a single block, standing in for "at/above one segment" at a scale
-// that stays within local test limits (COMMON.md: keep local test data
-// under 256 MiB). Segment-sized round trips through real storage are
-// covered by the service-layer tests.
-func TestRoundTripOneSegment(t *testing.T) {
+// TestRoundTripLargeObject exercises a size spanning multiple stripes well
+// beyond a single block, at a scale that stays within local test limits
+// (COMMON.md: keep local test data under 256 MiB). Round trips through
+// real storage at full object scale are covered by the service-layer
+// tests.
+func TestRoundTripLargeObject(t *testing.T) {
 	const blockSize = 4096
 	size := blockSize*testData*8 + 123 // several full stripes plus a partial one
 	data := make([]byte, size)
@@ -119,7 +119,7 @@ func TestDecodeThreeDropsFails(t *testing.T) {
 		srcs[d].(*memSource).fail = true
 	}
 	var out bytes.Buffer
-	err = dec.DecodeSegment(srcs, &out, int64(len(data)))
+	err = dec.Decode(srcs, &out, int64(len(data)))
 	if err == nil {
 		t.Fatal("expected an error with 3 dropped shards (parity=2), got nil")
 	}
@@ -134,7 +134,7 @@ func TestEncodeWrongWriterCount(t *testing.T) {
 		t.Fatalf("NewEncoder: %v", err)
 	}
 	writers, _ := newCaptureWriters(testTotal - 1)
-	if err := enc.EncodeSegment(bytes.NewReader([]byte("x")), 1, writers); err == nil {
+	if err := enc.Encode(bytes.NewReader([]byte("x")), 1, writers); err == nil {
 		t.Fatal("expected an error for mismatched writer count")
 	}
 }
@@ -146,7 +146,7 @@ func TestDecodeWrongSourceCount(t *testing.T) {
 	}
 	srcs := newMemSources(make([][][]byte, testTotal-1))
 	var out bytes.Buffer
-	if err := dec.DecodeSegment(srcs, &out, 1); err == nil {
+	if err := dec.Decode(srcs, &out, 1); err == nil {
 		t.Fatal("expected an error for mismatched source count")
 	}
 }

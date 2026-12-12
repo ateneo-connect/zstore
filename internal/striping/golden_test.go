@@ -35,8 +35,8 @@ func TestGoldenParityVector(t *testing.T) {
 		t.Fatalf("NewEncoder: %v", err)
 	}
 	writers, blocks := newCaptureWriters(6)
-	if err := enc.EncodeSegment(bytes.NewReader(input), int64(len(input)), writers); err != nil {
-		t.Fatalf("EncodeSegment: %v", err)
+	if err := enc.Encode(bytes.NewReader(input), int64(len(input)), writers); err != nil {
+		t.Fatalf("Encode: %v", err)
 	}
 
 	for i, w := range want {

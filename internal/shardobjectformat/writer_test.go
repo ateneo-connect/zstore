@@ -7,26 +7,25 @@ import (
 	"testing"
 )
 
-// testSegmentLength is a plausible nonzero segment length for tests that
+// testObjectLength is a plausible nonzero object length for tests that
 // exercise the Writer or the header directly and don't need it to agree
 // with any particular block count.
-const testSegmentLength = 16
+const testObjectLength = 16
 
-func testHeader(blockSize uint32, shardIndex uint8, segmentLength uint64) Header {
+func testHeader(blockSize uint32, shardIndex uint8, objectLength uint64) Header {
 	return Header{
-		Version:       FormatVersion,
-		DataShards:    4,
-		ParityShards:  2,
-		ShardIndex:    shardIndex,
-		BlockSize:     blockSize,
-		SegmentIndex:  7,
-		UploadHash:    UploadHash("writer-test-upload"),
-		SegmentLength: segmentLength,
+		Version:      FormatVersion,
+		DataShards:   4,
+		ParityShards: 2,
+		ShardIndex:   shardIndex,
+		BlockSize:    blockSize,
+		UploadHash:   UploadHash("writer-test-upload"),
+		ObjectLength: objectLength,
 	}
 }
 
 func TestNewWriterWritesHeader(t *testing.T) {
-	h := testHeader(4, 1, testSegmentLength)
+	h := testHeader(4, 1, testObjectLength)
 	var buf bytes.Buffer
 	if _, err := NewWriter(&buf, h); err != nil {
 		t.Fatalf("NewWriter: %v", err)
@@ -44,7 +43,7 @@ func TestNewWriterWritesHeader(t *testing.T) {
 }
 
 func TestWriterWriteBlockFrame(t *testing.T) {
-	h := testHeader(4, 0, testSegmentLength)
+	h := testHeader(4, 0, testObjectLength)
 	var buf bytes.Buffer
 	w, err := NewWriter(&buf, h)
 	if err != nil {
@@ -69,7 +68,7 @@ func TestWriterWriteBlockFrame(t *testing.T) {
 }
 
 func TestWriterOutOfOrder(t *testing.T) {
-	h := testHeader(4, 0, testSegmentLength)
+	h := testHeader(4, 0, testObjectLength)
 	var buf bytes.Buffer
 	w, err := NewWriter(&buf, h)
 	if err != nil {
@@ -90,7 +89,7 @@ func TestWriterOutOfOrder(t *testing.T) {
 }
 
 func TestWriterShortBlock(t *testing.T) {
-	h := testHeader(4, 0, testSegmentLength)
+	h := testHeader(4, 0, testObjectLength)
 	var buf bytes.Buffer
 	w, err := NewWriter(&buf, h)
 	if err != nil {
@@ -116,7 +115,7 @@ func (c *closeTrackingWriter) Close() error {
 
 func TestWriterCloseClosesUnderlyingCloser(t *testing.T) {
 	cw := &closeTrackingWriter{}
-	w, err := NewWriter(cw, testHeader(4, 0, testSegmentLength))
+	w, err := NewWriter(cw, testHeader(4, 0, testObjectLength))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +129,7 @@ func TestWriterCloseClosesUnderlyingCloser(t *testing.T) {
 
 func TestWriterCloseNonCloser(t *testing.T) {
 	var buf bytes.Buffer
-	w, err := NewWriter(&buf, testHeader(4, 0, testSegmentLength))
+	w, err := NewWriter(&buf, testHeader(4, 0, testObjectLength))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,14 +145,14 @@ func (failingWriter) Write(p []byte) (int, error) {
 }
 
 func TestNewWriterPropagatesWriteError(t *testing.T) {
-	if _, err := NewWriter(failingWriter{}, testHeader(4, 0, testSegmentLength)); err == nil {
+	if _, err := NewWriter(failingWriter{}, testHeader(4, 0, testObjectLength)); err == nil {
 		t.Fatal("NewWriter: want error when the header write fails, got nil")
 	}
 }
 
 func TestWriterWriteBlockPropagatesWriteError(t *testing.T) {
 	var buf bytes.Buffer
-	w, err := NewWriter(&buf, testHeader(4, 0, testSegmentLength))
+	w, err := NewWriter(&buf, testHeader(4, 0, testObjectLength))
 	if err != nil {
 		t.Fatal(err)
 	}

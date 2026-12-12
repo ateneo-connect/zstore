@@ -7,12 +7,11 @@ import (
 	"github.com/klauspost/reedsolomon"
 )
 
-// Encoder reads one segment's bytes stripe by stripe and writes one block
-// per shard per stripe. A single Encoder may be reused across segments and
-// called concurrently from multiple goroutines: EncodeSegment allocates its
-// own stripe buffers per call and holds no mutable state on the Encoder
-// itself, so steady-state memory is one buffer set per in-flight segment,
-// not per stripe.
+// Encoder reads an object's bytes stripe by stripe and writes one block per
+// shard per stripe. A single Encoder may be reused and called concurrently
+// from multiple goroutines: Encode allocates its own stripe buffers per
+// call and holds no mutable state on the Encoder itself, so steady-state
+// memory is one buffer set per in-flight call, not per stripe.
 type Encoder struct {
 	rs                       reedsolomon.Encoder
 	dataShards, parityShards int
@@ -32,21 +31,21 @@ func NewEncoder(dataShards, parityShards, blockSize int) (*Encoder, error) {
 	return &Encoder{rs: rs, dataShards: dataShards, parityShards: parityShards, blockSize: blockSize}, nil
 }
 
-// EncodeSegment reads exactly length bytes from src, encoding them stripe by
+// Encode reads exactly length bytes from src, encoding them stripe by
 // stripe (data_shards blocks of block_size bytes per stripe) and writing one
 // block per stripe to each of dst, in shard order. Only the final stripe is
 // zero-padded, when length is not a multiple of data_shards*block_size.
 //
 // dst must have data_shards+parity_shards entries, one per shard stream, in
-// shard-index order. All writers are closed before EncodeSegment returns
+// shard-index order. All writers are closed before Encode returns
 // successfully.
-func (e *Encoder) EncodeSegment(src io.Reader, length int64, dst []BlockWriter) error {
+func (e *Encoder) Encode(src io.Reader, length int64, dst []BlockWriter) error {
 	total := e.dataShards + e.parityShards
 	if len(dst) != total {
 		return fmt.Errorf("striping: expected %d block writers, got %d", total, len(dst))
 	}
 	if length < 0 {
-		return fmt.Errorf("striping: negative segment length %d", length)
+		return fmt.Errorf("striping: negative length %d", length)
 	}
 
 	buffers := make([][]byte, total)

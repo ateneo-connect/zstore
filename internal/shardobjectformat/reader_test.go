@@ -186,9 +186,8 @@ func TestReaderTruncation(t *testing.T) {
 }
 
 // TestReaderRejectsWrongHeader checks that a shard stored under the
-// wrong shard index, segment, shard/parity count, segment length or
-// upload is rejected, end to end through Reader (not just
-// Header.Validate).
+// wrong shard index, shard/parity count, object length or upload is
+// rejected, end to end through Reader (not just Header.Validate).
 func TestReaderRejectsWrongHeader(t *testing.T) {
 	bs, n := 4, 2
 	want := testHeader(uint32(bs), 1, uint64(n)*4*uint64(bs))
@@ -199,10 +198,9 @@ func TestReaderRejectsWrongHeader(t *testing.T) {
 		mutate func(h *Header)
 	}{
 		{"shard index", func(h *Header) { h.ShardIndex = 9 }},
-		{"segment index", func(h *Header) { h.SegmentIndex++ }},
 		{"data shards", func(h *Header) { h.DataShards++ }},
 		{"parity shards", func(h *Header) { h.ParityShards++ }},
-		{"segment length", func(h *Header) { h.SegmentLength++ }},
+		{"object length", func(h *Header) { h.ObjectLength++ }},
 		{"upload hash", func(h *Header) { h.UploadHash[0] ^= 0xFF }},
 	}
 
@@ -262,27 +260,27 @@ func TestReaderCheckSize(t *testing.T) {
 	}
 }
 
-// TestReaderCheckSizeFromSegmentLength checks that the expected object
-// size Reader compares against comes entirely from the header's segment
-// length: a header whose segment length implies more stripes than the
+// TestReaderCheckSizeFromObjectLength checks that the expected object
+// size Reader compares against comes entirely from the header's object
+// length: a header whose object length implies more stripes than the
 // object actually holds looks truncated, and one implying fewer stripes
 // looks like it has trailing extra bytes, even though the raw object
 // bytes never change.
-func TestReaderCheckSizeFromSegmentLength(t *testing.T) {
+func TestReaderCheckSizeFromObjectLength(t *testing.T) {
 	bs, n := 4, 3
 	h := testHeader(uint32(bs), 0, uint64(n)*4*uint64(bs))
 	data := buildObject(t, h, randomBlocks(n, bs, 11))
 
 	moreStripes := h
-	moreStripes.SegmentLength = uint64(n+1) * 4 * uint64(bs)
+	moreStripes.ObjectLength = uint64(n+1) * 4 * uint64(bs)
 	if err := NewReader(bytesOpener(data), moreStripes).CheckSize(int64(len(data))); !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("CheckSize with segment length implying %d stripes: err = %v, want wrapping io.ErrUnexpectedEOF", n+1, err)
+		t.Fatalf("CheckSize with object length implying %d stripes: err = %v, want wrapping io.ErrUnexpectedEOF", n+1, err)
 	}
 
 	fewerStripes := h
-	fewerStripes.SegmentLength = uint64(n-1) * 4 * uint64(bs)
+	fewerStripes.ObjectLength = uint64(n-1) * 4 * uint64(bs)
 	if err := NewReader(bytesOpener(data), fewerStripes).CheckSize(int64(len(data))); err == nil {
-		t.Fatalf("CheckSize with segment length implying %d stripes: want error, got nil", n-1)
+		t.Fatalf("CheckSize with object length implying %d stripes: want error, got nil", n-1)
 	}
 }
 

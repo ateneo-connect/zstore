@@ -2,10 +2,10 @@
 //
 // Architecture Role:
 // striping sits between the service layer and the shard storage streams. It
-// knows nothing about objects, segments, placement or storage: it turns one
-// segment's worth of bytes into a set of block streams (encode) and turns a
-// set of block streams back into bytes (decode), one small stripe at a time.
-// This bounds memory to the stripe size regardless of segment or object size.
+// knows nothing about placement or storage: it turns one object's worth of
+// bytes into a set of block streams (encode) and turns a set of block
+// streams back into bytes (decode), one small stripe at a time. This bounds
+// memory to the stripe size regardless of object size.
 //
 // Key Concepts:
 //   - Stripe: one Reed-Solomon codeword, made of one block from every shard.
