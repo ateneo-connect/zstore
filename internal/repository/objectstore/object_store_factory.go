@@ -20,8 +20,12 @@ type ObjectRepository interface {
 	// OpenReader opens a ranged read of length bytes starting at offset in
 	// the object at key. The caller must Close the returned reader. Used
 	// by the version-2 download path to read individual shard blocks
-	// without downloading a whole shard object first.
-	OpenReader(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error)
+	// without downloading a whole shard object first. total is the
+	// object's full size, reported by the backend on this same request
+	// (S3's Content-Range, GCS's Reader.Size) at no extra cost, so the
+	// version-2 download path can detect a shard object of the wrong size
+	// without a separate call; it is -1 if the backend did not report it.
+	OpenReader(ctx context.Context, key string, offset, length int64) (r io.ReadCloser, total int64, err error)
 	Delete(ctx context.Context, key string) error
 	DeletePrefix(ctx context.Context, prefix string) error
 	GetBucketName() string

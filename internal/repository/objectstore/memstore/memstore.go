@@ -97,6 +97,28 @@ func (s *Store) Has(key string) bool {
 	return ok
 }
 
+// Get returns a copy of the raw bytes stored under key, for tests that
+// need to inspect or corrupt a shard object directly rather than through
+// Upload/OpenReader.
+func (s *Store) Get(key string) ([]byte, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	data, ok := s.objects[key]
+	if !ok {
+		return nil, false
+	}
+	return append([]byte(nil), data...), true
+}
+
+// Put stores data under key directly, overwriting whatever was there -
+// for tests that need to inject corrupted, truncated or padded shard
+// bytes without going through Upload.
+func (s *Store) Put(key string, data []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.objects[key] = append([]byte(nil), data...)
+}
+
 func (s *Store) checkAvailable(key string) error {
 	if s.failing {
 		return fmt.Errorf("memstore: bucket %s is unavailable", s.bucketName)
@@ -165,10 +187,15 @@ func (s *Store) OpenReaderCalls() int {
 	return s.openReaderCalls
 }
 
-// OpenReader opens a ranged read of [offset, offset+length) of key.
-func (s *Store) OpenReader(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+// OpenReader opens a ranged read of [offset, offset+length) of key,
+// clamped to the object's actual length the way a real S3/GCS ranged GET
+// would be - a request that reaches past the end of a shorter-than-expected
+// object returns fewer bytes, not an error, so callers see the same
+// truncation signal (an early EOF) they would against real storage. total
+// is the object's actual length.
+func (s *Store) OpenReader(ctx context.Context, key string, offset, length int64) (io.ReadCloser, int64, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, -1, err
 	}
 
 	s.mu.Lock()
@@ -180,16 +207,21 @@ func (s *Store) OpenReader(ctx context.Context, key string, offset, length int64
 	data, ok := s.objects[key]
 	s.mu.RUnlock()
 	if err != nil {
-		return nil, err
+		return nil, -1, err
 	}
 	if !ok {
-		return nil, fmt.Errorf("memstore: key %s not found", key)
-	}
-	if offset < 0 || offset+length > int64(len(data)) {
-		return nil, fmt.Errorf("memstore: range [%d, %d) out of bounds for key %s (len %d)", offset, offset+length, key, len(data))
+		return nil, -1, fmt.Errorf("memstore: key %s not found", key)
 	}
 
-	return io.NopCloser(bytes.NewReader(data[offset : offset+length])), nil
+	total := int64(len(data))
+	if offset < 0 || offset > total {
+		return nil, total, fmt.Errorf("memstore: range [%d, %d) out of bounds for key %s (len %d)", offset, offset+length, key, total)
+	}
+	end := offset + length
+	if end > total {
+		end = total
+	}
+	return io.NopCloser(bytes.NewReader(data[offset:end])), total, nil
 }
 
 // Delete removes key, if present.

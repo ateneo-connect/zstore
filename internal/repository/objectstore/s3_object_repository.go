@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
@@ -116,7 +118,7 @@ func (pw *progressWriterAt) WriteAt(p []byte, off int64) (n int, err error) {
 // Consider: size limit check, temp file fallback, or hybrid approach (small files in memory, large files to temp file)
 func (r *S3ObjectRepository) Download(ctx context.Context, key string, dest io.WriterAt, quiet bool) error {
 	downloader := manager.NewDownloader(r.client)
-	
+
 	// Add progress bar if not quiet
 	var writer io.WriterAt = dest
 	if !quiet {
@@ -129,7 +131,7 @@ func (r *S3ObjectRepository) Download(ctx context.Context, key string, dest io.W
 			writer = &progressWriterAt{w: dest, bar: bar}
 		}
 	}
-	
+
 	_, err := downloader.Download(ctx, writer, &s3.GetObjectInput{
 		Bucket: aws.String(r.bucketName),
 		Key:    aws.String(key),
@@ -138,8 +140,10 @@ func (r *S3ObjectRepository) Download(ctx context.Context, key string, dest io.W
 }
 
 // OpenReader opens a ranged read of length bytes starting at offset in the
-// S3 object at key, using GetObject's Range header.
-func (r *S3ObjectRepository) OpenReader(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+// S3 object at key, using GetObject's Range header. The object's full size
+// comes from the Content-Range header S3 returns on every ranged GET
+// ("bytes start-end/total"), so no separate HeadObject call is needed.
+func (r *S3ObjectRepository) OpenReader(ctx context.Context, key string, offset, length int64) (io.ReadCloser, int64, error) {
 	rangeHeader := fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)
 	out, err := r.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(r.bucketName),
@@ -147,9 +151,27 @@ func (r *S3ObjectRepository) OpenReader(ctx context.Context, key string, offset,
 		Range:  aws.String(rangeHeader),
 	})
 	if err != nil {
-		return nil, err
+		return nil, -1, err
 	}
-	return out.Body, nil
+	return out.Body, contentRangeTotal(out.ContentRange), nil
+}
+
+// contentRangeTotal parses the total object size out of a Content-Range
+// header of the form "bytes start-end/total", returning -1 if header is nil
+// or not in that form.
+func contentRangeTotal(header *string) int64 {
+	if header == nil {
+		return -1
+	}
+	_, totalStr, ok := strings.Cut(*header, "/")
+	if !ok {
+		return -1
+	}
+	total, err := strconv.ParseInt(totalStr, 10, 64)
+	if err != nil {
+		return -1
+	}
+	return total
 }
 
 // Delete removes an object file from S3
