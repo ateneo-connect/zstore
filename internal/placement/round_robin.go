@@ -80,12 +80,13 @@ func (p *RoundRobinPlacer) Place(shardIndex int) (string, objectstore.ObjectRepo
 }
 
 // ComputePlacement selects a bucket from buckets deterministically:
-// (seed + segment + shard) % len(buckets), over buckets in exactly the
-// order given. It depends only on its arguments, never on this instance's
-// registered buckets - see the Placer.ComputePlacement doc comment.
-func (p *RoundRobinPlacer) ComputePlacement(buckets []string, seed uint64, segment, shard int) string {
+// (seed + shard) % len(buckets), over buckets in exactly the order given.
+// It depends only on its arguments, never on this instance's registered
+// buckets - see the Placer.ComputePlacement doc comment. buckets must be
+// non-empty; see that comment's precondition.
+func (p *RoundRobinPlacer) ComputePlacement(buckets []string, seed uint64, shard int) string {
 	n := uint64(len(buckets))
-	idx := (seed + uint64(segment) + uint64(shard)) % n
+	idx := (seed + uint64(shard)) % n
 	return buckets[idx]
 }
 

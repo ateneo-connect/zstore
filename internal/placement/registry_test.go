@@ -54,7 +54,7 @@ func TestStrategies_Sorted(t *testing.T) {
 // TestContract_AllStrategies loops over every registered placement
 // strategy and checks the properties ComputePlacement must hold for any
 // of them: determinism, results drawn only from the given bucket list,
-// distinct buckets per segment when there are enough buckets, and no
+// distinct buckets per shard when there are enough buckets, and no
 // dependence on which buckets (if any) happen to be registered on the
 // instance.
 func TestContract_AllStrategies(t *testing.T) {
@@ -68,8 +68,8 @@ func TestContract_AllStrategies(t *testing.T) {
 				t.Fatalf("New(%q): %v", name, err)
 			}
 
-			b1 := p1.ComputePlacement(buckets, 7, 2, 1)
-			b2 := p1.ComputePlacement(buckets, 7, 2, 1)
+			b1 := p1.ComputePlacement(buckets, 7, 1)
+			b2 := p1.ComputePlacement(buckets, 7, 1)
 			if b1 != b2 {
 				t.Errorf("%s: ComputePlacement not deterministic: %q vs %q", name, b1, b2)
 			}
@@ -79,7 +79,7 @@ func TestContract_AllStrategies(t *testing.T) {
 				valid[b] = true
 			}
 			for shard := 0; shard < len(buckets); shard++ {
-				b := p1.ComputePlacement(buckets, 7, 0, shard)
+				b := p1.ComputePlacement(buckets, 7, shard)
 				if !valid[b] {
 					t.Errorf("%s: ComputePlacement(shard=%d) = %q, not one of %v", name, shard, b, buckets)
 				}
@@ -87,7 +87,7 @@ func TestContract_AllStrategies(t *testing.T) {
 
 			seen := map[string]bool{}
 			for shard := 0; shard < len(buckets); shard++ {
-				seen[p1.ComputePlacement(buckets, 7, 0, shard)] = true
+				seen[p1.ComputePlacement(buckets, 7, shard)] = true
 			}
 			if len(seen) != len(buckets) {
 				t.Errorf("%s: expected %d distinct buckets across %d shards (n >= k+m), got %d: %v", name, len(buckets), len(buckets), len(seen), seen)
@@ -104,8 +104,8 @@ func TestContract_AllStrategies(t *testing.T) {
 				_ = p2.RegisterBucket(b, nil)
 			}
 			for shard := 0; shard < len(buckets); shard++ {
-				got1 := p1.ComputePlacement(buckets, 7, 0, shard)
-				got2 := p2.ComputePlacement(buckets, 7, 0, shard)
+				got1 := p1.ComputePlacement(buckets, 7, shard)
+				got2 := p2.ComputePlacement(buckets, 7, shard)
 				if got1 != got2 {
 					t.Errorf("%s: ComputePlacement depends on registered buckets: %q vs %q", name, got1, got2)
 				}

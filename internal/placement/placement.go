@@ -71,14 +71,19 @@ type Placer interface {
 	// Used for administrative operations like cleanup across all buckets.
 	ListBuckets() []string
 
-	// ComputePlacement returns the bucket for one shard of one segment of a
-	// version-2 object, chosen from buckets - the bucket list recorded with
-	// that object, in the exact order it was stored - using seed (derived
-	// from the object's upload ID, see SeedFromUploadID), segment and
-	// shard. Pure: it depends only on these arguments, never on whatever
-	// buckets happen to be registered on this particular Placer instance,
-	// so any registered strategy can compute placement for any object
-	// regardless of which buckets it was itself constructed or registered
-	// with (see the strategy registry, New).
-	ComputePlacement(buckets []string, seed uint64, segment, shard int) string
+	// ComputePlacement returns the bucket for one shard of a version-2
+	// object, chosen from buckets - the bucket list recorded with that
+	// object, in the exact order it was stored - using seed (derived from
+	// the object's upload ID, see SeedFromUploadID) and shard. Pure: it
+	// depends only on these arguments, never on whatever buckets happen to
+	// be registered on this particular Placer instance, so any registered
+	// strategy can compute placement for any object regardless of which
+	// buckets it was itself constructed or registered with (see the
+	// strategy registry, New).
+	//
+	// Precondition: buckets must be non-empty. Callers must check this
+	// themselves (returning a clear "no buckets configured" error) before
+	// calling; ComputePlacement does not return an error and will panic on
+	// an empty list.
+	ComputePlacement(buckets []string, seed uint64, shard int) string
 }

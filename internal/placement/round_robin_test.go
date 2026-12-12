@@ -7,21 +7,21 @@ func TestComputePlacement_Deterministic(t *testing.T) {
 	buckets := []string{"alpha", "beta", "zeta"}
 	seed := SeedFromUploadID("01JF3K")
 
-	b1 := p.ComputePlacement(buckets, seed, 2, 5)
-	b2 := p.ComputePlacement(buckets, seed, 2, 5)
+	b1 := p.ComputePlacement(buckets, seed, 5)
+	b2 := p.ComputePlacement(buckets, seed, 5)
 	if b1 != b2 {
 		t.Errorf("ComputePlacement not deterministic: %q vs %q", b1, b2)
 	}
 }
 
-func TestComputePlacement_DistinctBucketsPerSegment(t *testing.T) {
+func TestComputePlacement_DistinctBucketsPerShard(t *testing.T) {
 	p := NewRoundRobinPlacer()
 	buckets := []string{"a", "b", "c"}
 	seed := SeedFromUploadID("some-upload")
 
 	seen := map[string]bool{}
 	for shard := 0; shard < len(buckets); shard++ {
-		seen[p.ComputePlacement(buckets, seed, 0, shard)] = true
+		seen[p.ComputePlacement(buckets, seed, shard)] = true
 	}
 	if len(seen) != len(buckets) {
 		t.Errorf("expected %d distinct buckets across shards 0..%d, got %d: %v", len(buckets), len(buckets)-1, len(seen), seen)
@@ -36,8 +36,8 @@ func TestComputePlacement_WrapsWhenFewerBucketsThanShards(t *testing.T) {
 	buckets := []string{"a", "b"}
 	seed := uint64(0)
 
-	b0 := p.ComputePlacement(buckets, seed, 0, 0)
-	b2 := p.ComputePlacement(buckets, seed, 0, 2) // wraps onto the same bucket as shard 0
+	b0 := p.ComputePlacement(buckets, seed, 0)
+	b2 := p.ComputePlacement(buckets, seed, 2) // wraps onto the same bucket as shard 0
 	if b0 != b2 {
 		t.Errorf("expected shard 2 to wrap onto the same bucket as shard 0 (%q), got %q", b0, b2)
 	}
@@ -54,7 +54,7 @@ func TestComputePlacement_StableAcrossSeeds(t *testing.T) {
 	for _, seed := range []uint64{0, 1, 7, 12345} {
 		counts := map[string]int{}
 		for shard := 0; shard < 6; shard++ {
-			counts[p.ComputePlacement(buckets, seed, 0, shard)]++
+			counts[p.ComputePlacement(buckets, seed, shard)]++
 		}
 		for _, name := range buckets {
 			if counts[name] != 2 {
