@@ -16,8 +16,10 @@
 //
 // Usage Flow:
 // 1. Configuration creates placement system with multiple buckets
-// 2. FileService uses Placer to place shards across buckets during upload
-// 3. During download, Placer routes requests to correct buckets based on metadata
+// 2. FileService uses Placer.ComputePlacement to place shards across buckets during upload
+// 3. During download and delete, FileService resolves the object's own stored
+//    strategy and bucket list, then calls GetRepositoryForBucket with the
+//    result
 // 4. Round-robin ensures even distribution: shard 0 → bucket A, shard 1 → bucket B, etc.
 //
 // Example:
@@ -26,9 +28,8 @@
 //	placer.RegisterBucket("s3-bucket-1", s3Repo1)
 //	placer.RegisterBucket("gcs-bucket-2", gcsRepo2)
 //
-//	// Upload: FileService calls Place(shardIndex)
-//	bucketName, repo, _ := placer.Place(0) // Returns s3-bucket-1
-//	bucketName, repo, _ := placer.Place(1) // Returns gcs-bucket-2
+//	// Upload: FileService calls ComputePlacement(buckets, seed, shard)
+//	bucketName := placer.ComputePlacement([]string{"s3-bucket-1", "gcs-bucket-2"}, seed, 0)
 //
 //	// Download: FileService calls GetRepositoryForBucket(bucketName)
 //	repo, _ := placer.GetRepositoryForBucket("s3-bucket-1")
@@ -58,10 +59,6 @@ type Placer interface {
 	// GetRepositoryForBucket returns the repository for a specific bucket.
 	// Used during downloads when bucket is known from metadata.
 	GetRepositoryForBucket(bucketName string) (objectstore.ObjectRepository, error)
-
-	// Place selects the optimal bucket for a shard based on placement algorithm.
-	// Core method that implements the placement strategy using shardIndex.
-	Place(shardIndex int) (string, objectstore.ObjectRepository, error)
 
 	// RegisterBucket adds a storage bucket and repository to the placer.
 	// Called during initialization to configure available storage backends.

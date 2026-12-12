@@ -63,22 +63,6 @@ func (p *RoundRobinPlacer) GetRepositoryForBucket(bucketName string) (objectstor
 	return repo, nil
 }
 
-// Place selects a bucket using round-robin strategy
-func (p *RoundRobinPlacer) Place(shardIndex int) (string, objectstore.ObjectRepository, error) {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-
-	if len(p.bucketNames) == 0 {
-		return "", nil, fmt.Errorf("no buckets registered")
-	}
-
-	bucketIndex := shardIndex % len(p.bucketNames)
-	bucketName := p.bucketNames[bucketIndex]
-	repo := p.repositories[bucketName]
-
-	return bucketName, repo, nil
-}
-
 // ComputePlacement selects a bucket from buckets deterministically:
 // (seed + shard) % len(buckets), over buckets in exactly the order given.
 // It depends only on its arguments, never on this instance's registered
