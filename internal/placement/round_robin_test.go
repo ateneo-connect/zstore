@@ -2,63 +2,65 @@ package placement
 
 import "testing"
 
-func TestPlaceShard_Deterministic(t *testing.T) {
+func TestComputePlacement_Deterministic(t *testing.T) {
 	p := NewRoundRobinPlacer()
-	// Register out of alphabetical order to exercise the stable sort.
-	for _, name := range []string{"zeta", "alpha", "beta"} {
-		if err := p.RegisterBucket(name, nil); err != nil {
-			t.Fatalf("RegisterBucket(%s): %v", name, err)
-		}
-	}
-
+	buckets := []string{"alpha", "beta", "zeta"}
 	seed := SeedFromUploadID("01JF3K")
-	bucket1, _, err := p.PlaceShard(seed, 2, 5)
-	if err != nil {
-		t.Fatalf("PlaceShard: %v", err)
-	}
-	bucket2, _, err := p.PlaceShard(seed, 2, 5)
-	if err != nil {
-		t.Fatalf("PlaceShard: %v", err)
-	}
-	if bucket1 != bucket2 {
-		t.Errorf("PlaceShard not deterministic: %q vs %q", bucket1, bucket2)
-	}
 
-	// Same seed, different registration order -> same bucket (stable order).
-	p2 := NewRoundRobinPlacer()
-	for _, name := range []string{"beta", "zeta", "alpha"} {
-		if err := p2.RegisterBucket(name, nil); err != nil {
-			t.Fatalf("RegisterBucket(%s): %v", name, err)
-		}
-	}
-	bucket3, _, err := p2.PlaceShard(seed, 2, 5)
-	if err != nil {
-		t.Fatalf("PlaceShard: %v", err)
-	}
-	if bucket3 != bucket1 {
-		t.Errorf("PlaceShard depends on registration order: %q vs %q", bucket3, bucket1)
+	b1 := p.ComputePlacement(buckets, seed, 2, 5)
+	b2 := p.ComputePlacement(buckets, seed, 2, 5)
+	if b1 != b2 {
+		t.Errorf("ComputePlacement not deterministic: %q vs %q", b1, b2)
 	}
 }
 
-func TestPlaceShard_SpreadsAcrossBuckets(t *testing.T) {
+func TestComputePlacement_DistinctBucketsPerSegment(t *testing.T) {
 	p := NewRoundRobinPlacer()
-	for _, name := range []string{"a", "b", "c"} {
-		if err := p.RegisterBucket(name, nil); err != nil {
-			t.Fatalf("RegisterBucket(%s): %v", name, err)
-		}
-	}
-
+	buckets := []string{"a", "b", "c"}
 	seed := SeedFromUploadID("some-upload")
+
 	seen := map[string]bool{}
-	for shard := 0; shard < 3; shard++ {
-		bucket, _, err := p.PlaceShard(seed, 0, shard)
-		if err != nil {
-			t.Fatalf("PlaceShard: %v", err)
-		}
-		seen[bucket] = true
+	for shard := 0; shard < len(buckets); shard++ {
+		seen[p.ComputePlacement(buckets, seed, 0, shard)] = true
 	}
-	if len(seen) != 3 {
-		t.Errorf("expected 3 distinct buckets across shards 0..2, got %d: %v", len(seen), seen)
+	if len(seen) != len(buckets) {
+		t.Errorf("expected %d distinct buckets across shards 0..%d, got %d: %v", len(buckets), len(buckets)-1, len(seen), seen)
+	}
+}
+
+// TestComputePlacement_WrapsWhenFewerBucketsThanShards covers n < k+m:
+// with more shards than buckets, placement must wrap around rather than
+// panic or index out of range.
+func TestComputePlacement_WrapsWhenFewerBucketsThanShards(t *testing.T) {
+	p := NewRoundRobinPlacer()
+	buckets := []string{"a", "b"}
+	seed := uint64(0)
+
+	b0 := p.ComputePlacement(buckets, seed, 0, 0)
+	b2 := p.ComputePlacement(buckets, seed, 0, 2) // wraps onto the same bucket as shard 0
+	if b0 != b2 {
+		t.Errorf("expected shard 2 to wrap onto the same bucket as shard 0 (%q), got %q", b0, b2)
+	}
+}
+
+func TestComputePlacement_StableAcrossSeeds(t *testing.T) {
+	p := NewRoundRobinPlacer()
+	buckets := []string{"a", "b", "c"}
+
+	// Six consecutive shard indices (data_shards+parity_shards=6) mod 3
+	// buckets always land exactly twice on each bucket, regardless of
+	// seed - what the service-layer "one bucket gone is still tolerable,
+	// two gone is not" tests rely on.
+	for _, seed := range []uint64{0, 1, 7, 12345} {
+		counts := map[string]int{}
+		for shard := 0; shard < 6; shard++ {
+			counts[p.ComputePlacement(buckets, seed, 0, shard)]++
+		}
+		for _, name := range buckets {
+			if counts[name] != 2 {
+				t.Errorf("seed %d: bucket %q got %d shards, want 2 (counts=%v)", seed, name, counts[name], counts)
+			}
+		}
 	}
 }
 
@@ -67,12 +69,5 @@ func TestSeedFromUploadID_Distinct(t *testing.T) {
 	b := SeedFromUploadID("upload-b")
 	if a == b {
 		t.Error("expected different upload IDs to produce different seeds")
-	}
-}
-
-func TestPlaceShard_NoBuckets(t *testing.T) {
-	p := NewRoundRobinPlacer()
-	if _, _, err := p.PlaceShard(0, 0, 0); err == nil {
-		t.Error("expected an error with no buckets registered")
 	}
 }

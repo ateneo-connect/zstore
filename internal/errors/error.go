@@ -6,15 +6,16 @@ import (
 )
 
 var (
-	ErrNotImplemented        = errors.New("this function is not yet implemented")
-	ErrInvalidUser           = errors.New("invalid username or password")
-	ErrMissingRequiredFields = errors.New("missing required fields")
-	ErrInsufficientShards    = errors.New("insufficient shards available for reconstruction")
-	ErrEmptyFile             = errors.New("cannot upload empty file")
-	ErrFileIntegrityCheck    = errors.New("file integrity check failed")
-	ErrStripeUnrecoverable   = errors.New("stripe unrecoverable: too few blocks available for reconstruction")
-	ErrObjectHashMismatch    = errors.New("reconstructed object sha-256 does not match stored hash")
-	ErrAWSRegionNotConfigured = errors.New(`DynamoDB region not configured. Please set region using one of:
+	ErrNotImplemented           = errors.New("this function is not yet implemented")
+	ErrInvalidUser              = errors.New("invalid username or password")
+	ErrMissingRequiredFields    = errors.New("missing required fields")
+	ErrInsufficientShards       = errors.New("insufficient shards available for reconstruction")
+	ErrEmptyFile                = errors.New("cannot upload empty file")
+	ErrFileIntegrityCheck       = errors.New("file integrity check failed")
+	ErrStripeUnrecoverable      = errors.New("stripe unrecoverable: too few blocks available for reconstruction")
+	ErrObjectHashMismatch       = errors.New("reconstructed object sha-256 does not match stored hash")
+	ErrUnknownPlacementStrategy = errors.New("unknown placement strategy")
+	ErrAWSRegionNotConfigured   = errors.New(`DynamoDB region not configured. Please set region using one of:
 1. config.yaml: dynamodb_region: us-east-1
 2. Environment: export AWS_REGION=us-east-1
 3. Environment: export AWS_DEFAULT_REGION=us-east-1
