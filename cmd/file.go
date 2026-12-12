@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -16,19 +15,17 @@ import (
 	"github.com/zzenonn/zstore/internal/service"
 )
 
-// defaultParallelSegments is min(NumCPU, 4): enough to pipeline segment
-// encode/upload without creating more concurrent segment buffers than are
-// likely to help on typical hosts.
-func defaultParallelSegments() int {
-	n := runtime.NumCPU()
-	if n > 4 {
-		n = 4
-	}
-	if n < 1 {
-		n = 1
-	}
-	return n
-}
+// defaultBlockSize is the fixed stripe block size for every upload (1
+// MiB): the unit of encoding and memory. Recorded in each object's
+// metadata and read from there on download, so it is never a download
+// flag either.
+const defaultBlockSize = 1 << 20
+
+// cleanupWaitTimeout bounds how long the CLI waits for a failed upload's
+// best-effort shard cleanup to finish before giving up on it (the cleanup
+// itself keeps running in the background with its own, matching time
+// budget - see service.cleanupTimeout).
+const cleanupWaitTimeout = 60 * time.Second
 
 var quiet bool
 
@@ -97,7 +94,7 @@ var uploadCmd = &cobra.Command{
 			key, err = parseZsURL(args[1])
 			if err != nil {
 				fmt.Printf("Error: %v\n", err)
-				return
+				os.Exit(1)
 			}
 			// If key ends with /, append filename
 			if strings.HasSuffix(key, "/") {
@@ -111,81 +108,30 @@ var uploadCmd = &cobra.Command{
 		file, err := os.Open(filePath)
 		if err != nil {
 			fmt.Printf("Error opening file: %v\n", err)
-			return
+			os.Exit(1)
 		}
 		defer file.Close()
 
-		quiet, _ := cmd.Flags().GetBool("quiet")
 		dataShards, _ := cmd.Flags().GetInt("data-shards")
 		parityShards, _ := cmd.Flags().GetInt("parity-shards")
-		concurrency, _ := cmd.Flags().GetInt("concurrency")
-		legacy, _ := cmd.Flags().GetBool("legacy")
 		memoryLimit, _ := cmd.Flags().GetString("memory-limit")
 
-		// Apply memory limit if set
 		if err := applyMemoryLimit(memoryLimit); err != nil {
 			fmt.Printf("Error setting memory limit: %v\n", err)
-			return
-		}
-
-		if legacy {
-			chunkSizeStr, _ := cmd.Flags().GetString("chunk-size")
-			chunkSize, err := config.ParseSize(chunkSizeStr)
-			if err != nil {
-				fmt.Printf("Error parsing chunk size: %v\n", err)
-				return
-			}
-			if chunkSize <= 0 {
-				chunkSize = 16 * 1024 * 1024 // Default to 16MB
-			}
-			chunkMethod, _ := cmd.Flags().GetString("chunk-method")
-
-			err = fileService.UploadFile(context.Background(), key, file, quiet, dataShards, parityShards, concurrency, chunkSize, chunkMethod)
-			if err != nil {
-				fmt.Printf("Error uploading file: %v\n", err)
-				return
-			}
-			fmt.Printf("File uploaded successfully: %s -> %s\n", filePath, key)
-			return
-		}
-
-		segmentSizeStr, _ := cmd.Flags().GetString("segment-size")
-		segmentSize, err := config.ParseSize(segmentSizeStr)
-		if err != nil {
-			fmt.Printf("Error parsing segment size: %v\n", err)
-			return
-		}
-		blockSizeStr, _ := cmd.Flags().GetString("block-size")
-		blockSize, err := config.ParseSize(blockSizeStr)
-		if err != nil {
-			fmt.Printf("Error parsing block size: %v\n", err)
-			return
-		}
-		parallelSegments, _ := cmd.Flags().GetInt("parallel-segments")
-		fileService.SetParallelSegments(parallelSegments)
-		shardRetryAttempts, _ := cmd.Flags().GetInt("shard-retry-attempts")
-		cleanupTimeoutStr, _ := cmd.Flags().GetString("cleanup-timeout")
-		cleanupTimeout, err := time.ParseDuration(cleanupTimeoutStr)
-		if err != nil {
-			fmt.Printf("Error parsing cleanup timeout: %v\n", err)
-			return
+			os.Exit(1)
 		}
 
 		err = fileService.UploadFileV2(context.Background(), key, file, service.UploadV2Params{
-			DataShards:       dataShards,
-			ParityShards:     parityShards,
-			SegmentSize:      segmentSize,
-			BlockSize:        blockSize,
-			ParallelSegments: parallelSegments,
-			ShardRetryLimit:  shardRetryAttempts,
-			CleanupTimeout:   cleanupTimeout,
+			DataShards:   dataShards,
+			ParityShards: parityShards,
+			BlockSize:    defaultBlockSize,
 		})
 		if err != nil {
 			fmt.Printf("Error uploading file: %v\n", err)
-			cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupWaitTimeout)
 			defer cancel()
 			if waitErr := fileService.WaitForCleanup(cleanupCtx); waitErr != nil {
-				fmt.Printf("Cleanup of partially-uploaded shards did not finish within %s: %v\n", cleanupTimeout, waitErr)
+				fmt.Printf("Cleanup of partially-uploaded shards did not finish within %s: %v\n", cleanupWaitTimeout, waitErr)
 			}
 			os.Exit(1)
 		}
@@ -202,7 +148,7 @@ var uploadRawCmd = &cobra.Command{
 
 		if len(args) < 2 {
 			fmt.Printf("Error: destination URL is required (s3://bucket/key or gs://bucket/key)\n")
-			return
+			os.Exit(1)
 		}
 
 		url := args[1]
@@ -216,12 +162,12 @@ var uploadRawCmd = &cobra.Command{
 			bucket, key, err = parseGCSURL(url)
 		} else {
 			fmt.Printf("Error: URL must start with s3:// or gs://\n")
-			return
+			os.Exit(1)
 		}
 
 		if err != nil {
 			fmt.Printf("Error: %v\n", err)
-			return
+			os.Exit(1)
 		}
 
 		// If key ends with / or is empty, append filename
@@ -232,7 +178,7 @@ var uploadRawCmd = &cobra.Command{
 		file, err := os.Open(filePath)
 		if err != nil {
 			fmt.Printf("Error opening file: %v\n", err)
-			return
+			os.Exit(1)
 		}
 		defer file.Close()
 
@@ -243,23 +189,66 @@ var uploadRawCmd = &cobra.Command{
 		if strings.HasPrefix(url, "s3://") {
 			if region == "" {
 				fmt.Printf("Error: --region flag is required for S3 operations\n")
-				return
+				os.Exit(1)
 			}
 			err = rawFileService.UploadToRepository(context.Background(), bucket, key, file, quiet, objectstore.S3Type, region)
 			if err != nil {
 				fmt.Printf("Error uploading to S3: %v\n", err)
-				return
+				os.Exit(1)
 			}
 			fmt.Printf("File uploaded successfully: %s -> s3://%s/%s\n", filePath, bucket, key)
 		} else {
 			err = rawFileService.UploadToRepository(context.Background(), bucket, key, file, quiet, objectstore.GCSType, "")
 			if err != nil {
 				fmt.Printf("Error uploading to GCS: %v\n", err)
-				return
+				os.Exit(1)
 			}
 			fmt.Printf("File uploaded successfully: %s -> gs://%s/%s\n", filePath, bucket, key)
 		}
 	},
+}
+
+// downloadToFile downloads key to outputPath: it writes to
+// "<outputPath>.partial" and renames it to outputPath only after
+// DownloadFile's SHA-256 check passes. On any failure the partial file is
+// removed, so a failed download never leaves one behind. outputPath (or,
+// if it does not exist yet, the partial file actually created) must be a
+// regular file; anything else - a pipe, a character device such as
+// /dev/stdout, a symlink to one - fails clearly before anything is
+// written.
+func downloadToFile(ctx context.Context, key, outputPath string) error {
+	if info, err := os.Stat(outputPath); err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("output must be a regular file")
+	}
+
+	partialPath := outputPath + ".partial"
+	outFile, err := os.Create(partialPath)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", partialPath, err)
+	}
+	if info, statErr := outFile.Stat(); statErr != nil || !info.Mode().IsRegular() {
+		outFile.Close()
+		os.Remove(partialPath)
+		if statErr != nil {
+			return fmt.Errorf("stat %s: %w", partialPath, statErr)
+		}
+		return fmt.Errorf("output must be a regular file")
+	}
+
+	if err := fileService.DownloadFile(ctx, key, outFile); err != nil {
+		outFile.Close()
+		os.Remove(partialPath)
+		return err
+	}
+	if err := outFile.Close(); err != nil {
+		os.Remove(partialPath)
+		return fmt.Errorf("close %s: %w", partialPath, err)
+	}
+	if err := os.Rename(partialPath, outputPath); err != nil {
+		os.Remove(partialPath)
+		return fmt.Errorf("rename %s to %s: %w", partialPath, outputPath, err)
+	}
+	return nil
 }
 
 var downloadCmd = &cobra.Command{
@@ -273,21 +262,13 @@ var downloadCmd = &cobra.Command{
 		key, err := parseZsURL(zsURL)
 		if err != nil {
 			fmt.Printf("Error: %v\n", err)
-			return
+			os.Exit(1)
 		}
 
-		quiet, _ := cmd.Flags().GetBool("quiet")
-		concurrency, _ := cmd.Flags().GetInt("concurrency")
-		verifyIntegrity, _ := cmd.Flags().GetBool("verify-integrity")
-		chunked, _ := cmd.Flags().GetBool("chunked")
-		parallelSegments, _ := cmd.Flags().GetInt("parallel-segments")
-		bucketFailureLimit, _ := cmd.Flags().GetInt("bucket-failure-limit")
 		memoryLimit, _ := cmd.Flags().GetString("memory-limit")
-
-		// Apply memory limit if set
 		if err := applyMemoryLimit(memoryLimit); err != nil {
 			fmt.Printf("Error setting memory limit: %v\n", err)
-			return
+			os.Exit(1)
 		}
 
 		// If output path is a directory, use the filename from the key
@@ -299,23 +280,12 @@ var downloadCmd = &cobra.Command{
 		// Create output directory if it doesn't exist
 		if err := os.MkdirAll(filepath.Dir(outputPath), 0755); err != nil {
 			fmt.Printf("Error creating output directory: %v\n", err)
-			return
+			os.Exit(1)
 		}
 
-		outFile, err := os.Create(outputPath)
-		if err != nil {
-			fmt.Printf("Error creating output file: %v\n", err)
-			return
-		}
-		defer outFile.Close()
-
-		fileService.SetConcurrency(concurrency)
-		fileService.SetParallelSegments(parallelSegments)
-		fileService.SetBucketFailureLimit(bucketFailureLimit)
-		err = fileService.DownloadFile(context.Background(), key, outFile, quiet, verifyIntegrity, chunked)
-		if err != nil {
+		if err := downloadToFile(context.Background(), key, outputPath); err != nil {
 			fmt.Printf("Error downloading file: %v\n", err)
-			return
+			os.Exit(1)
 		}
 
 		fmt.Printf("File downloaded successfully: %s -> %s\n", key, outputPath)
@@ -339,12 +309,12 @@ var downloadRawCmd = &cobra.Command{
 			bucket, key, err = parseGCSURL(url)
 		} else {
 			fmt.Printf("Error: URL must start with s3:// or gs://\n")
-			return
+			os.Exit(1)
 		}
 
 		if err != nil {
 			fmt.Printf("Error: %v\n", err)
-			return
+			os.Exit(1)
 		}
 
 		quiet, _ := cmd.Flags().GetBool("quiet")
@@ -359,13 +329,13 @@ var downloadRawCmd = &cobra.Command{
 		// Create output directory if it doesn't exist
 		if err := os.MkdirAll(filepath.Dir(outputPath), 0755); err != nil {
 			fmt.Printf("Error creating output directory: %v\n", err)
-			return
+			os.Exit(1)
 		}
 
 		outFile, err := os.Create(outputPath)
 		if err != nil {
 			fmt.Printf("Error creating output file: %v\n", err)
-			return
+			os.Exit(1)
 		}
 		defer outFile.Close()
 
@@ -373,7 +343,7 @@ var downloadRawCmd = &cobra.Command{
 		if strings.HasPrefix(url, "s3://") {
 			if region == "" {
 				fmt.Printf("Error: --region flag is required for S3 operations\n")
-				return
+				os.Exit(1)
 			}
 			err = rawFileService.DownloadFromRepository(context.Background(), bucket, key, outFile, quiet, objectstore.S3Type, region)
 		} else {
@@ -382,7 +352,7 @@ var downloadRawCmd = &cobra.Command{
 
 		if err != nil {
 			fmt.Printf("Error downloading file: %v\n", err)
-			return
+			os.Exit(1)
 		}
 
 		fmt.Printf("File downloaded successfully: %s -> %s\n", url, outputPath)
@@ -400,13 +370,13 @@ var deleteCmd = &cobra.Command{
 		key, err := parseZsURL(zsURL)
 		if err != nil {
 			fmt.Printf("Error: %v\n", err)
-			return
+			os.Exit(1)
 		}
 
 		err = fileService.DeleteFile(context.Background(), key)
 		if err != nil {
 			fmt.Printf("Error deleting file: %v\n", err)
-			return
+			os.Exit(1)
 		}
 		fmt.Printf("File deleted successfully: %s\n", key)
 	},
@@ -429,12 +399,12 @@ var deleteRawCmd = &cobra.Command{
 			bucket, key, err = parseGCSURL(url)
 		} else {
 			fmt.Printf("Error: URL must start with s3:// or gs://\n")
-			return
+			os.Exit(1)
 		}
 
 		if err != nil {
 			fmt.Printf("Error: %v\n", err)
-			return
+			os.Exit(1)
 		}
 
 		region, _ := cmd.Flags().GetString("region")
@@ -443,7 +413,7 @@ var deleteRawCmd = &cobra.Command{
 		if strings.HasPrefix(url, "s3://") {
 			if region == "" {
 				fmt.Printf("Error: --region flag is required for S3 operations\n")
-				return
+				os.Exit(1)
 			}
 			err = rawFileService.DeleteFromRepository(context.Background(), bucket, key, objectstore.S3Type, region)
 		} else {
@@ -452,7 +422,7 @@ var deleteRawCmd = &cobra.Command{
 
 		if err != nil {
 			fmt.Printf("Error deleting file: %v\n", err)
-			return
+			os.Exit(1)
 		}
 		fmt.Printf("File deleted successfully: %s\n", url)
 	},
@@ -469,7 +439,7 @@ var listCmd = &cobra.Command{
 		prefix, err := parseZsURL(zsURL)
 		if err != nil {
 			fmt.Printf("Error: %v\n", err)
-			return
+			os.Exit(1)
 		}
 
 		// Remove trailing slash for consistent prefix matching
@@ -478,7 +448,7 @@ var listCmd = &cobra.Command{
 		files, err := fileService.ListFiles(context.Background(), prefix)
 		if err != nil {
 			fmt.Printf("Error listing files: %v\n", err)
-			return
+			os.Exit(1)
 		}
 
 		if len(files) == 0 {
@@ -497,24 +467,10 @@ func init() {
 	uploadCmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "Suppress progress bars")
 	uploadCmd.Flags().Int("data-shards", 4, "Number of data shards for erasure coding")
 	uploadCmd.Flags().Int("parity-shards", 2, "Number of parity shards for erasure coding")
-	uploadCmd.Flags().Int("concurrency", 3, "Number of concurrent shard uploads (legacy path only)")
-	uploadCmd.Flags().Bool("legacy", false, "Use the pre-streaming upload path (whole-object or --chunk-method chunked) instead of version-2 streaming striped upload")
-	uploadCmd.Flags().String("chunk-size", "16MB", "Target chunk size for --legacy chunked uploads (e.g., '16MB', '1GB', '512KB')")
-	uploadCmd.Flags().String("chunk-method", "none", "Chunking method for --legacy uploads: none, fixed, equal-split")
-	uploadCmd.Flags().String("segment-size", "1GB", "Segment size for version-2 streaming uploads: the unit of parallelism, retry and placement (e.g. '1GB', '256MB')")
-	uploadCmd.Flags().String("block-size", "1MB", "Stripe block size for version-2 streaming uploads: the unit of encoding and memory (e.g. '1MB', '512KB')")
-	uploadCmd.Flags().Int("parallel-segments", defaultParallelSegments(), "Number of segments to encode and upload at once (version-2 path)")
-	uploadCmd.Flags().Int("shard-retry-attempts", 3, "Maximum attempts (first try plus retries) for one shard's upload before the upload fails (version-2 path)")
-	uploadCmd.Flags().String("cleanup-timeout", "60s", "Time budget for best-effort cleanup of a failed upload's shards, and how long the CLI waits for it to finish (version-2 path)")
 	uploadCmd.Flags().String("memory-limit", "", "Memory limit for operation (e.g., '512MB', '1GB')")
 	uploadRawCmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "Suppress progress bars")
 	uploadRawCmd.Flags().String("region", "", "AWS region for S3 bucket (required for S3)")
 	downloadCmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "Suppress progress bars")
-	downloadCmd.Flags().Int("concurrency", 3, "Number of concurrent shard downloads (legacy/chunked path only)")
-	downloadCmd.Flags().Bool("verify-integrity", false, "Verify shard integrity using CRC64 hashes (legacy/chunked path only; version-2 objects always verify the whole-object SHA-256)")
-	downloadCmd.Flags().Bool("chunked", true, "Download as chunked if available (pre-version-2 objects only)")
-	downloadCmd.Flags().Int("parallel-segments", defaultParallelSegments(), "Number of segments to decode at once (version-2 objects only)")
-	downloadCmd.Flags().Int("bucket-failure-limit", 3, "Read failures tolerated from one bucket before treating it as down for the rest of the download (version-2 objects only)")
 	downloadCmd.Flags().String("memory-limit", "", "Memory limit for operation (e.g., '512MB', '1GB')")
 	downloadRawCmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "Suppress progress bars")
 	downloadRawCmd.Flags().String("region", "", "AWS region for S3 bucket (required for S3)")

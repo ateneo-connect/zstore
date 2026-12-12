@@ -12,11 +12,22 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/zzenonn/zstore/internal/config"
+	zerrors "github.com/zzenonn/zstore/internal/errors"
 	"github.com/zzenonn/zstore/internal/logging"
 	"github.com/zzenonn/zstore/internal/placement"
 	"github.com/zzenonn/zstore/internal/repository/db"
 	"github.com/zzenonn/zstore/internal/repository/objectstore"
 	"github.com/zzenonn/zstore/internal/service"
+)
+
+// defaultUploadPartSize and defaultUploadConcurrency tune every S3
+// repository's multipart uploader, applied once here, when the
+// repository is built - not from inside the service layer, since
+// repositories are shared, long-lived objects and retuning one in place
+// while a concurrent caller might be using it would race.
+const (
+	defaultUploadPartSize    = 5 * 1024 * 1024
+	defaultUploadConcurrency = 3
 )
 
 var (
@@ -42,9 +53,7 @@ func setupFlags() {
 	rootCmd.PersistentFlags().StringVar(&configPath, "config", "", "config file path (default is ./config.yaml)")
 	rootCmd.PersistentFlags().String("log-level", "info", "log level (debug, info, warn, error)")
 	rootCmd.PersistentFlags().String("dynamodb-table", "default-table", "DynamoDB table name")
-	rootCmd.PersistentFlags().String("upload-part-size", "5MB", "S3 multipart upload part size for the version-2 upload path (minimum 5MB)")
-	rootCmd.PersistentFlags().Int("upload-concurrency", 3, "S3 multipart upload concurrency (parts in flight per shard) for the version-2 upload path")
-	rootCmd.PersistentFlags().String("placement-strategy", placement.RoundRobinStrategy, fmt.Sprintf("placement strategy for new version-2 uploads (valid: %s)", strings.Join(placement.Strategies(), ", ")))
+	rootCmd.PersistentFlags().String("placement-strategy", placement.RoundRobinStrategy, fmt.Sprintf("placement strategy for new uploads (valid: %s)", strings.Join(placement.Strategies(), ", ")))
 }
 
 var initCmd = &cobra.Command{
@@ -83,12 +92,12 @@ func runInitCommand(cmd *cobra.Command, args []string) {
 	dynamoDb, err := db.NewDatabase(cfg.AwsConfig)
 	if err != nil {
 		fmt.Printf("Failed to connect to the database: %v\n", err)
-		return
+		os.Exit(1)
 	}
 
 	if err := dynamoDb.MigrateDb(context.Background()); err != nil {
 		fmt.Printf("Failed to migrate the database: %v\n", err)
-		return
+		os.Exit(1)
 	}
 
 	fmt.Println("Database initialized and migrated successfully")
@@ -99,12 +108,12 @@ func runDownCommand(cmd *cobra.Command, args []string) {
 	dynamoDb, err := db.NewDatabase(cfg.AwsConfig)
 	if err != nil {
 		fmt.Printf("Failed to connect to the database: %v\n", err)
-		return
+		os.Exit(1)
 	}
 
 	if err := dynamoDb.MigrateDown(context.Background()); err != nil {
 		fmt.Printf("Failed to roll back migrations: %v\n", err)
-		return
+		os.Exit(1)
 	}
 
 	fmt.Println("Database migrations rolled back successfully")
@@ -123,9 +132,12 @@ func initConfig() {
 	if err != nil {
 		log.Fatalf("Failed to connect to the database: %v", err)
 	}
-	placer, err := initRepositories(cfg.PlacementStrategy, cfg.AwsConfig, cfg.GcsClient, cfg.Buckets, cfg.UploadPartSize, cfg.UploadConcurrency)
+	placer, err := initRepositories(cfg.PlacementStrategy, cfg.AwsConfig, cfg.GcsClient, cfg.Buckets)
 	if err != nil {
 		log.Fatalf("Error configuring placement strategy: %v", err)
+	}
+	if len(placer.ListBuckets()) == 0 {
+		log.Fatalf("%v", zerrors.ErrNoBucketsConfigured)
 	}
 	metadataRepository := db.NewMetadataRepository(dynamoDb.Client, cfg.DynamoDBTable)
 
@@ -138,13 +150,8 @@ func initConfig() {
 
 // initRepositories builds the configured placement strategy (failing fast
 // on an unknown name, listing the valid ones) and registers it with every
-// configured bucket. uploadPartSize and uploadConcurrency tune every S3
-// repository's multipart uploader (used by the version-2 upload path)
-// once, here, before any repository is registered with the placer or
-// handed to a FileService - not from inside the service layer, since
-// repositories are shared, long-lived objects and retuning one in place
-// while a concurrent caller might be using it would race.
-func initRepositories(strategyName string, awsConfig aws.Config, gcsClient *storage.Client, buckets map[string]config.BucketConfig, uploadPartSize int64, uploadConcurrency int) (placement.Placer, error) {
+// configured bucket.
+func initRepositories(strategyName string, awsConfig aws.Config, gcsClient *storage.Client, buckets map[string]config.BucketConfig) (placement.Placer, error) {
 	placer, err := placement.New(strategyName)
 	if err != nil {
 		return nil, err
@@ -155,7 +162,7 @@ func initRepositories(strategyName string, awsConfig aws.Config, gcsClient *stor
 
 	// Register each configured bucket with the placer
 	for bucketKey, bucketConfig := range buckets {
-		repo := createRepository(factory, bucketKey, bucketConfig, uploadPartSize, uploadConcurrency)
+		repo := createRepository(factory, bucketKey, bucketConfig)
 		if repo != nil {
 			// Add repository to placement system
 			placer.RegisterBucket(bucketKey, repo)
@@ -166,7 +173,7 @@ func initRepositories(strategyName string, awsConfig aws.Config, gcsClient *stor
 }
 
 // createRepository creates a single repository from bucket configuration.
-func createRepository(factory *objectstore.ObjectRepositoryFactory, bucketKey string, bucketConfig config.BucketConfig, uploadPartSize int64, uploadConcurrency int) objectstore.ObjectRepository {
+func createRepository(factory *objectstore.ObjectRepositoryFactory, bucketKey string, bucketConfig config.BucketConfig) objectstore.ObjectRepository {
 	// Convert config format to factory format
 	repoConfig := objectstore.BucketConfig{
 		Name:   bucketConfig.BucketName,
@@ -183,7 +190,7 @@ func createRepository(factory *objectstore.ObjectRepositoryFactory, bucketKey st
 	}
 
 	if s3repo, ok := repo.(*objectstore.S3ObjectRepository); ok {
-		s3repo.SetUploadTuning(uploadPartSize, uploadConcurrency)
+		s3repo.SetUploadTuning(defaultUploadPartSize, defaultUploadConcurrency)
 	}
 
 	return repo

@@ -1,19 +1,19 @@
-// Command fault is a small helper for the remote fault-injection run
-// described in the streaming-striping brief. It operates directly on one
-// shard object of a stored version-2 object in S3/GCS via the AWS/GCS SDK
-// (never the `aws` CLI), so a subsequent `zstore download` of that object
-// can be checked for a correct SHA-256 despite the fault:
+// Command fault is a small helper for fault-injection runs against a
+// stored object. It operates directly on one shard object of a stored
+// object in S3/GCS via the AWS/GCS SDK (never the `aws` CLI), so a
+// subsequent `zstore download` of that object can be checked for a
+// correct SHA-256 despite the fault:
 //
 //   - delete (default): removes the shard object outright.
 //   - flip: downloads the shard object, flips one bit at a given byte
 //     offset within it, and uploads it back under the same key - for
 //     example an offset inside a block's frame damages one block (an
-//     erasure in one stripe), while an offset inside the 40-byte header
+//     erasure in one stripe), while an offset inside the 36-byte header
 //     damages the whole shard.
 //
 // Usage:
 //
-//	go run ./tests/fault -key <prefix/filename-as-stored-in-zstore> [-segment 0] [-shard 0] [-mode delete|flip] [-offset 0]
+//	go run ./tests/fault -key <prefix/filename-as-stored-in-zstore> [-shard 0] [-mode delete|flip] [-offset 0]
 //
 // Reads configuration the same way the zstore CLI does (ZSTORE_CONFIG_PATH
 // or ./config.yaml), looks up the object's metadata, and derives the
@@ -39,7 +39,6 @@ import (
 
 func main() {
 	key := flag.String("key", "", "zstore key, as passed to 'zstore upload' (without the zs:// prefix)")
-	segment := flag.Int("segment", 0, "segment index of the shard to target")
 	shard := flag.Int("shard", 0, "shard index of the shard to target")
 	mode := flag.String("mode", "delete", "fault to inject: delete or flip")
 	offset := flag.Int64("offset", 0, "flip mode: byte offset within the shard object to flip one bit of")
@@ -99,9 +98,9 @@ func main() {
 		names[i] = b.BucketName
 	}
 	seed := placement.SeedFromUploadID(meta.UploadID)
-	bucketName := strategy.ComputePlacement(names, seed, *segment, *shard)
+	bucketName := strategy.ComputePlacement(names, seed, *shard)
 
-	objectKey := domain.ShardKey(meta.Prefix, meta.FileName, meta.UploadID, *segment, *shard)
+	objectKey := domain.ShardKey(meta.Prefix, meta.FileName, meta.UploadID, *shard)
 
 	bucketCfg, ok := cfg.Buckets[bucketName]
 	if !ok {
@@ -125,14 +124,14 @@ func main() {
 			fmt.Fprintf(os.Stderr, "fault: delete %s/%s: %v\n", bucketName, objectKey, err)
 			os.Exit(1)
 		}
-		fmt.Printf("deleted shard: bucket=%s key=%s (segment=%d shard=%d)\n", bucketName, objectKey, *segment, *shard)
+		fmt.Printf("deleted shard: bucket=%s key=%s (shard=%d)\n", bucketName, objectKey, *shard)
 
 	case "flip":
 		if err := flipByteInObject(ctx, repo, objectKey, *offset); err != nil {
 			fmt.Fprintf(os.Stderr, "fault: flip byte in %s/%s: %v\n", bucketName, objectKey, err)
 			os.Exit(1)
 		}
-		fmt.Printf("flipped one bit at offset %d: bucket=%s key=%s (segment=%d shard=%d)\n", *offset, bucketName, objectKey, *segment, *shard)
+		fmt.Printf("flipped one bit at offset %d: bucket=%s key=%s (shard=%d)\n", *offset, bucketName, objectKey, *shard)
 	}
 }
 
