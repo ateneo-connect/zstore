@@ -255,6 +255,6 @@ The exact bytes of all 6 shards (4 data, 2 parity) for this example are checked 
 
 ### Reading a shard
 
-1. Validate the header (magic, version, header CRC, then shard index/segment/upload/shard-and-parity-count/segment-length against the header expected for this shard's position). Any mismatch marks the whole shard invalid.
+1. Validate the header (magic, version, header CRC, then shard index/segment/upload/shard-and-parity-count/segment-length against the header expected for this shard's position). Any mismatch marks the whole shard invalid. The caller also compares the object's actual size (as reported by the storage backend) against `ObjectSize(header)`; a shorter object (truncated) or a longer one (extra trailing bytes) is rejected the same way, before any block is read.
 2. Read `4 + block_size` bytes per frame, recompute the CRC and compare against the stored value.
-3. A checksum mismatch or a truncated read marks that block missing; a decoder can fetch the same frame from a spare shard with a ranged read at `40 + j*(4+block_size)` to reconstruct the stripe.
+3. A checksum mismatch marks only that one block missing - an erasure in that stripe only. `internal/service` (`newShardSource`/`DecodeSegment`) fetches the same frame from a spare shard with a ranged read at `40 + j*(4+block_size)` to reconstruct the stripe, and tries the original shard again at the next stripe: a shard with one bad block elsewhere is still fully used. A bad header or wrong object size, by contrast, makes every read of that shard fail, so the decoder treats the whole shard as missing for the rest of the segment - see [FLOWS.md](FLOWS.md) for how this plays out across a segment's stripes.
