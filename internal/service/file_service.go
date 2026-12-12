@@ -371,175 +371,40 @@ func (s *FileService) DownloadFile(ctx context.Context, key string, dest io.Writ
 }
 
 // downloadFileChunked handles downloading a chunked file.
-// It iterates through each chunk, downloads the chunk's shards, reconstructs
-// each chunk, and writes it incrementally to the destination.
+// It iterates through each chunk sequentially (no cross-chunk prefetch),
+// reusing downloadShards for each chunk's shards so chunked downloads get
+// the same dynamic-concurrency early stopping as non-chunked ones (#11),
+// then reconstructs and writes each chunk incrementally to the destination.
 func (s *FileService) downloadFileChunked(ctx context.Context, key string, dest io.Writer, metadata domain.ObjectMetadata, quiet bool, verifyIntegrity bool) error {
-	// Download and reconstruct each chunk, writing incrementally to dest
 	for _, chunk := range metadata.Chunks {
-		// Create temp files for each shard in this chunk
-		tempFilePaths := make([]string, len(chunk.Shards))
-		tempFiles := make([]*os.File, len(chunk.Shards))
-		var wg sync.WaitGroup
-		var mu sync.Mutex
-		var downloadErrors []error
-
-		cancelCtx, cancel := context.WithCancel(context.Background())
-
-		// Download each shard of the chunk
-		for i, shardInfo := range chunk.Shards {
-			wg.Add(1)
-			go func(i int, shardInfo domain.ShardStorage) {
-				defer wg.Done()
-
-				// Select bucket and repository for this shard
-				repo, err := s.placer.GetRepositoryForBucket(shardInfo.BucketName)
-				if err != nil {
-					mu.Lock()
-					downloadErrors = append(downloadErrors, err)
-					mu.Unlock()
-					return
-				}
-
-				// Create temp file for this shard
-				tempFile, err := os.CreateTemp("", fmt.Sprintf("chunk_shard_%d_*.tmp", i))
-				if err != nil {
-					mu.Lock()
-					downloadErrors = append(downloadErrors, err)
-					mu.Unlock()
-					return
-				}
-				tempFilePath := tempFile.Name()
-
-				// Download shard to temp file
-				err = repo.Download(cancelCtx, shardInfo.Key, tempFile, quiet)
-				tempFile.Close() // Close after download
-				if err != nil {
-					os.Remove(tempFilePath)
-					mu.Lock()
-					downloadErrors = append(downloadErrors, err)
-					mu.Unlock()
-					return
-				}
-
-				// Verify integrity if requested
-				if verifyIntegrity {
-					data, err := os.ReadFile(tempFilePath)
-					if err != nil {
-						os.Remove(tempFilePath)
-						mu.Lock()
-						downloadErrors = append(downloadErrors, err)
-						mu.Unlock()
-						return
-					}
-					if err := verifyFileIntegrity(data, shardInfo.Hash); err != nil {
-						os.Remove(tempFilePath)
-						mu.Lock()
-						downloadErrors = append(downloadErrors, err)
-						mu.Unlock()
-						return
-					}
-				}
-
-				// Store successful download
-				mu.Lock()
-				tempFilePaths[shardInfo.Index] = tempFilePath
-				tempFiles[i] = tempFile
-				mu.Unlock()
-			}(i, shardInfo)
-		}
-
-		// Wait for all downloads to complete
-		wg.Wait()
-		cancel() // Cancel context after all downloads complete for this chunk
-
-		// Check for errors
-		mu.Lock()
-		if len(downloadErrors) > 0 {
-			for _, path := range tempFilePaths {
-				if path != "" {
-					os.Remove(path)
-				}
-			}
-			mu.Unlock()
-			return downloadErrors[0]
-		}
-		mu.Unlock()
-
-		// Check if we have enough shards for reconstruction
-		dataShards := len(chunk.Shards) - metadata.ParityShards
-		if int(successfulShardsCount(tempFilePaths)) < dataShards {
-			return errors.ErrInsufficientShards
-		}
-
-		// Reconstruct the chunk from downloaded shards
-		chunkData, err := s.reconstructChunk(tempFilePaths, chunk, metadata.ParityShards)
+		indexedShards, err := s.downloadShards(ctx, chunk.Shards, metadata.ParityShards, quiet, verifyIntegrity)
 		if err != nil {
-			// Cleanup temp files
-			for _, path := range tempFilePaths {
-				if path != "" {
-					os.Remove(path)
-				}
-			}
-			return err
+			return fmt.Errorf("failed to download chunk %d: %w", chunk.ChunkIndex, err)
 		}
 
-		// Write chunk data to destination (streaming)
+		chunkMeta := domain.ObjectMetadata{
+			ParityShards: metadata.ParityShards,
+			OriginalSize: chunk.ChunkSize,
+			ShardHashes:  chunk.Shards,
+		}
+		chunkData, reconErr := ReconstructFileFromPaths(indexedShards, chunkMeta)
+
+		// Clean up this chunk's temp files on every path, whether
+		// reconstruction succeeded or not.
+		for _, shard := range indexedShards {
+			os.Remove(shard.Path)
+		}
+
+		if reconErr != nil {
+			return fmt.Errorf("failed to reconstruct chunk %d: %w", chunk.ChunkIndex, reconErr)
+		}
+
 		if _, err := dest.Write(chunkData); err != nil {
-			// Cleanup temp files
-			for _, path := range tempFilePaths {
-				if path != "" {
-					os.Remove(path)
-				}
-			}
 			return fmt.Errorf("failed to write chunk %d: %w", chunk.ChunkIndex, err)
-		}
-
-		// Cleanup temp files for this chunk
-		for _, path := range tempFilePaths {
-			if path != "" {
-				os.Remove(path)
-			}
 		}
 	}
 
 	return nil
-}
-
-// successfulShardsCount returns the number of non-empty paths in the slice
-func successfulShardsCount(paths []string) int {
-	count := 0
-	for _, p := range paths {
-		if p != "" {
-			count++
-		}
-	}
-	return count
-}
-
-// reconstructChunk reconstructs a single chunk from downloaded shard files.
-func (s *FileService) reconstructChunk(tempFilePaths []string, chunk domain.ChunkMetadata, parityShards int) ([]byte, error) {
-	// Read all shard data into memory for reconstruction
-	shards := make([][]byte, len(tempFilePaths))
-	for i, path := range tempFilePaths {
-		if path == "" {
-			continue
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read shard %d: %w", i, err)
-		}
-		shards[i] = data
-	}
-
-	// Create metadata for this chunk
-	chunkMeta := domain.ObjectMetadata{
-		ParityShards: parityShards,
-		OriginalSize: chunk.ChunkSize,
-		ShardHashes:  chunk.Shards,
-	}
-
-	// Reconstruct
-	return ReconstructFile(shards, chunkMeta)
 }
 
 // DeleteFile deletes a file from cloud storage
