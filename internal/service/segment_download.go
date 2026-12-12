@@ -25,7 +25,17 @@ import (
 // path.
 type DownloadV2Params struct {
 	ParallelSegments int
+
+	// BucketFailureLimit is how many read failures from one bucket a
+	// single download tolerates before treating that bucket as down for
+	// the rest of the download (see bucketFailureTracker). <= 0 means
+	// defaultBucketFailureLimit.
+	BucketFailureLimit int
 }
+
+// defaultBucketFailureLimit is used when DownloadV2Params.BucketFailureLimit
+// is left at its zero value.
+const defaultBucketFailureLimit = 3
 
 // downloadFileV2 downloads a version-2 object. When dest also implements
 // io.ReaderAt (true for a real output file), segments decode directly into
@@ -35,6 +45,10 @@ type DownloadV2Params struct {
 // decode up to ParallelSegments at once, but are written out to dest in
 // order through a bounded reorder buffer, hashing as they are written.
 func (s *FileService) downloadFileV2(ctx context.Context, dest io.Writer, meta domain.ObjectMetadata, p DownloadV2Params) error {
+	if _, err := s.resolveStrategy(meta.PlacementStrategy); err != nil {
+		return err
+	}
+
 	total := meta.DataShards + meta.ParityShards
 	segCount := domain.SegmentCount(meta.OriginalSize, meta.SegmentSize)
 	seed := placement.SeedFromUploadID(meta.UploadID)
@@ -51,6 +65,11 @@ func (s *FileService) downloadFileV2(ctx context.Context, dest io.Writer, meta d
 	if parallel > segCount {
 		parallel = segCount
 	}
+	failureLimit := p.BucketFailureLimit
+	if failureLimit < 1 {
+		failureLimit = defaultBucketFailureLimit
+	}
+	tracker := newBucketFailureTracker(failureLimit)
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -60,7 +79,7 @@ func (s *FileService) downloadFileV2(ctx context.Context, dest io.Writer, meta d
 
 	var fileSHA string
 	if hasWriterAt && hasReaderAt {
-		if err := s.downloadSegmentsToWriterAt(ctx, wa, meta, dec, seed, total, segCount, parallel); err != nil {
+		if err := s.downloadSegmentsToWriterAt(ctx, wa, meta, dec, seed, total, segCount, parallel, tracker); err != nil {
 			return err
 		}
 		h := sha256.New()
@@ -69,7 +88,7 @@ func (s *FileService) downloadFileV2(ctx context.Context, dest io.Writer, meta d
 		}
 		fileSHA = hex.EncodeToString(h.Sum(nil))
 	} else {
-		sha, err := s.downloadSegmentsOrdered(ctx, dest, meta, dec, seed, total, segCount, parallel)
+		sha, err := s.downloadSegmentsOrdered(ctx, dest, meta, dec, seed, total, segCount, parallel, tracker)
 		if err != nil {
 			return err
 		}
@@ -82,8 +101,88 @@ func (s *FileService) downloadFileV2(ctx context.Context, dest io.Writer, meta d
 	return nil
 }
 
-// missingShardSource always fails: it stands in for a shard whose bucket,
-// per meta.ShardBucket, is not currently registered with the Placer. The
+// bucketFailureTracker counts read failures per bucket within one download,
+// shared (and safe for concurrent use) across that download's parallel
+// segments. Once a bucket's failure count reaches the configured limit, it
+// is treated as down: buildSegmentSources skips it immediately for every
+// later segment instead of attempting another read.
+type bucketFailureTracker struct {
+	mu     sync.Mutex
+	counts map[string]int
+	limit  int
+}
+
+func newBucketFailureTracker(limit int) *bucketFailureTracker {
+	return &bucketFailureTracker{counts: make(map[string]int), limit: limit}
+}
+
+func (t *bucketFailureTracker) isDown(bucketName string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.counts[bucketName] >= t.limit
+}
+
+func (t *bucketFailureTracker) recordFailure(bucketName string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.counts[bucketName]++
+}
+
+// failureNotes collects human-readable notes about a segment's shard
+// resolution or read failures, so a segment that ultimately can't be
+// rebuilt can name every bucket involved - not just the ones missing from
+// the Placer registry, but also ones that failed to read despite being
+// registered (see trackedShardSource). Safe for concurrent use, though in
+// practice at most one goroutine (the segment's own DecodeSegment call)
+// appends during normal operation.
+type failureNotes struct {
+	mu    sync.Mutex
+	notes []string
+}
+
+func (n *failureNotes) add(note string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.notes = append(n.notes, note)
+}
+
+func (n *failureNotes) list() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]string(nil), n.notes...)
+}
+
+// trackedShardSource wraps a real BlockSource so a read failure counts
+// toward its bucket's failure limit in tracker (see bucketFailureTracker)
+// and is noted in notes, so the bucket can be named if the segment
+// ultimately can't be rebuilt.
+type trackedShardSource struct {
+	inner      striping.BlockSource
+	bucketName string
+	tracker    *bucketFailureTracker
+	notes      *failureNotes
+}
+
+func (t *trackedShardSource) ReadBlock(idx uint64, buf []byte) error {
+	err := t.inner.ReadBlock(idx, buf)
+	if err != nil {
+		t.tracker.recordFailure(t.bucketName)
+		t.notes.add(fmt.Sprintf("bucket %q: read failed: %v", t.bucketName, err))
+	}
+	return err
+}
+
+// Close forwards to inner's Close, if it has one - see closeShardSources.
+func (t *trackedShardSource) Close() error {
+	if c, ok := t.inner.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
+}
+
+// missingShardSource always fails: it stands in for a shard whose bucket
+// is not currently registered with the Placer, or whose bucket has already
+// hit this download's failure limit (see bucketFailureTracker). The
 // decoder treats it exactly like any other failed source (missing, spare
 // substituted if one is available), rather than aborting the segment
 // outright just because one bucket is gone.
@@ -94,18 +193,36 @@ func (m missingShardSource) ReadBlock(_ uint64, _ []byte) error { return m.err }
 // buildSegmentSources opens (lazily - no I/O happens here) the
 // data_shards+parity_shards block sources for one segment, resolving each
 // shard's bucket from meta alone (see resolveShardRepo - never the live
-// Placer registry's current bucket list). A shard whose bucket is no
-// longer registered gets a missingShardSource instead of failing the
-// whole segment; its bucket name and error are also returned so the
-// caller can name it if the segment ultimately can't be rebuilt.
-func (s *FileService) buildSegmentSources(ctx context.Context, meta domain.ObjectMetadata, seed uint64, segIdx, total int) ([]striping.BlockSource, []string) {
+// Placer registry's current bucket list or configured strategy). A shard
+// whose bucket is no longer registered, or that tracker has already
+// marked down for this download, gets a missingShardSource instead of
+// failing the whole segment; its bucket name and reason are noted in the
+// returned unavailable list. A real source is wrapped so a later read
+// failure both counts toward its bucket's failure limit in tracker and is
+// noted in the returned *failureNotes - the caller should combine both
+// lists if the segment ultimately can't be rebuilt (see wrapSegmentError).
+func (s *FileService) buildSegmentSources(ctx context.Context, meta domain.ObjectMetadata, seed uint64, segIdx, total int, tracker *bucketFailureTracker) ([]striping.BlockSource, []string, *failureNotes) {
 	length := domain.SegmentLength(meta.OriginalSize, meta.SegmentSize, segIdx)
 	totalBlocks := uint64(domain.StripesIn(length, int(meta.BlockSize), meta.DataShards))
 
 	srcs := make([]striping.BlockSource, total)
+	notes := &failureNotes{}
 	var unavailable []string
 	for shard := 0; shard < total; shard++ {
-		repo, bucketName, err := s.resolveShardRepo(meta, seed, segIdx, shard)
+		bucketName, err := s.shardBucket(meta, seed, segIdx, shard)
+		if err != nil {
+			note := fmt.Sprintf("shard %d: %v", shard, err)
+			unavailable = append(unavailable, note)
+			srcs[shard] = missingShardSource{err: fmt.Errorf("%s", note)}
+			continue
+		}
+		if tracker.isDown(bucketName) {
+			note := fmt.Sprintf("shard %d: bucket %q: too many failures this download, treated as down", shard, bucketName)
+			unavailable = append(unavailable, note)
+			srcs[shard] = missingShardSource{err: fmt.Errorf("%s", note)}
+			continue
+		}
+		repo, err := s.placer.GetRepositoryForBucket(bucketName)
 		if err != nil {
 			note := fmt.Sprintf("shard %d: bucket %q: %v", shard, bucketName, err)
 			unavailable = append(unavailable, note)
@@ -113,9 +230,10 @@ func (s *FileService) buildSegmentSources(ctx context.Context, meta domain.Objec
 			continue
 		}
 		key := domain.ShardKey(meta.Prefix, meta.FileName, meta.UploadID, segIdx, shard)
-		srcs[shard] = newShardSource(ctx, repo, key, int(meta.BlockSize), totalBlocks)
+		inner := newShardSource(ctx, repo, key, int(meta.BlockSize), totalBlocks)
+		srcs[shard] = &trackedShardSource{inner: inner, bucketName: bucketName, tracker: tracker, notes: notes}
 	}
-	return srcs, unavailable
+	return srcs, unavailable, notes
 }
 
 // wrapSegmentError adds the segment index and, if any shard's bucket was
@@ -131,7 +249,7 @@ func wrapSegmentError(segIdx int, err error, unavailable []string) error {
 
 // downloadSegmentsToWriterAt runs up to parallel segments at once, each
 // decoding straight into dest at its own byte offset.
-func (s *FileService) downloadSegmentsToWriterAt(ctx context.Context, dest io.WriterAt, meta domain.ObjectMetadata, dec *striping.Decoder, seed uint64, total, segCount, parallel int) error {
+func (s *FileService) downloadSegmentsToWriterAt(ctx context.Context, dest io.WriterAt, meta domain.ObjectMetadata, dec *striping.Decoder, seed uint64, total, segCount, parallel int, tracker *bucketFailureTracker) error {
 	sem := make(chan struct{}, parallel)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -159,7 +277,7 @@ func (s *FileService) downloadSegmentsToWriterAt(ctx context.Context, dest io.Wr
 			}
 
 			length := domain.SegmentLength(meta.OriginalSize, meta.SegmentSize, segIdx)
-			srcs, unavailable := s.buildSegmentSources(cancelCtx, meta, seed, segIdx, total)
+			srcs, unavailable, notes := s.buildSegmentSources(cancelCtx, meta, seed, segIdx, total, tracker)
 
 			offset := int64(segIdx) * meta.SegmentSize
 			w := &offsetWriter{w: dest, off: offset}
@@ -168,7 +286,7 @@ func (s *FileService) downloadSegmentsToWriterAt(ctx context.Context, dest io.Wr
 			if err != nil {
 				mu.Lock()
 				if firstErr == nil {
-					firstErr = wrapSegmentError(segIdx, err, unavailable)
+					firstErr = wrapSegmentError(segIdx, err, append(unavailable, notes.list()...))
 					cancel()
 				}
 				mu.Unlock()
@@ -183,7 +301,7 @@ func (s *FileService) downloadSegmentsToWriterAt(ctx context.Context, dest io.Wr
 // each into its own buffer, but writes completed segments out to dest in
 // strict order, hashing as it writes. The reorder buffer holds at most
 // `parallel` segments' decoded bytes at a time.
-func (s *FileService) downloadSegmentsOrdered(ctx context.Context, dest io.Writer, meta domain.ObjectMetadata, dec *striping.Decoder, seed uint64, total, segCount, parallel int) (string, error) {
+func (s *FileService) downloadSegmentsOrdered(ctx context.Context, dest io.Writer, meta domain.ObjectMetadata, dec *striping.Decoder, seed uint64, total, segCount, parallel int, tracker *bucketFailureTracker) (string, error) {
 	type segmentResult struct {
 		idx int
 		buf *bytes.Buffer
@@ -212,13 +330,13 @@ func (s *FileService) downloadSegmentsOrdered(ctx context.Context, dest io.Write
 			}
 
 			length := domain.SegmentLength(meta.OriginalSize, meta.SegmentSize, segIdx)
-			srcs, unavailable := s.buildSegmentSources(cancelCtx, meta, seed, segIdx, total)
+			srcs, unavailable, notes := s.buildSegmentSources(cancelCtx, meta, seed, segIdx, total, tracker)
 
 			var buf bytes.Buffer
 			err := dec.DecodeSegment(srcs, &buf, length)
 			closeShardSources(srcs)
 			if err != nil {
-				resultsCh <- segmentResult{idx: segIdx, err: wrapSegmentError(segIdx, err, unavailable)}
+				resultsCh <- segmentResult{idx: segIdx, err: wrapSegmentError(segIdx, err, append(unavailable, notes.list()...))}
 				return
 			}
 			resultsCh <- segmentResult{idx: segIdx, buf: &buf}
