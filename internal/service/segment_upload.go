@@ -20,7 +20,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/zzenonn/zstore/internal/domain"
@@ -30,6 +32,21 @@ import (
 	"github.com/zzenonn/zstore/internal/striping"
 )
 
+// defaultShardRetryLimit and defaultCleanupTimeout are used when
+// UploadV2Params leaves the corresponding field at its zero value.
+const (
+	defaultShardRetryLimit = 3
+	defaultCleanupTimeout  = 60 * time.Second
+)
+
+// shardRetryBackoff is the delay before retry attempt n (n=2 is the first
+// retry, after the initial attempt 1). Short and linear: shard upload
+// failures are expected to be rare and transient, not worth an elaborate
+// backoff curve.
+func shardRetryBackoff(attempt int) time.Duration {
+	return time.Duration(attempt-1) * 50 * time.Millisecond
+}
+
 // UploadV2Params carries the knobs for the version-2 streaming upload path.
 type UploadV2Params struct {
 	DataShards       int
@@ -37,6 +54,16 @@ type UploadV2Params struct {
 	SegmentSize      int64
 	BlockSize        int64
 	ParallelSegments int
+
+	// ShardRetryLimit is the maximum number of attempts (the first try
+	// plus retries) for one shard's upload before the whole upload fails.
+	// <= 0 means defaultShardRetryLimit.
+	ShardRetryLimit int
+
+	// CleanupTimeout bounds the asynchronous best-effort cleanup
+	// goroutine started when the upload fails (see cleanupFailedUpload).
+	// <= 0 means defaultCleanupTimeout.
+	CleanupTimeout time.Duration
 }
 
 // UploadFileV2 uploads f as a version-2 object: segments are planned from
@@ -47,12 +74,26 @@ type UploadV2Params struct {
 // throughout; the old upload's shards are deleted only after the new
 // metadata item has replaced the old one, so a failed overwrite always
 // leaves a fully readable object behind.
+//
+// If any shard cannot be written (after ShardRetryLimit attempts), the
+// rest of the upload is cancelled, no metadata is written, and shards
+// already written for this upload are deleted in a best-effort, detached
+// background goroutine - UploadFileV2 returns the error without waiting
+// for that cleanup to finish; see WaitForCleanup.
 func (s *FileService) UploadFileV2(ctx context.Context, key string, f *os.File, p UploadV2Params) error {
 	if p.DataShards <= 0 || p.ParityShards <= 0 {
 		return fmt.Errorf("invalid shard configuration: %d data, %d parity", p.DataShards, p.ParityShards)
 	}
 	if p.SegmentSize <= 0 || p.BlockSize <= 0 {
 		return fmt.Errorf("segment size and block size must be positive")
+	}
+	shardRetryLimit := p.ShardRetryLimit
+	if shardRetryLimit < 1 {
+		shardRetryLimit = defaultShardRetryLimit
+	}
+	cleanupTimeout := p.CleanupTimeout
+	if cleanupTimeout <= 0 {
+		cleanupTimeout = defaultCleanupTimeout
 	}
 
 	prefix := filepath.Dir(key)
@@ -83,6 +124,7 @@ func (s *FileService) UploadFileV2(ctx context.Context, key string, f *os.File, 
 	if err != nil {
 		return err
 	}
+	bucketNames := bucketNamesFromRefs(buckets)
 
 	enc, err := striping.NewEncoder(p.DataShards, p.ParityShards, int(p.BlockSize))
 	if err != nil {
@@ -115,9 +157,6 @@ func (s *FileService) UploadFileV2(ctx context.Context, key string, f *os.File, 
 		hashCh <- hex.EncodeToString(h.Sum(nil))
 	}()
 
-	var overridesMu sync.Mutex
-	var overrides []domain.PlacementOverride
-
 	sem := make(chan struct{}, parallel)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -144,14 +183,14 @@ func (s *FileService) UploadFileV2(ctx context.Context, key string, f *os.File, 
 
 			m := segmentUploadMeta{
 				prefix: prefix, fileName: fileName, uploadID: uploadID,
-				seed: seed, buckets: buckets, segIdx: segIdx, file: f,
+				seed: seed, bucketNames: bucketNames, segIdx: segIdx, file: f,
 				offset:       int64(segIdx) * p.SegmentSize,
 				length:       domain.SegmentLength(size, p.SegmentSize, segIdx),
 				dataShards:   p.DataShards,
 				parityShards: p.ParityShards,
 				encoder:      enc,
 			}
-			if err := s.uploadSegmentV2(uploadCtx, m, &overridesMu, &overrides); err != nil {
+			if err := s.uploadSegmentV2(uploadCtx, m, shardRetryLimit); err != nil {
 				mu.Lock()
 				if firstErr == nil {
 					firstErr = err
@@ -164,6 +203,7 @@ func (s *FileService) UploadFileV2(ctx context.Context, key string, f *os.File, 
 	wg.Wait()
 
 	if firstErr != nil {
+		s.cleanupFailedUpload(prefix, fileName, uploadID, seed, bucketNames, segCount, p.DataShards+p.ParityShards, cleanupTimeout)
 		return firstErr
 	}
 
@@ -175,19 +215,19 @@ func (s *FileService) UploadFileV2(ctx context.Context, key string, f *os.File, 
 	}
 
 	meta := domain.ObjectMetadata{
-		Prefix:             prefix,
-		FileName:           fileName,
-		FormatVersion:      2,
-		UploadID:           uploadID,
-		OriginalSize:       size,
-		FileSHA256:         fileSHA,
-		ParityShards:       p.ParityShards,
-		DataShards:         p.DataShards,
-		SegmentSize:        p.SegmentSize,
-		BlockSize:          p.BlockSize,
-		Buckets:            buckets,
-		PlacementOverrides: overrides,
-		ChunkMethod:        ChunkMethodNone,
+		Prefix:            prefix,
+		FileName:          fileName,
+		FormatVersion:     2,
+		UploadID:          uploadID,
+		OriginalSize:      size,
+		FileSHA256:        fileSHA,
+		ParityShards:      p.ParityShards,
+		DataShards:        p.DataShards,
+		SegmentSize:       p.SegmentSize,
+		BlockSize:         p.BlockSize,
+		Buckets:           buckets,
+		PlacementStrategy: s.strategyName,
+		ChunkMethod:       ChunkMethodNone,
 	}
 	if _, err := s.metadataRepo.CreateMetadata(ctx, meta); err != nil {
 		return fmt.Errorf("store metadata: %w", err)
@@ -211,8 +251,8 @@ func generateUploadID() (string, error) {
 }
 
 // bucketSnapshot returns the currently registered buckets, in the same
-// stable (sorted-by-name) order PlaceShard uses, as a recorded snapshot in
-// the metadata item.
+// stable (sorted-by-name) order placement.Placer.ComputePlacement is given
+// them, as a recorded snapshot in the metadata item.
 func (s *FileService) bucketSnapshot() ([]domain.BucketRef, error) {
 	names := s.sortedBucketNames()
 	refs := make([]domain.BucketRef, 0, len(names))
@@ -232,26 +272,64 @@ func (s *FileService) sortedBucketNames() []string {
 	return names
 }
 
+// bucketNamesFromRefs extracts the bucket names from refs, in order,
+// discarding the storage-type information ComputePlacement doesn't need.
+func bucketNamesFromRefs(refs []domain.BucketRef) []string {
+	names := make([]string, len(refs))
+	for i, r := range refs {
+		names[i] = r.BucketName
+	}
+	return names
+}
+
+// resolveStrategy returns the placement.Placer that computes placement the
+// way the named strategy would, caching one instance per name:
+// ComputePlacement is pure (see the Placer.ComputePlacement contract), so a
+// single instance can answer placement questions for any object that named
+// this strategy, regardless of which Placer is actually configured or
+// which buckets are registered on it. An empty or unknown name is a clear
+// error (errors.ErrUnknownPlacementStrategy, via placement.New).
+func (s *FileService) resolveStrategy(name string) (placement.Placer, error) {
+	if v, ok := s.strategyCache.Load(name); ok {
+		return v.(placement.Placer), nil
+	}
+	p, err := placement.New(name)
+	if err != nil {
+		return nil, err
+	}
+	s.strategyCache.Store(name, p)
+	return p, nil
+}
+
+// shardBucket resolves the bucket name for one shard of one segment of
+// meta, using meta's own recorded strategy and bucket list - never the
+// live Placer's currently registered buckets or configured strategy. meta
+// is a snapshot taken at upload time: downloads and deletes must resolve
+// the same bucket for the same shard today, yesterday, or next year,
+// regardless of configuration changes since upload.
+func (s *FileService) shardBucket(meta domain.ObjectMetadata, seed uint64, segment, shard int) (string, error) {
+	strat, err := s.resolveStrategy(meta.PlacementStrategy)
+	if err != nil {
+		return "", err
+	}
+	if len(meta.Buckets) == 0 {
+		return "", fmt.Errorf("object metadata has no recorded buckets")
+	}
+	return strat.ComputePlacement(bucketNamesFromRefs(meta.Buckets), seed, segment, shard), nil
+}
+
 // segmentUploadMeta carries the parameters one segment's upload needs,
-// gathered in one place so uploadSegmentV2 and its fallback path don't take
-// a long, error-prone positional argument list.
+// gathered in one place so uploadSegmentV2 and its retry path don't take a
+// long, error-prone positional argument list.
 type segmentUploadMeta struct {
 	prefix, fileName, uploadID string
 	seed                       uint64
-	buckets                    []domain.BucketRef
+	bucketNames                []string
 	segIdx                     int
 	file                       *os.File
 	offset, length             int64
 	dataShards, parityShards   int
 	encoder                    *striping.Encoder
-}
-
-// placementMeta builds the minimal domain.ObjectMetadata ShardBucket needs:
-// just the bucket list (the upload-time snapshot) and, for the fallback
-// path, the overrides recorded so far. Primary placement never has
-// overrides yet (they are what this segment's upload is busy discovering).
-func (m segmentUploadMeta) placementMeta() domain.ObjectMetadata {
-	return domain.ObjectMetadata{Buckets: m.buckets}
 }
 
 // shardUploadResult is the outcome of one shard's upload attempt.
@@ -266,29 +344,27 @@ type shardUploadResult struct {
 // BlockWriter silently discards the rest of that shard's blocks instead of
 // returning an error up through EncodeSegment, since one shard write
 // failing is not the same as the segment being unrecoverable. After the
-// encode completes, failed shards are retried once each on a different
-// bucket (see retryShardWithFallback); only if more than parityShards
-// shards still fail does the segment fail.
-func (s *FileService) uploadSegmentV2(ctx context.Context, meta segmentUploadMeta, overridesMu *sync.Mutex, overrides *[]domain.PlacementOverride) error {
+// encode completes, each failed shard is retried (see retryShardUpload) up
+// to shardRetryLimit attempts in total; if it still fails, the whole
+// segment - and therefore the whole upload - fails.
+func (s *FileService) uploadSegmentV2(ctx context.Context, meta segmentUploadMeta, shardRetryLimit int) error {
 	total := meta.dataShards + meta.parityShards
 
 	pws := make([]*io.PipeWriter, total)
 	wrapped := make([]*discardingShardWriter, total)
 	bucketNames := make([]string, total)
+	repos := make([]objectstore.ObjectRepository, total)
 	results := make([]shardUploadResult, total)
 	var wg sync.WaitGroup
 
-	pm := meta.placementMeta()
 	for i := 0; i < total; i++ {
-		bucketName, err := pm.ShardBucket(meta.seed, meta.segIdx, i)
-		if err != nil {
-			return fmt.Errorf("segment %d shard %d: resolve placement: %w", meta.segIdx, i, err)
-		}
+		bucketName := s.placer.ComputePlacement(meta.bucketNames, meta.seed, meta.segIdx, i)
 		repo, err := s.placer.GetRepositoryForBucket(bucketName)
 		if err != nil {
 			return fmt.Errorf("segment %d shard %d: bucket %q: %w", meta.segIdx, i, bucketName, err)
 		}
 		bucketNames[i] = bucketName
+		repos[i] = repo
 
 		key := domain.ShardKey(meta.prefix, meta.fileName, meta.uploadID, meta.segIdx, i)
 		pr, pw := io.Pipe()
@@ -331,28 +407,10 @@ func (s *FileService) uploadSegmentV2(ctx context.Context, meta segmentUploadMet
 		if r.err == nil {
 			continue
 		}
-		log.Debugf("segment %d shard %d: upload to bucket %s failed: %v; trying a fallback bucket", meta.segIdx, i, r.bucketName, r.err)
-		finalBucket, err := s.retryShardWithFallback(ctx, meta, i, r.bucketName)
-		if err != nil {
-			results[i].err = err
-			continue
+		log.Debugf("segment %d shard %d: upload to bucket %s failed: %v; retrying", meta.segIdx, i, r.bucketName, r.err)
+		if err := s.retryShardUpload(ctx, meta, i, r.bucketName, repos[i], shardRetryLimit); err != nil {
+			return err
 		}
-		results[i].err = nil
-		overridesMu.Lock()
-		*overrides = append(*overrides, domain.PlacementOverride{Segment: meta.segIdx, Shard: i, BucketName: finalBucket})
-		overridesMu.Unlock()
-	}
-
-	failures := 0
-	var lastErr error
-	for _, r := range results {
-		if r.err != nil {
-			failures++
-			lastErr = r.err
-		}
-	}
-	if failures > meta.parityShards {
-		return fmt.Errorf("segment %d: %d of %d shard uploads failed (tolerance %d): %w", meta.segIdx, failures, total, meta.parityShards, lastErr)
 	}
 	return nil
 }
@@ -387,36 +445,33 @@ func (w *discardingShardWriter) Close() error {
 }
 
 // discardBlockWriter discards every block it is given; used to fill the
-// shard slots retryShardWithFallback is not retrying.
+// shard slots retryShardUpload is not retrying.
 type discardBlockWriter struct{}
 
 func (discardBlockWriter) WriteBlock(_ uint64, _ []byte) error { return nil }
 func (discardBlockWriter) Close() error                        { return nil }
 
-// retryShardWithFallback re-encodes meta's segment from scratch, uploading
-// only shardIdx's output (every other shard's blocks are discarded), trying
-// each bucket other than alreadyTried in stable order until one succeeds.
-// This re-reads and re-encodes the whole segment once per bucket tried,
-// which is wasteful, but shard upload failures are expected to be rare, and
-// a plain unframed shard stream (see shard_stream.go) cannot be replayed
-// from a partially-consumed pipe without buffering it - re-encoding from
-// the source file is simpler and still bounded to one segment's data.
-func (s *FileService) retryShardWithFallback(ctx context.Context, meta segmentUploadMeta, shardIdx int, alreadyTried string) (string, error) {
+// retryShardUpload retries one shard's upload to the same bucket, up to
+// maxAttempts attempts in total (the first attempt already made by
+// uploadSegmentV2 counts as attempt 1), with a short backoff between
+// attempts. Each attempt re-encodes meta's segment from scratch, uploading
+// only shardIdx's output (every other shard's blocks are discarded): a
+// plain unframed shard stream (see shard_stream.go) cannot be replayed from
+// a partially-consumed pipe without buffering it, and re-encoding from the
+// source file is simpler and still bounded to one segment's data. If every
+// attempt fails, the returned error names the segment, shard and bucket.
+func (s *FileService) retryShardUpload(ctx context.Context, meta segmentUploadMeta, shardIdx int, bucketName string, repo objectstore.ObjectRepository, maxAttempts int) error {
 	total := meta.dataShards + meta.parityShards
-	tried := map[string]bool{alreadyTried: true}
+	var lastErr error
 
-	for _, bucketName := range s.sortedBucketNames() {
-		if tried[bucketName] {
-			continue
+	for attempt := 2; attempt <= maxAttempts; attempt++ {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("segment %d shard %d: bucket %q: %w", meta.segIdx, shardIdx, bucketName, ctx.Err())
+		case <-time.After(shardRetryBackoff(attempt)):
 		}
-		tried[bucketName] = true
 
-		repo, err := s.placer.GetRepositoryForBucket(bucketName)
-		if err != nil {
-			continue
-		}
 		key := domain.ShardKey(meta.prefix, meta.fileName, meta.uploadID, meta.segIdx, shardIdx)
-
 		pr, pw := io.Pipe()
 		dst := make([]striping.BlockWriter, total)
 		for i := range dst {
@@ -444,52 +499,119 @@ func (s *FileService) retryShardWithFallback(ctx context.Context, meta segmentUp
 		uploadErr := <-uploadErrCh
 
 		if encErr == nil && uploadErr == nil {
-			return bucketName, nil
+			return nil
 		}
-		log.Debugf("segment %d shard %d: fallback to bucket %s failed: encode=%v upload=%v", meta.segIdx, shardIdx, bucketName, encErr, uploadErr)
+		lastErr = uploadErr
+		if lastErr == nil {
+			lastErr = encErr
+		}
+		log.Debugf("segment %d shard %d: retry attempt %d to bucket %s failed: encode=%v upload=%v", meta.segIdx, shardIdx, attempt, bucketName, encErr, uploadErr)
 	}
 
-	return "", fmt.Errorf("segment %d shard %d: no fallback bucket succeeded", meta.segIdx, shardIdx)
+	return fmt.Errorf("segment %d shard %d: bucket %q: all %d attempts failed: %w", meta.segIdx, shardIdx, bucketName, maxAttempts, lastErr)
 }
 
-// deleteSegmentsV2 best-effort deletes every shard of a previous version-2
-// upload, deriving keys and placement from meta alone - never the live
-// Placer registry (see resolveShardRepo). Errors on individual shards,
-// including a bucket meta.Buckets names that isn't registered any more,
-// are skipped, matching DeleteFile's best-effort philosophy for the
-// legacy path.
-func (s *FileService) deleteSegmentsV2(ctx context.Context, meta domain.ObjectMetadata) {
+// cleanupFailedUpload best-effort deletes every shard key a failed upload
+// may have written, in a detached goroutine with its own time-limited
+// context: UploadFileV2 has already returned the upload's error by the
+// time this runs. It is tracked on s.cleanupWG so WaitForCleanup can wait
+// for it. Shard keys are deterministic from prefix, fileName, uploadID,
+// segment and shard, so every segment/shard combination the upload could
+// have started is deleted; a shard that was never written is simply a
+// not-found delete, which is not treated as a failure.
+func (s *FileService) cleanupFailedUpload(prefix, fileName, uploadID string, seed uint64, bucketNames []string, segCount, total int, timeout time.Duration) {
+	s.cleanupWG.Add(1)
+	go func() {
+		defer s.cleanupWG.Done()
+
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+
+		for segIdx := 0; segIdx < segCount; segIdx++ {
+			for shard := 0; shard < total; shard++ {
+				bucketName := s.placer.ComputePlacement(bucketNames, seed, segIdx, shard)
+				repo, err := s.placer.GetRepositoryForBucket(bucketName)
+				if err != nil {
+					log.Debugf("cleanup of failed upload %s segment %d shard %d: bucket %q unavailable: %v", uploadID, segIdx, shard, bucketName, err)
+					continue
+				}
+				key := domain.ShardKey(prefix, fileName, uploadID, segIdx, shard)
+				if err := repo.Delete(ctx, key); err != nil && !objectstore.IsNotFound(err) {
+					log.Warnf("cleanup of failed upload %s: failed to delete %s (bucket %s): %v", uploadID, key, bucketName, err)
+					continue
+				}
+				log.Debugf("cleanup of failed upload %s: deleted %s (bucket %s)", uploadID, key, bucketName)
+			}
+		}
+	}()
+}
+
+// deleteShardsV2 deletes every shard of a version-2 object (or, for
+// deleteSegmentsV2's overwrite-cleanup use, of one superseded upload's full
+// segment set), computing placement the same way upload and download do. A
+// bucket that fails to delete from is recorded and named in the returned
+// error, but every other shard - including other shards destined for the
+// same failing bucket - is still attempted; a not-found delete is not
+// treated as a failure.
+func (s *FileService) deleteShardsV2(ctx context.Context, meta domain.ObjectMetadata) error {
+	if _, err := s.resolveStrategy(meta.PlacementStrategy); err != nil {
+		return err
+	}
+
 	total := meta.DataShards + meta.ParityShards
 	seed := placement.SeedFromUploadID(meta.UploadID)
 	segCount := domain.SegmentCount(meta.OriginalSize, meta.SegmentSize)
 
+	failedBuckets := make(map[string]bool)
 	for segIdx := 0; segIdx < segCount; segIdx++ {
 		for shard := 0; shard < total; shard++ {
 			repo, bucketName, err := s.resolveShardRepo(meta, seed, segIdx, shard)
 			if err != nil || repo == nil {
-				log.Debugf("cleanup of previous upload %s segment %d shard %d: bucket %q unavailable: %v", meta.UploadID, segIdx, shard, bucketName, err)
+				log.Debugf("delete %s segment %d shard %d: bucket %q unavailable: %v", meta.UploadID, segIdx, shard, bucketName, err)
+				failedBuckets[bucketName] = true
 				continue
 			}
 			key := domain.ShardKey(meta.Prefix, meta.FileName, meta.UploadID, segIdx, shard)
-			if err := repo.Delete(ctx, key); err != nil {
-				log.Debugf("cleanup of previous upload %s segment %d shard %d failed: %v", meta.UploadID, segIdx, shard, err)
+			if err := repo.Delete(ctx, key); err != nil && !objectstore.IsNotFound(err) {
+				log.Debugf("delete %s segment %d shard %d failed: %v", meta.UploadID, segIdx, shard, err)
+				failedBuckets[bucketName] = true
 			}
 		}
+	}
+
+	if len(failedBuckets) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(failedBuckets))
+	for name := range failedBuckets {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return fmt.Errorf("failed to delete all shards from bucket(s): %s", strings.Join(names, ", "))
+}
+
+// deleteSegmentsV2 best-effort deletes every shard of a previous version-2
+// upload after a successful overwrite - the overwrite itself has already
+// succeeded by the time this runs, so any failure here is logged, not
+// surfaced to the caller.
+func (s *FileService) deleteSegmentsV2(ctx context.Context, meta domain.ObjectMetadata) {
+	if err := s.deleteShardsV2(ctx, meta); err != nil {
+		log.Debugf("cleanup of previous upload %s: %v", meta.UploadID, err)
 	}
 }
 
 // resolveShardRepo resolves the repository for one shard of one segment
-// purely from meta (domain.ObjectMetadata.ShardBucket: an explicit
-// placement override first, the bucket list it was stored with
-// otherwise), then looks that bucket name up in the live Placer registry.
-// It never calls Placer.PlaceShard: that would derive placement from
-// whatever buckets happen to be registered right now, which silently
-// changes if the config's bucket list has changed since upload (see
-// ShardBucket's doc comment). The returned bucket name is always set when
-// ShardBucket succeeds, even if the registry lookup then fails, so callers
-// can name the missing bucket in their own error/log output.
+// purely from meta (shardBucket: meta's own recorded strategy and bucket
+// list), then looks that bucket name up in the live Placer registry. It
+// never asks the live Placer to compute placement itself: that would
+// derive placement from whatever strategy and buckets happen to be
+// configured right now, which silently changes if the configuration has
+// changed since upload (see shardBucket's doc comment). The returned
+// bucket name is always set when shardBucket succeeds, even if the
+// registry lookup then fails, so callers can name the missing bucket in
+// their own error/log output.
 func (s *FileService) resolveShardRepo(meta domain.ObjectMetadata, seed uint64, segIdx, shard int) (objectstore.ObjectRepository, string, error) {
-	bucketName, err := meta.ShardBucket(seed, segIdx, shard)
+	bucketName, err := s.shardBucket(meta, seed, segIdx, shard)
 	if err != nil {
 		return nil, "", err
 	}

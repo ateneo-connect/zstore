@@ -51,19 +51,44 @@ type MetadataRepository interface {
 }
 
 type FileService struct {
-	placer           placement.Placer
-	metadataRepo     MetadataRepository
-	concurrency      int
-	parallelSegments int
+	placer             placement.Placer
+	metadataRepo       MetadataRepository
+	concurrency        int
+	parallelSegments   int
+	bucketFailureLimit int
+
+	// strategyName is the configured placement strategy used for new
+	// (version-2) uploads; see UploadFileV2. Download and delete use the
+	// strategy recorded on the object itself instead - see
+	// resolveStrategy.
+	strategyName string
+
+	// strategyCache caches one placement.Placer instance per strategy
+	// name (string -> placement.Placer), since placement.New constructs a
+	// fresh instance every call but ComputePlacement is pure, so a single
+	// instance can safely answer placement questions for any object that
+	// named this strategy.
+	strategyCache sync.Map
+
+	// cleanupWG tracks outstanding asynchronous cleanup goroutines
+	// started by a failed UploadFileV2 call (see cleanupFailedUpload), so
+	// WaitForCleanup can wait for them to finish.
+	cleanupWG sync.WaitGroup
 }
 
-// NewFileService creates a new FileService instance
-func NewFileService(placer placement.Placer, metadataRepo MetadataRepository) *FileService {
+// NewFileService creates a new FileService instance. strategyName is the
+// placement strategy (see internal/placement.Strategies) used for new
+// version-2 uploads; it is stored with every object UploadFileV2 writes,
+// so later downloads and deletes can keep using it even if the configured
+// strategy changes.
+func NewFileService(placer placement.Placer, metadataRepo MetadataRepository, strategyName string) *FileService {
 	return &FileService{
-		placer:           placer,
-		metadataRepo:     metadataRepo,
-		concurrency:      1,
-		parallelSegments: 1,
+		placer:             placer,
+		metadataRepo:       metadataRepo,
+		concurrency:        1,
+		parallelSegments:   1,
+		bucketFailureLimit: 3,
+		strategyName:       strategyName,
 	}
 }
 
@@ -74,6 +99,36 @@ func (s *FileService) SetParallelSegments(n int) {
 		n = 1
 	}
 	s.parallelSegments = n
+}
+
+// SetBucketFailureLimit sets how many read failures a single
+// DownloadFile (version-2) call tolerates from one bucket before treating
+// it as down for the rest of that download (see downloadFileV2 and
+// bucketFailureTracker).
+func (s *FileService) SetBucketFailureLimit(n int) {
+	if n < 1 {
+		n = 1
+	}
+	s.bucketFailureLimit = n
+}
+
+// WaitForCleanup blocks until every outstanding asynchronous cleanup
+// goroutine started by a failed UploadFileV2 call has finished, or until
+// ctx is done, whichever comes first. Callers (the CLI) typically pass a
+// context with a time budget so a cleanup that is taking unusually long
+// doesn't block the process indefinitely.
+func (s *FileService) WaitForCleanup(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		s.cleanupWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Chunk method identifiers persisted on ObjectMetadata.ChunkMethod describe how
@@ -355,7 +410,7 @@ func (s *FileService) DownloadFile(ctx context.Context, key string, dest io.Writ
 	// own download path; items without FormatVersion are untouched and
 	// keep using the paths below exactly as before.
 	if metadata.FormatVersion == 2 {
-		return s.downloadFileV2(ctx, dest, metadata, DownloadV2Params{ParallelSegments: s.parallelSegments})
+		return s.downloadFileV2(ctx, dest, metadata, DownloadV2Params{ParallelSegments: s.parallelSegments, BucketFailureLimit: s.bucketFailureLimit})
 	}
 
 	// Check if file is chunked
@@ -560,23 +615,35 @@ func (s *FileService) reconstructChunk(tempFilePaths []string, chunk domain.Chun
 	return ReconstructFile(shards, chunkMeta)
 }
 
-// DeleteFile deletes a file from cloud storage
+// DeleteFile deletes a file from cloud storage. Version-2 objects compute
+// each shard's placement the same way upload and download do (see
+// deleteShardsV2); a bucket that fails to delete from is reported in the
+// returned error, but every other shard - including other shards destined
+// for the same failing bucket - is still deleted. Legacy and chunked
+// objects keep the best-effort DeletePrefix sweep across every registered
+// bucket.
 func (s *FileService) DeleteFile(ctx context.Context, key string) error {
-	// Delete all shards using prefix from all buckets
 	log.Debugf("Deleting Key %s", key)
-	buckets := s.placer.ListBuckets()
-	for _, bucketName := range buckets {
-		repo, err := s.placer.GetRepositoryForBucket(bucketName)
-		if err != nil {
-			continue // Skip failed buckets
-		}
-		repo.DeletePrefix(ctx, key)
-	}
-
-	// Delete metadata
 	prefix := filepath.Dir(key)
 	fileName := filepath.Base(key)
-	return s.metadataRepo.DeleteMetadata(ctx, prefix, fileName)
+
+	var shardErr error
+	if meta, err := s.metadataRepo.GetMetadata(ctx, prefix, fileName); err == nil && meta.FormatVersion == 2 {
+		shardErr = s.deleteShardsV2(ctx, meta)
+	} else {
+		for _, bucketName := range s.placer.ListBuckets() {
+			repo, err := s.placer.GetRepositoryForBucket(bucketName)
+			if err != nil {
+				continue // Skip failed buckets
+			}
+			repo.DeletePrefix(ctx, key)
+		}
+	}
+
+	if err := s.metadataRepo.DeleteMetadata(ctx, prefix, fileName); err != nil {
+		return err
+	}
+	return shardErr
 }
 
 // uploadShards uploads erasure-coded shards in parallel with concurrency control.

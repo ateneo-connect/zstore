@@ -3,6 +3,7 @@ package objectstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -27,6 +28,16 @@ type ObjectRepository interface {
 	GetStorageType() string
 }
 
+// IsNotFound reports whether err is the specific failure of deleting (or
+// otherwise addressing) an object that doesn't exist - treated as success,
+// not failure, by delete paths that may be asked to remove a shard more
+// than once (cleanup, retried deletes). S3's DeleteObject already treats a
+// missing key as success with no error, so only the GCS wrapping needs
+// checking here.
+func IsNotFound(err error) bool {
+	return errors.Is(err, storage.ErrObjectNotExist)
+}
+
 // RepositoryType represents the type of object storage
 type RepositoryType string
 
@@ -45,9 +56,9 @@ type BucketConfig struct {
 
 // ObjectRepositoryFactory creates object repository instances
 type ObjectRepositoryFactory struct {
-	awsConfig   aws.Config
-	gcsClient   *storage.Client
-	s3Clients   map[string]*s3.Client // Cache S3 clients by region
+	awsConfig aws.Config
+	gcsClient *storage.Client
+	s3Clients map[string]*s3.Client // Cache S3 clients by region
 }
 
 // NewObjectRepositoryFactory creates a new factory
@@ -88,7 +99,7 @@ func (f *ObjectRepositoryFactory) getS3Client(region string) (*s3.Client, error)
 	if client, exists := f.s3Clients[region]; exists {
 		return client, nil
 	}
-	
+
 	// Create new S3 client for this region
 	cfg := f.awsConfig.Copy()
 	cfg.Region = region
