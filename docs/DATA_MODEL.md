@@ -8,25 +8,35 @@ All metadata for erasure-coded files is stored in a single DynamoDB table. This 
 |-----------|------|------|
 | `prefix` | String (S) | Partition Key |
 | `file_name` | String (S) | Sort Key |
+| `format_version` | Number (N) | always `2`; any other value is rejected on read |
+| `upload_id` | String (S) | |
 | `original_size` | Number (N) | |
-| `shard_size` | Number (N) | |
+| `file_sha256` | String (S) | |
+| `data_shards` | Number (N) | |
 | `parity_shards` | Number (N) | |
-| `shard_hashes` | List (L) | Array of maps |
+| `block_size` | Number (N) | |
+| `buckets` | List (L) | Array of maps |
+| `placement_strategy` | String (S) | |
 
 Billing mode: on-demand (pay-per-request). No GSIs.
 
 ## ObjectMetadata
 
-Defined in `internal/domain/object_metadata.go`. Represents one stored file.
+Defined in `internal/domain/object_metadata.go`. Represents one stored file. Fixed-size: nothing here grows with object size, since shard keys (`domain.ShardKey`) and placement (`placement.ComputePlacement`) are both derived from `UploadID`, not stored as a list.
 
 ```go
 type ObjectMetadata struct {
-    Prefix       string         `dynamodbav:"prefix"`
-    FileName     string         `dynamodbav:"file_name"`
-    OriginalSize int64          `dynamodbav:"original_size"`
-    ShardSize    int64          `dynamodbav:"shard_size"`
-    ParityShards int            `dynamodbav:"parity_shards"`
-    ShardHashes  []ShardStorage `dynamodbav:"shard_hashes"`
+    Prefix            string      `dynamodbav:"prefix"`
+    FileName          string      `dynamodbav:"file_name"`
+    FormatVersion     int         `dynamodbav:"format_version"`
+    UploadID          string      `dynamodbav:"upload_id"`
+    OriginalSize      int64       `dynamodbav:"original_size"`
+    FileSHA256        string      `dynamodbav:"file_sha256"`
+    DataShards        int         `dynamodbav:"data_shards"`
+    ParityShards      int         `dynamodbav:"parity_shards"`
+    BlockSize         int64       `dynamodbav:"block_size"`
+    Buckets           []BucketRef `dynamodbav:"buckets,omitempty"`
+    PlacementStrategy string      `dynamodbav:"placement_strategy"`
 }
 ```
 
@@ -36,38 +46,35 @@ type ObjectMetadata struct {
 
 - **`FileName`** (sort key) — The filename portion. Derived from `filepath.Base(key)`. For the example above: `img.jpg`.
 
-- **`OriginalSize`** — Size of the original file in bytes before sharding. Used during reconstruction: Reed-Solomon `Join()` truncates the reassembled data to this length (since shards are padded to equal size).
+- **`FormatVersion`** — `domain.FormatVersion` (`2`) for every item this binary writes; the only value it accepts on read. A stored item with any other value is rejected with a clear error rather than read some other way.
 
-- **`ShardSize`** — Size of each individual shard in bytes. All shards (data + parity) are the same size after Reed-Solomon encoding.
+- **`UploadID`** — a random 32-character hex id minted once per upload attempt (`generateUploadID`). Nothing about shard location is stored: shard keys (`domain.ShardKey`) and the placement seed (`placement.SeedFromUploadID`) are both derived from it, so the metadata item does not grow with shard count. Overwriting a key uploads under a fresh `UploadID`, swaps this metadata item to point at it, and only then deletes the previous `UploadID`'s shards - so a crash or failure mid-overwrite always leaves either the old or the new object fully readable, never a mix.
 
-- **`ParityShards`** — Number of parity shards used during encoding. The number of data shards is derived at reconstruction time: `dataShards = len(ShardHashes) - ParityShards`. This means the system can tolerate up to `ParityShards` lost/corrupted shards.
+- **`OriginalSize`** — Size of the original file in bytes. Used during reconstruction to trim the zero padding on the last stripe, and as the input to `StripeCount`/`ObjectSize` for sizing shard objects.
 
-- **`ShardHashes`** — Ordered array of `ShardStorage` entries, one per shard (data shards first, then parity shards). The array index corresponds to the shard index used during Reed-Solomon encoding/decoding.
+- **`FileSHA256`** — the SHA-256 of the whole original object, computed while uploading (a dedicated sequential read pass, run concurrently with the stripe encode/upload work) and re-verified while downloading. A mismatch on download returns `errors.ErrObjectHashMismatch`.
 
-## ShardStorage
+- **`DataShards`** / **`ParityShards`** — the erasure coding shape: `DataShards + ParityShards` is the total shard count, and the system tolerates up to `ParityShards` lost or corrupted shards.
 
-Defined in `internal/domain/object_metadata.go`. Tracks where a single shard is stored.
+- **`BlockSize`** — the size in bytes of one stripe block - one shard's share of one stripe, the unit of encoding and memory (fixed default 1 MiB; see `cmd`'s `defaultBlockSize`).
+
+- **`Buckets`** — a snapshot of which buckets and storage types were registered at upload time, in the order `ComputePlacement` was given them. Upload, download and delete all always derive placement from *this* snapshot - never from the `Placer`'s currently registered buckets - so a `Placer` reconfigured between upload and download (buckets added, removed, or renamed) does not change where an already-written object's shards are looked for.
+
+- **`PlacementStrategy`** — the name (from the `internal/placement` strategy registry, e.g. `"round_robin"`) of the algorithm that computed this object's placement over `Buckets`. Required for every item. Download and delete look this name up in the registry and use *that* placer's `ComputePlacement`, not whatever strategy the running configuration currently names - so an object stays readable after the configuration switches strategies. An empty or unknown stored name is a clear error (`errors.ErrUnknownPlacementStrategy`), not a silent fallback.
+
+## BucketRef
+
+Defined in `internal/domain/object_metadata.go`. Identifies one storage bucket an object's shards are placed across.
 
 ```go
-type ShardStorage struct {
-    Hash        string `dynamodbav:"hash"`
+type BucketRef struct {
     StorageType string `dynamodbav:"storage_type"`
     BucketName  string `dynamodbav:"bucket_name"`
-    Key         string `dynamodbav:"key"`
 }
 ```
 
-### Fields
-
-- **`Hash`** — CRC64/ISO checksum of the shard data, formatted as a 16-character lowercase hex string (e.g., `00a1b2c3d4e5f678`). Computed during upload using `crc64.MakeTable(crc64.ISO)`. Serves two purposes:
-  1. Used as the shard's object key suffix in cloud storage
-  2. Used for optional integrity verification during download (`--verify-integrity` flag)
-
-- **`StorageType`** — The storage provider: `"s3"` or `"gcs"`. Set after successful upload based on which repository handled the shard.
-
-- **`BucketName`** — The config key name of the bucket this shard was stored in (e.g., `"primary"`, `"secondary"`). This maps to the bucket registered in the placement system, not the actual cloud bucket name.
-
-- **`Key`** — The actual object key in cloud storage where the shard lives. Format: `<original-key>/<crc64-hash>` with the bucket prefix stripped. For example, if the file key is `photos/img.jpg` and the shard hash is `00a1b2c3d4e5f678`, the key stored here is `photos/img.jpg/00a1b2c3d4e5f678`.
+- **`StorageType`** — the storage provider: `"s3"` or `"gcs"`.
+- **`BucketName`** — the logical bucket name (the config key, not necessarily the physical cloud bucket name), matching the keys in the `Placer`'s registry.
 
 ## Key Construction
 
@@ -84,7 +91,9 @@ The following keys are derived:
 | Full key | Parsed from `zs://` URL | `data/photos/photo.jpg` |
 | Prefix (PK) | `filepath.Dir(key)` | `data/photos` |
 | FileName (SK) | `filepath.Base(key)` | `photo.jpg` |
-| Shard object key | `<key>/<crc64-hash>` | `data/photos/photo.jpg/00a1b2c3d4e5f678` |
+| Shard object key | `domain.ShardKey(prefix, fileName, uploadID, shard)` | `data/photos/photo.jpg/<upload_id>/shard_0` |
+
+Shard keys are never stored - every caller (upload, download, delete) derives them the same way from the metadata fields that are stored.
 
 ## Example DynamoDB Item
 
@@ -94,27 +103,22 @@ For a file uploaded with 4 data shards and 2 parity shards across 2 buckets:
 {
   "prefix": {"S": "data/photos"},
   "file_name": {"S": "photo.jpg"},
+  "format_version": {"N": "2"},
+  "upload_id": {"S": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"},
   "original_size": {"N": "1048576"},
-  "shard_size": {"N": "262144"},
+  "file_sha256": {"S": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b85"},
+  "data_shards": {"N": "4"},
   "parity_shards": {"N": "2"},
-  "shard_hashes": {"L": [
-    {"M": {
-      "hash": {"S": "00a1b2c3d4e5f678"},
-      "storage_type": {"S": "s3"},
-      "bucket_name": {"S": "primary"},
-      "key": {"S": "data/photos/photo.jpg/00a1b2c3d4e5f678"}
-    }},
-    {"M": {
-      "hash": {"S": "11b2c3d4e5f67890"},
-      "storage_type": {"S": "gcs"},
-      "bucket_name": {"S": "secondary"},
-      "key": {"S": "data/photos/photo.jpg/11b2c3d4e5f67890"}
-    }}
+  "block_size": {"N": "1048576"},
+  "placement_strategy": {"S": "round_robin"},
+  "buckets": {"L": [
+    {"M": {"storage_type": {"S": "s3"}, "bucket_name": {"S": "primary"}}},
+    {"M": {"storage_type": {"S": "gcs"}, "bucket_name": {"S": "secondary"}}}
   ]}
 }
 ```
 
-(6 entries total in `shard_hashes` — shown truncated)
+A test (`TestObjectMetadata_ItemSizeIndependentOfObjectSize` in `internal/service`) asserts that this item's marshalled size stays essentially constant regardless of object size: synthetic 1 MiB and 100 GiB objects differ only by the few extra decimal digits in `OriginalSize`, not by anything proportional to the 100,000x size difference.
 
 ## Access Patterns
 
@@ -125,45 +129,6 @@ For a file uploaded with 4 data shards and 2 parity shards across 2 buckets:
 | Store metadata | `PutItem` | Full item |
 | Update metadata | `PutItem` (full replacement) | Full item |
 | Delete metadata | `DeleteItem` | PK=prefix, SK=file_name |
-
-## Version-2 metadata (streaming stripe-based erasure coding)
-
-Objects written by the version-2 upload path (`internal/service/segment_upload.go`, the default upload path) carry a second set of fields on the same `ObjectMetadata` struct and the same DynamoDB table/item - there is no separate table or migration. An item without `format_version` is a pre-version-2 item and is read entirely through the legacy fields above; `DownloadFile` checks `FormatVersion == 2` to decide which set of fields to trust.
-
-```go
-// Added to ObjectMetadata (internal/domain/object_metadata.go):
-FormatVersion     int         `dynamodbav:"format_version,omitempty"`
-UploadID          string      `dynamodbav:"upload_id,omitempty"`
-FileSHA256        string      `dynamodbav:"file_sha256,omitempty"`
-DataShards        int         `dynamodbav:"data_shards,omitempty"`
-SegmentSize       int64       `dynamodbav:"segment_size,omitempty"`
-BlockSize         int64       `dynamodbav:"block_size,omitempty"`
-Buckets           []BucketRef `dynamodbav:"buckets,omitempty"`
-PlacementStrategy string      `dynamodbav:"placement_strategy,omitempty"`
-```
-
-`ParityShards` and `OriginalSize` are shared with the legacy fields above - a version-2 item sets those two plus the ones listed here, and leaves `ShardSize`/`ShardHashes`/`ChunkSize`/`TotalChunks`/`Chunks` at their zero values.
-
-### Fields
-
-- **`FormatVersion`** - `2` for every item this path writes. Its absence (the Go zero value, `0`) is exactly how `DownloadFile` recognizes a pre-version-2 item; this field is never written as `0` by new code.
-- **`UploadID`** - a random 32-character hex id minted once per upload attempt (`generateUploadID` in `segment_upload.go`). Nothing about shard location is stored: shard keys (`domain.ShardKey`) and the placement seed (`placement.SeedFromUploadID`) are both derived from it, so the metadata item does not grow with segment or shard count. Overwriting a key uploads under a fresh `UploadID`, swaps this metadata item to point at it, and only then deletes the previous `UploadID`'s shards - so a crash or failure mid-overwrite always leaves either the old or the new object fully readable, never a mix.
-- **`FileSHA256`** - the SHA-256 of the whole original object, computed while uploading (a dedicated sequential read pass, run concurrently with the per-segment encode/upload work) and re-verified while downloading. A mismatch on download returns `errors.ErrObjectHashMismatch`.
-- **`DataShards`** - the number of data shards (`ParityShards`, shared with the legacy fields, is the number of parity shards). `DataShards + ParityShards` is the total shard count per segment.
-- **`SegmentSize`** - the target size in bytes of a segment, the unit of upload parallelism, retry and placement (default 1 GiB, `--segment-size`).
-- **`BlockSize`** - the size in bytes of one stripe block - one shard's share of one stripe, the unit of encoding and memory (default 1 MiB, `--block-size`).
-- **`Buckets`** - a snapshot of which buckets and storage types were registered at upload time, in the order `ComputePlacement` was given them. Upload and download both always derive placement from *this* snapshot - never from the `Placer`'s currently registered buckets - so a `Placer` reconfigured between upload and download (buckets added, removed, or renamed) does not change where an already-written object's shards are looked for.
-- **`PlacementStrategy`** - the name (from the `internal/placement` strategy registry, e.g. `"round_robin"`) of the algorithm that computed this object's placement over `Buckets`. Required for every version-2 item. Download and delete look this name up in the registry and use *that* placer's `ComputePlacement`, not whatever strategy the running configuration currently names - so an object stays readable after the configuration switches strategies. An empty or unknown stored name is a clear error (`errors.ErrUnknownPlacementStrategy`), not a silent fallback.
-
-### Why the item stays a fixed size
-
-Nothing above scales with object size:
-
-- Segment count, segment lengths, stripes per segment and shard object sizes are all *computed* from `OriginalSize`, `SegmentSize`, `BlockSize` and the shard counts (`domain.SegmentCount`, `domain.SegmentLength`, `domain.StripesIn`) - never stored.
-- Shard keys are computed (`domain.ShardKey`), not stored as a list - this is what let the old `shard_hashes`/`chunks` lists (which did grow with chunk/shard count, see #13) go away for this path.
-- There is no per-shard placement exception list any more: a shard that fails upload is retried against the same bucket (see FLOWS.md), and if it still fails the whole upload fails rather than falling back to a different bucket and recording the exception.
-
-A test (`TestObjectMetadata_ItemSizeIndependentOfObjectSize` in `internal/service`) asserts this directly: the marshalled item size for synthetic 1 MiB and 100 GiB objects differs only by the few extra decimal digits in `OriginalSize`, not by anything proportional to the 100,000x size difference.
 
 ## Migration System
 
@@ -189,7 +154,7 @@ Migrations are tracked using AWS Resource Groups Tagging API tags on DynamoDB ta
 
 Migrations run in the order they appear in the `migrations` slice.
 
-## Shard object format (version 2)
+## Shard object format
 
 Defined in `internal/shardobjectformat/`. This is the byte layout of one shard object as stored by `objectstore`, independent of the DynamoDB schema above: a 36-byte header followed by one checksummed frame per block.
 

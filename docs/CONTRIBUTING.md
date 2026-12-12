@@ -108,7 +108,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed package descriptions. Key di
 cmd/                              # CLI commands and wiring
 internal/
   config/                         # Configuration loading
-  domain/                         # Data model (ObjectMetadata, ShardStorage)
+  domain/                         # Data model (ObjectMetadata, BucketRef)
   errors/                         # Sentinel errors
   integration/                    # AWS SSM integration
   logging/                        # Logger setup
