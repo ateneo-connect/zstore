@@ -1,120 +1,88 @@
 package chunking
 
-import (
-	"bytes"
-	"io"
-	"testing"
-)
+import "testing"
 
-// Helper function to create a reader from data
-func newReader(data []byte) io.Reader {
-	return bytes.NewReader(data)
-}
-
-// Helper function to create test data of a specific size
-func makeTestData(size int64) []byte {
-	data := make([]byte, size)
-	for i := range data {
-		data[i] = byte(i % 256)
+// assertContiguous checks that segments are indexed 0..n-1 in order, cover
+// [0, size) with no gaps or overlaps, and that no segment is empty.
+func assertContiguous(t *testing.T, segments []Segment, size int64) {
+	t.Helper()
+	var off int64
+	for i, seg := range segments {
+		if seg.Index != i {
+			t.Fatalf("segment %d: Index = %d", i, seg.Index)
+		}
+		if seg.Offset != off {
+			t.Fatalf("segment %d: Offset = %d, want %d", i, seg.Offset, off)
+		}
+		if seg.Length <= 0 {
+			t.Fatalf("segment %d: Length = %d, want > 0", i, seg.Length)
+		}
+		off += seg.Length
 	}
-	return data
+	if off != size {
+		t.Fatalf("segments cover %d bytes, want %d", off, size)
+	}
 }
 
 // Tests for FixedChunker
 
-func TestFixedChunker_NChunks(t *testing.T) {
-	// Test 1MB file split into 256KB chunks
-	chunkSize := int64(256 * 1024) // 256KB
-	fileSize := int64(1024 * 1024) // 1MB
-
-	chunker, err := NewFixedChunker(int(chunkSize))
+func TestFixedChunker_NSegments(t *testing.T) {
+	chunker, err := NewFixedChunker(256 * 1024)
 	if err != nil {
-		t.Fatalf("Failed to create FixedChunker: %v", err)
+		t.Fatalf("NewFixedChunker: %v", err)
 	}
 
-	expectedChunks := int64(4)
-
-	reader := newReader(makeTestData(fileSize))
-	chunkCount := 0
-
-	for {
-		chunk, err := chunker.NextChunk(reader)
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			t.Fatalf("Unexpected error: %v", err)
-		}
-
-		if chunk == nil {
-			t.Fatal("Expected non-nil chunk")
-		}
-
-		if chunk.Index != chunkCount {
-			t.Errorf("Expected chunk index %d, got %d", chunkCount, chunk.Index)
-		}
-
-		chunkCount++
+	segments, err := chunker.Segments(1024 * 1024)
+	if err != nil {
+		t.Fatalf("Segments: %v", err)
 	}
-
-	if int64(chunkCount) != expectedChunks {
-		t.Errorf("Expected %d chunks, got %d", expectedChunks, chunkCount)
+	if len(segments) != 4 {
+		t.Fatalf("expected 4 segments, got %d", len(segments))
 	}
+	assertContiguous(t, segments, 1024*1024)
 }
 
-func TestFixedChunker_PartialLastChunk(t *testing.T) {
-	// Test file size not evenly divisible by chunk size
-	chunkSize := 10
-	fileSize := int64(32) // 32 bytes, should give 3 full chunks + 1 partial (2 bytes)
-
-	chunker, err := NewFixedChunker(chunkSize)
+func TestFixedChunker_PartialLastSegment(t *testing.T) {
+	chunker, err := NewFixedChunker(10)
 	if err != nil {
-		t.Fatalf("Failed to create FixedChunker: %v", err)
+		t.Fatalf("NewFixedChunker: %v", err)
 	}
 
-	reader := newReader(makeTestData(fileSize))
-
-	var lastChunkSize int
-	actualChunks := 0
-
-	for {
-		chunk, err := chunker.NextChunk(reader)
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			t.Fatalf("Unexpected error: %v", err)
-		}
-		actualChunks++
-
-		// Track last chunk size
-		lastChunkSize = len(chunk.Data)
+	segments, err := chunker.Segments(32)
+	if err != nil {
+		t.Fatalf("Segments: %v", err)
 	}
-
-	// File size 32 with chunk size 10 should give 4 chunks (10 + 10 + 10 + 2)
-	if actualChunks != 4 {
-		t.Errorf("Expected 4 chunks for 32 bytes with 10 byte chunks, got %d", actualChunks)
+	if len(segments) != 4 {
+		t.Fatalf("expected 4 segments for 32 bytes with 10 byte chunks, got %d", len(segments))
 	}
-
-	// Last chunk should be 2 bytes
-	if lastChunkSize != 2 {
-		t.Errorf("Expected last chunk to be 2 bytes, got %d", lastChunkSize)
+	assertContiguous(t, segments, 32)
+	if last := segments[len(segments)-1]; last.Length != 2 {
+		t.Errorf("expected last segment to be 2 bytes, got %d", last.Length)
 	}
 }
 
 func TestFixedChunker_EmptyFile(t *testing.T) {
-	chunkSize := 1024
-
-	chunker, err := NewFixedChunker(chunkSize)
+	chunker, err := NewFixedChunker(1024)
 	if err != nil {
-		t.Fatalf("Failed to create FixedChunker: %v", err)
+		t.Fatalf("NewFixedChunker: %v", err)
 	}
 
-	reader := newReader([]byte{})
+	segments, err := chunker.Segments(0)
+	if err != nil {
+		t.Fatalf("Segments: %v", err)
+	}
+	if len(segments) != 0 {
+		t.Errorf("expected 0 segments for an empty file, got %d", len(segments))
+	}
+}
 
-	chunk, err := chunker.NextChunk(reader)
-	if err != io.EOF {
-		t.Errorf("Expected io.EOF for empty file, got err=%v, chunk=%v", err, chunk)
+func TestFixedChunker_NegativeSize(t *testing.T) {
+	chunker, err := NewFixedChunker(1024)
+	if err != nil {
+		t.Fatalf("NewFixedChunker: %v", err)
+	}
+	if _, err := chunker.Segments(-1); err != ErrInvalidSize {
+		t.Errorf("expected ErrInvalidSize, got %v", err)
 	}
 }
 
@@ -129,266 +97,127 @@ func TestFixedChunker_InvalidChunkSize(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := NewFixedChunker(tc.chunkSize)
-			if err != ErrInvalidChunkSize {
-				t.Errorf("Expected ErrInvalidChunkSize, got %v", err)
+			if _, err := NewFixedChunker(tc.chunkSize); err != ErrInvalidChunkSize {
+				t.Errorf("expected ErrInvalidChunkSize, got %v", err)
 			}
 		})
 	}
 }
 
-func TestFixedChunker_ClosedChunker(t *testing.T) {
-	chunkSize := 1024
-
-	chunker, err := NewFixedChunker(chunkSize)
+func TestFixedChunker_ChunkSizeLargerThanFile(t *testing.T) {
+	chunker, err := NewFixedChunker(1000)
 	if err != nil {
-		t.Fatalf("Failed to create FixedChunker: %v", err)
+		t.Fatalf("NewFixedChunker: %v", err)
 	}
 
-	chunker.Close()
-
-	reader := newReader(makeTestData(100))
-	_, err = chunker.NextChunk(reader)
-	if err != ErrChunkerClosed {
-		t.Errorf("Expected ErrChunkerClosed, got %v", err)
+	segments, err := chunker.Segments(100)
+	if err != nil {
+		t.Fatalf("Segments: %v", err)
+	}
+	if len(segments) != 1 || segments[0].Length != 100 {
+		t.Fatalf("expected a single 100 byte segment, got %+v", segments)
 	}
 }
 
-func TestFixedChunker_Reset(t *testing.T) {
-	chunkSize := 10
-	fileSize := int64(25)
-
-	chunker, err := NewFixedChunker(chunkSize)
+func TestFixedChunker_RepeatedCallsAreIndependent(t *testing.T) {
+	chunker, err := NewFixedChunker(10)
 	if err != nil {
-		t.Fatalf("Failed to create FixedChunker: %v", err)
+		t.Fatalf("NewFixedChunker: %v", err)
 	}
 
-	reader := newReader(makeTestData(fileSize))
-
-	count := 0
-	for {
-		_, err := chunker.NextChunk(reader)
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			t.Fatalf("Unexpected error: %v", err)
-		}
-		count++
-	}
-
-	chunker.Reset()
-
-	reader = newReader(makeTestData(fileSize))
-	count2 := 0
-	for {
-		_, err := chunker.NextChunk(reader)
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			t.Fatalf("Unexpected error after reset: %v", err)
-		}
-		count2++
-	}
-
-	if count != count2 {
-		t.Errorf("After reset, expected same chunk count %d, got %d", count, count2)
-	}
-}
-
-func TestFixedChunker_TotalChunksEstimate(t *testing.T) {
-	testCases := []struct {
-		name           string
-		fileSize       int64
-		chunkSize      int
-		expectedChunks int
-	}{
-		{"empty file", 0, 1024, 0},
-		{"exact multiple", 1024, 256, 4},
-		{"not evenly divisible", 100, 30, 4},
-		{"single chunk", 100, 100, 1},
-		{"larger than file", 100, 1000, 1},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			chunker, err := NewFixedChunker(tc.chunkSize)
-			if err != nil {
-				t.Fatalf("Failed to create FixedChunker: %v", err)
-			}
-
-			estimate := chunker.TotalChunksEstimate(tc.fileSize)
-			if estimate != tc.expectedChunks {
-				t.Errorf("Expected %d chunks for size %d with chunk size %d, got %d",
-					tc.expectedChunks, tc.fileSize, tc.chunkSize, estimate)
-			}
-		})
-	}
-}
-
-func TestFixedChunker_SetTotalChunks(t *testing.T) {
-	chunker, err := NewFixedChunker(1024)
+	a, err := chunker.Segments(25)
 	if err != nil {
-		t.Fatalf("Failed to create FixedChunker: %v", err)
+		t.Fatalf("Segments: %v", err)
 	}
-
-	err = chunker.SetTotalChunks(4)
-	if err != ErrUnsupported {
-		t.Errorf("Expected ErrUnsupported, got %v", err)
+	b, err := chunker.Segments(100)
+	if err != nil {
+		t.Fatalf("Segments: %v", err)
+	}
+	if len(a) != 3 || len(b) != 10 {
+		t.Fatalf("expected independent results per call, got len(a)=%d len(b)=%d", len(a), len(b))
 	}
 }
 
 // Tests for EqualSplitChunker (ESC - Equal Split Chunking with max chunk size)
 
-func TestEqualSplitChunker_MaxChunkSize(t *testing.T) {
-	// Test file size under max chunk size -> should produce 1 chunk
-	fileSize := int64(1000)
-	maxChunkSize := int64(1024)
-
-	chunker, err := NewEqualSplitChunker(maxChunkSize, fileSize)
+func TestEqualSplitChunker_UnderMaxChunkSize(t *testing.T) {
+	chunker, err := NewEqualSplitChunker(1024)
 	if err != nil {
-		t.Fatalf("Failed to create EqualSplitChunker: %v", err)
+		t.Fatalf("NewEqualSplitChunker: %v", err)
 	}
 
-	reader := newReader(makeTestData(fileSize))
-
-	chunk, err := chunker.NextChunk(reader)
+	segments, err := chunker.Segments(1000)
 	if err != nil {
-		t.Fatalf("Unexpected error: %v", err)
+		t.Fatalf("Segments: %v", err)
 	}
-
-	if chunk.Index != 0 {
-		t.Errorf("Expected chunk index 0, got %d", chunk.Index)
-	}
-
-	if int64(len(chunk.Data)) != fileSize {
-		t.Errorf("Expected chunk size %d, got %d", fileSize, len(chunk.Data))
-	}
-
-	_, err = chunker.NextChunk(reader)
-	if err != io.EOF {
-		t.Errorf("Expected io.EOF after single chunk, got %v", err)
+	if len(segments) != 1 || segments[0].Length != 1000 {
+		t.Fatalf("expected a single 1000 byte segment, got %+v", segments)
 	}
 }
 
 func TestEqualSplitChunker_DivideEvenly(t *testing.T) {
-	// Test 10MB file with max 4MB chunks -> should produce 3 chunks (4MB, 4MB, 2MB)
-	// but with equal distribution: 4MB, 3MB, 3MB (as evenly as possible)
-	fileSize := int64(10 * 1024 * 1024)    // 10MB
-	maxChunkSize := int64(4 * 1024 * 1024) // 4MB max
+	fileSize := int64(10 * 1024 * 1024)
+	maxChunkSize := int64(4 * 1024 * 1024)
 
-	chunker, err := NewEqualSplitChunker(maxChunkSize, fileSize)
+	chunker, err := NewEqualSplitChunker(maxChunkSize)
 	if err != nil {
-		t.Fatalf("Failed to create EqualSplitChunker: %v", err)
+		t.Fatalf("NewEqualSplitChunker: %v", err)
 	}
 
-	// Test 10MB file with max 4MB chunks -> ceil(10MB/4MB) = 3 chunks
-	// 10MB / 3 = 3495253 base bytes, 10MB % 3 = 1 remainder
+	segments, err := chunker.Segments(fileSize)
+	if err != nil {
+		t.Fatalf("Segments: %v", err)
+	}
+
 	expectedSizes := []int64{3495254, 3495253, 3495253}
-
-	reader := newReader(makeTestData(fileSize))
-
-	for i := 0; i < len(expectedSizes); i++ {
-		chunk, err := chunker.NextChunk(reader)
-		if err != nil {
-			t.Fatalf("Unexpected error on chunk %d: %v", i, err)
-		}
-
-		if chunk.Index != i {
-			t.Errorf("Expected chunk index %d, got %d", i, chunk.Index)
-		}
-
-		if int64(len(chunk.Data)) != expectedSizes[i] {
-			t.Errorf("Chunk %d: expected size %d, got %d", i, expectedSizes[i], len(chunk.Data))
-		}
+	if len(segments) != len(expectedSizes) {
+		t.Fatalf("expected %d segments, got %d", len(expectedSizes), len(segments))
 	}
-
-	_, err = chunker.NextChunk(reader)
-	if err != io.EOF {
-		t.Errorf("Expected io.EOF after all chunks, got %v", err)
+	assertContiguous(t, segments, fileSize)
+	for i, want := range expectedSizes {
+		if segments[i].Length != want {
+			t.Errorf("segment %d: expected length %d, got %d", i, want, segments[i].Length)
+		}
 	}
 }
 
 func TestEqualSplitChunker_NotEvenlyDivisible(t *testing.T) {
-	// Test file size not evenly divisible by max chunk size
-	// 10 bytes with max 4MB -> ceil(10/4) = 1 chunk = 10 bytes
-	// For ESC: need to distribute 10 bytes as evenly as possible
-	fileSize := int64(10)
-	maxChunkSize := int64(4 * 1024 * 1024) // 4MB max (much larger than file)
-
-	chunker, err := NewEqualSplitChunker(maxChunkSize, fileSize)
+	chunker, err := NewEqualSplitChunker(4 * 1024 * 1024)
 	if err != nil {
-		t.Fatalf("Failed to create EqualSplitChunker: %v", err)
+		t.Fatalf("NewEqualSplitChunker: %v", err)
 	}
 
-	reader := newReader(makeTestData(fileSize))
-
-	// With max 4MB, 10 bytes fits in 1 chunk
-	chunk, err := chunker.NextChunk(reader)
+	segments, err := chunker.Segments(10)
 	if err != nil {
-		t.Fatalf("Unexpected error: %v", err)
+		t.Fatalf("Segments: %v", err)
 	}
-
-	if int64(len(chunk.Data)) != fileSize {
-		t.Errorf("Expected chunk size %d, got %d", fileSize, len(chunk.Data))
-	}
-
-	_, err = chunker.NextChunk(reader)
-	if err != io.EOF {
-		t.Errorf("Expected io.EOF after single chunk, got %v", err)
-	}
-}
-
-func TestEqualSplitChunker_SingleChunk(t *testing.T) {
-	// File smaller than max chunk size
-	fileSize := int64(1000)
-	maxChunkSize := int64(2048)
-
-	chunker, err := NewEqualSplitChunker(maxChunkSize, fileSize)
-	if err != nil {
-		t.Fatalf("Failed to create EqualSplitChunker: %v", err)
-	}
-
-	reader := newReader(makeTestData(fileSize))
-
-	chunk, err := chunker.NextChunk(reader)
-	if err != nil {
-		t.Fatalf("Unexpected error: %v", err)
-	}
-
-	if chunk.Index != 0 {
-		t.Errorf("Expected chunk index 0, got %d", chunk.Index)
-	}
-
-	if int64(len(chunk.Data)) != fileSize {
-		t.Errorf("Expected chunk size %d, got %d", fileSize, len(chunk.Data))
-	}
-
-	_, err = chunker.NextChunk(reader)
-	if err != io.EOF {
-		t.Errorf("Expected io.EOF after single chunk, got %v", err)
+	if len(segments) != 1 || segments[0].Length != 10 {
+		t.Fatalf("expected a single 10 byte segment, got %+v", segments)
 	}
 }
 
 func TestEqualSplitChunker_EmptyFile(t *testing.T) {
-	fileSize := int64(0)
-	maxChunkSize := int64(100)
-
-	chunker, err := NewEqualSplitChunker(maxChunkSize, fileSize)
+	chunker, err := NewEqualSplitChunker(100)
 	if err != nil {
-		t.Fatalf("Failed to create EqualSplitChunker: %v", err)
+		t.Fatalf("NewEqualSplitChunker: %v", err)
 	}
 
-	reader := newReader([]byte{})
-
-	chunk, err := chunker.NextChunk(reader)
-	if err != io.EOF {
-		t.Errorf("Expected io.EOF for empty file, got err=%v, chunk=%v", err, chunk)
+	segments, err := chunker.Segments(0)
+	if err != nil {
+		t.Fatalf("Segments: %v", err)
 	}
+	if len(segments) != 0 {
+		t.Errorf("expected 0 segments for an empty file, got %d", len(segments))
+	}
+}
 
-	if len(chunker.chunkSizes) != 0 {
-		t.Errorf("Expected empty chunkSizes for zero file size, got %d elements", len(chunker.chunkSizes))
+func TestEqualSplitChunker_NegativeSize(t *testing.T) {
+	chunker, err := NewEqualSplitChunker(100)
+	if err != nil {
+		t.Fatalf("NewEqualSplitChunker: %v", err)
+	}
+	if _, err := chunker.Segments(-1); err != ErrInvalidSize {
+		t.Errorf("expected ErrInvalidSize, got %v", err)
 	}
 }
 
@@ -396,420 +225,83 @@ func TestEqualSplitChunker_InvalidMaxChunkSize(t *testing.T) {
 	testCases := []struct {
 		name         string
 		maxChunkSize int64
-		fileSize     int64
 	}{
-		{"zero chunk size", 0, 100},
-		{"negative chunk size", -1, 100},
+		{"zero chunk size", 0},
+		{"negative chunk size", -1},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := NewEqualSplitChunker(tc.maxChunkSize, tc.fileSize)
-			if err != ErrInvalidMaxChunkSize {
-				t.Errorf("Expected ErrInvalidMaxChunkSize, got %v", err)
+			if _, err := NewEqualSplitChunker(tc.maxChunkSize); err != ErrInvalidChunkSize {
+				t.Errorf("expected ErrInvalidChunkSize, got %v", err)
 			}
 		})
 	}
 }
 
-func TestEqualSplitChunker_InvalidFileSize(t *testing.T) {
-	_, err := NewEqualSplitChunker(100, -1)
-	if err != ErrInvalidFileSize {
-		t.Errorf("Expected ErrInvalidFileSize, got %v", err)
-	}
-}
-
-func TestEqualSplitChunker_ClosedChunker(t *testing.T) {
-	chunker, err := NewEqualSplitChunker(100, 1000)
-	if err != nil {
-		t.Fatalf("Failed to create EqualSplitChunker: %v", err)
-	}
-
-	chunker.Close()
-
-	reader := newReader(makeTestData(1000))
-	_, err = chunker.NextChunk(reader)
-	if err != ErrChunkerClosed {
-		t.Errorf("Expected ErrChunkerClosed, got %v", err)
-	}
-}
-
-func TestEqualSplitChunker_Reset(t *testing.T) {
-	fileSize := int64(100)
-	maxChunkSize := int64(50)
-
-	chunker, err := NewEqualSplitChunker(maxChunkSize, fileSize)
-	if err != nil {
-		t.Fatalf("Failed to create EqualSplitChunker: %v", err)
-	}
-
-	reader := newReader(makeTestData(fileSize))
-
-	count := 0
-	for {
-		_, err := chunker.NextChunk(reader)
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			t.Fatalf("Unexpected error: %v", err)
-		}
-		count++
-	}
-
-	chunker.Reset()
-
-	reader = newReader(makeTestData(fileSize))
-	count2 := 0
-	for {
-		_, err := chunker.NextChunk(reader)
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			t.Fatalf("Unexpected error after reset: %v", err)
-		}
-		count2++
-	}
-
-	if count != count2 {
-		t.Errorf("After reset, expected same chunk count %d, got %d", count, count2)
-	}
-}
-
-func TestEqualSplitChunker_Close(t *testing.T) {
-	chunker, err := NewEqualSplitChunker(100, 1000)
-	if err != nil {
-		t.Fatalf("Failed to create EqualSplitChunker: %v", err)
-	}
-
-	chunker.Close()
-
-	reader := newReader(makeTestData(1000))
-	_, err = chunker.NextChunk(reader)
-	if err != ErrChunkerClosed {
-		t.Errorf("Expected ErrChunkerClosed, got %v", err)
-	}
-}
-
-func TestEqualSplitChunker_TotalChunksEstimate(t *testing.T) {
-	testCases := []struct {
-		name           string
-		maxChunkSize   int64
-		fileSize       int64
-		testFileSize   int64
-		expectedChunks int
-	}{
-		{"empty file", 100, 0, 0, 0},
-		{"exact multiple", 100, 100, 200, 2},
-		{"not evenly divisible", 100, 10, 25, 1},
-		{"large file", 1024 * 1024, 10 * 1024 * 1024, 10 * 1024 * 1024, 10},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			chunker, err := NewEqualSplitChunker(tc.maxChunkSize, tc.fileSize)
-			if err != nil {
-				t.Fatalf("Failed to create EqualSplitChunker: %v", err)
-			}
-
-			estimate := chunker.TotalChunksEstimate(tc.testFileSize)
-			if estimate != tc.expectedChunks {
-				t.Errorf("Expected %d chunks estimate, got %d", tc.expectedChunks, estimate)
-			}
-		})
-	}
-}
-
-func TestEqualSplitChunker_SetTotalChunks(t *testing.T) {
-	// File size is 100 bytes, originally with max chunk size 50 -> 2 chunks
-	fileSize := int64(100)
-	maxChunkSize := int64(50)
-
-	chunker, err := NewEqualSplitChunker(maxChunkSize, fileSize)
-	if err != nil {
-		t.Fatalf("Failed to create EqualSplitChunker: %v", err)
-	}
-
-	// Change max chunk size to 25 -> should have 4 chunks (100/25 = 4)
-	err = chunker.SetTotalChunks(25)
-	if err != nil {
-		t.Fatalf("Unexpected error from SetTotalChunks: %v", err)
-	}
-
-	// Verify the chunk sizes are recalculated
-	// 100 / 4 = 25, 100 % 4 = 0, so all chunks should be 25 bytes
-	if len(chunker.chunkSizes) != 4 {
-		t.Errorf("Expected 4 chunks, got %d", len(chunker.chunkSizes))
-	}
-
-	for i, size := range chunker.chunkSizes {
-		if size != 25 {
-			t.Errorf("Chunk %d: expected size 25, got %d", i, size)
-		}
-	}
-
-	if chunker.chunkIndex != 0 {
-		t.Errorf("Expected chunkIndex to be 0 after SetTotalChunks, got %d", chunker.chunkIndex)
-	}
-
-	if chunker.closed {
-		t.Error("Expected closed to be false after SetTotalChunks")
-	}
-}
-
-func TestEqualSplitChunker_SetTotalChunks_Invalid(t *testing.T) {
-	chunker, err := NewEqualSplitChunker(100, 1000)
-	if err != nil {
-		t.Fatalf("Failed to create EqualSplitChunker: %v", err)
-	}
-
-	testCases := []struct {
-		name            string
-		newMaxChunkSize int
-	}{
-		{"zero total", 0},
-		{"negative total", -5},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			err := chunker.SetTotalChunks(tc.newMaxChunkSize)
-			if err != ErrInvalidMaxChunkSize {
-				t.Errorf("Expected ErrInvalidMaxChunkSize, got %v", err)
-			}
-		})
-	}
-}
-
-// Edge case tests
+// Edge cases and cross-strategy checks
 
 func TestChunker_VerySmallFiles(t *testing.T) {
-	// Test very small files (1-2 bytes)
 	t.Run("FixedChunker tiny file", func(t *testing.T) {
 		chunker, err := NewFixedChunker(1024)
 		if err != nil {
-			t.Fatalf("Failed to create FixedChunker: %v", err)
+			t.Fatalf("NewFixedChunker: %v", err)
 		}
-
 		for size := int64(1); size <= 2; size++ {
-			chunker.Reset()
-			reader := newReader(makeTestData(size))
-
-			chunk, err := chunker.NextChunk(reader)
+			segments, err := chunker.Segments(size)
 			if err != nil {
-				t.Fatalf("Unexpected error: %v", err)
+				t.Fatalf("Segments: %v", err)
 			}
-
-			if int64(len(chunk.Data)) != size {
-				t.Errorf("Expected chunk size %d, got %d", size, len(chunk.Data))
+			if len(segments) != 1 || segments[0].Length != size {
+				t.Fatalf("size %d: expected single segment of %d bytes, got %+v", size, size, segments)
 			}
 		}
 	})
 
 	t.Run("EqualSplitChunker tiny file", func(t *testing.T) {
 		for size := int64(1); size <= 2; size++ {
-			chunker, err := NewEqualSplitChunker(size, size)
+			chunker, err := NewEqualSplitChunker(size)
 			if err != nil {
-				t.Fatalf("Failed to create EqualSplitChunker: %v", err)
+				t.Fatalf("NewEqualSplitChunker: %v", err)
 			}
-
-			reader := newReader(makeTestData(size))
-
-			chunk, err := chunker.NextChunk(reader)
+			segments, err := chunker.Segments(size)
 			if err != nil {
-				t.Fatalf("Unexpected error: %v", err)
+				t.Fatalf("Segments: %v", err)
 			}
-
-			if int64(len(chunk.Data)) != size {
-				t.Errorf("Expected chunk size %d, got %d", size, len(chunk.Data))
+			if len(segments) != 1 || segments[0].Length != size {
+				t.Fatalf("size %d: expected single segment of %d bytes, got %+v", size, size, segments)
 			}
 		}
 	})
 }
-
-func TestChunker_LargeChunkSizes(t *testing.T) {
-	// Test very large chunk sizes relative to file size
-	t.Run("FixedChunker large chunk size", func(t *testing.T) {
-		chunkSize := int64(10000)
-		fileSize := int64(100)
-
-		chunker, err := NewFixedChunker(int(chunkSize))
-		if err != nil {
-			t.Fatalf("Failed to create FixedChunker: %v", err)
-		}
-
-		reader := newReader(makeTestData(fileSize))
-
-		chunk, err := chunker.NextChunk(reader)
-		if err != nil {
-			t.Fatalf("Unexpected error: %v", err)
-		}
-
-		if int64(len(chunk.Data)) != fileSize {
-			t.Errorf("Expected chunk size %d, got %d", fileSize, len(chunk.Data))
-		}
-	})
-}
-
-func TestChunker_ChunkSizeLargerThanFile(t *testing.T) {
-	// Test chunk size larger than file size (should still work)
-	chunkSize := 1000
-	fileSize := 100
-
-	t.Run("FixedChunker", func(t *testing.T) {
-		chunker, err := NewFixedChunker(chunkSize)
-		if err != nil {
-			t.Fatalf("Failed to create FixedChunker: %v", err)
-		}
-
-		reader := newReader(makeTestData(int64(fileSize)))
-
-		chunk, err := chunker.NextChunk(reader)
-		if err != nil {
-			t.Fatalf("Unexpected error: %v", err)
-		}
-
-		if int64(len(chunk.Data)) != int64(fileSize) {
-			t.Errorf("Expected chunk size %d, got %d", fileSize, len(chunk.Data))
-		}
-
-		_, err = chunker.NextChunk(reader)
-		if err != io.EOF {
-			t.Errorf("Expected io.EOF, got %v", err)
-		}
-	})
-}
-
-func TestChunker_DataIntegrity(t *testing.T) {
-	// Verify that chunk data is correctly read and preserved
-	fileSize := int64(100)
-
-	t.Run("FixedChunker data integrity", func(t *testing.T) {
-		chunkSize := 10
-
-		chunker, err := NewFixedChunker(chunkSize)
-		if err != nil {
-			t.Fatalf("Failed to create FixedChunker: %v", err)
-		}
-
-		expectedData := makeTestData(fileSize)
-		var receivedData []byte
-
-		reader := newReader(expectedData)
-
-		for {
-			chunk, err := chunker.NextChunk(reader)
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				t.Fatalf("Unexpected error: %v", err)
-			}
-
-			receivedData = append(receivedData, chunk.Data...)
-		}
-
-		if !bytes.Equal(receivedData, expectedData) {
-			t.Error("Data integrity check failed: received data doesn't match original")
-		}
-	})
-
-	t.Run("EqualSplitChunker data integrity", func(t *testing.T) {
-		maxChunkSize := int64(25)
-
-		chunker, err := NewEqualSplitChunker(maxChunkSize, fileSize)
-		if err != nil {
-			t.Fatalf("Failed to create EqualSplitChunker: %v", err)
-		}
-
-		expectedData := makeTestData(fileSize)
-		var receivedData []byte
-
-		reader := newReader(expectedData)
-
-		for {
-			chunk, err := chunker.NextChunk(reader)
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				t.Fatalf("Unexpected error: %v", err)
-			}
-
-			receivedData = append(receivedData, chunk.Data...)
-		}
-
-		if !bytes.Equal(receivedData, expectedData) {
-			t.Error("Data integrity check failed: received data doesn't match original")
-		}
-	})
-}
-
-// Interface compliance tests
 
 func TestChunker_InterfaceCompliance(t *testing.T) {
-	// Verify that both chunkers implement the Chunker interface
 	var _ Chunker = (*FixedChunker)(nil)
 	var _ Chunker = (*EqualSplitChunker)(nil)
 }
 
-func TestChunker_ChunkOrder(t *testing.T) {
-	// Verify that chunks are returned in correct order
-	fileSize := int64(50)
-	chunkSize := 10
-
+func TestChunker_SegmentOrder(t *testing.T) {
 	t.Run("FixedChunker order", func(t *testing.T) {
-		chunker, err := NewFixedChunker(chunkSize)
+		chunker, err := NewFixedChunker(10)
 		if err != nil {
-			t.Fatalf("Failed to create FixedChunker: %v", err)
+			t.Fatalf("NewFixedChunker: %v", err)
 		}
-
-		reader := newReader(makeTestData(fileSize))
-
-		expectedIndex := 0
-		for {
-			chunk, err := chunker.NextChunk(reader)
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				t.Fatalf("Unexpected error: %v", err)
-			}
-
-			if chunk.Index != expectedIndex {
-				t.Errorf("Wrong order: expected index %d, got %d", expectedIndex, chunk.Index)
-			}
-
-			expectedIndex++
+		segments, err := chunker.Segments(50)
+		if err != nil {
+			t.Fatalf("Segments: %v", err)
 		}
+		assertContiguous(t, segments, 50)
 	})
 
 	t.Run("EqualSplitChunker order", func(t *testing.T) {
-		maxChunkSize := int64(25)
-
-		chunker, err := NewEqualSplitChunker(maxChunkSize, fileSize)
+		chunker, err := NewEqualSplitChunker(25)
 		if err != nil {
-			t.Fatalf("Failed to create EqualSplitChunker: %v", err)
+			t.Fatalf("NewEqualSplitChunker: %v", err)
 		}
-
-		reader := newReader(makeTestData(fileSize))
-
-		expectedIndex := 0
-		for {
-			chunk, err := chunker.NextChunk(reader)
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				t.Fatalf("Unexpected error: %v", err)
-			}
-
-			if chunk.Index != expectedIndex {
-				t.Errorf("Wrong order: expected index %d, got %d", expectedIndex, chunk.Index)
-			}
-
-			expectedIndex++
+		segments, err := chunker.Segments(50)
+		if err != nil {
+			t.Fatalf("Segments: %v", err)
 		}
+		assertContiguous(t, segments, 50)
 	})
 }

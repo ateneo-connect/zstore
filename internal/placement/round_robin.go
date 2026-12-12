@@ -2,10 +2,22 @@ package placement
 
 import (
 	"fmt"
+	"hash/fnv"
+	"sort"
 	"sync"
 
 	"github.com/zzenonn/zstore/internal/repository/objectstore"
 )
+
+// SeedFromUploadID derives the deterministic placement seed for an upload
+// from its upload ID, for use with PlaceShard. Hashing the upload ID (rather
+// than, say, using a counter) means the seed needs nothing stored beyond
+// the upload ID that is already part of the metadata.
+func SeedFromUploadID(uploadID string) uint64 {
+	h := fnv.New64a()
+	h.Write([]byte(uploadID))
+	return h.Sum64()
+}
 
 // RoundRobinPlacer implements round-robin shard placement
 type RoundRobinPlacer struct {
@@ -62,6 +74,28 @@ func (p *RoundRobinPlacer) Place(shardIndex int) (string, objectstore.ObjectRepo
 	repo := p.repositories[bucketName]
 
 	return bucketName, repo, nil
+}
+
+// PlaceShard selects a bucket deterministically: (seed + segment + shard) %
+// n, over buckets sorted by name (a stable order independent of
+// registration order, so upload and download agree even if buckets were
+// registered in a different order between runs).
+func (p *RoundRobinPlacer) PlaceShard(seed uint64, segment, shard int) (string, objectstore.ObjectRepository, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	if len(p.bucketNames) == 0 {
+		return "", nil, fmt.Errorf("no buckets registered")
+	}
+
+	names := make([]string, len(p.bucketNames))
+	copy(names, p.bucketNames)
+	sort.Strings(names)
+
+	n := uint64(len(names))
+	idx := (seed + uint64(segment) + uint64(shard)) % n
+	bucketName := names[idx]
+	return bucketName, p.repositories[bucketName], nil
 }
 
 // ListBuckets returns all registered bucket names

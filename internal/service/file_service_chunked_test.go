@@ -4,84 +4,20 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/zzenonn/zstore/internal/domain"
 	"github.com/zzenonn/zstore/internal/placement"
+	"github.com/zzenonn/zstore/internal/repository/objectstore/memstore"
 )
 
 // --- In-memory fakes for testing upload logic without cloud credentials ---
-
-// memRepo is an in-memory ObjectRepository used to validate shard placement.
-type memRepo struct {
-	mu          sync.Mutex
-	bucketName  string
-	storageType string
-	objects     map[string][]byte
-}
-
-func newMemRepo(bucketName, storageType string) *memRepo {
-	return &memRepo{
-		bucketName:  bucketName,
-		storageType: storageType,
-		objects:     make(map[string][]byte),
-	}
-}
-
-func (r *memRepo) Upload(_ context.Context, key string, reader io.Reader, _ bool) (string, error) {
-	data, err := io.ReadAll(reader)
-	if err != nil {
-		return "", err
-	}
-	r.mu.Lock()
-	r.objects[key] = data
-	r.mu.Unlock()
-	return r.bucketName + "/" + key, nil
-}
-
-func (r *memRepo) Download(_ context.Context, key string, dest io.WriterAt, _ bool) error {
-	r.mu.Lock()
-	data := cloneBytes(r.objects[key])
-	r.mu.Unlock()
-	if data == nil {
-		return fmt.Errorf("object not found: %s", key)
-	}
-	_, err := dest.WriteAt(data, 0)
-	return err
-}
-
-func (r *memRepo) Delete(_ context.Context, key string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	delete(r.objects, key)
-	return nil
-}
-
-func (r *memRepo) DeletePrefix(_ context.Context, prefix string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for k := range r.objects {
-		if strings.HasPrefix(k, prefix) {
-			delete(r.objects, k)
-		}
-	}
-	return nil
-}
-
-func (r *memRepo) GetBucketName() string  { return r.bucketName }
-func (r *memRepo) GetStorageType() string { return r.storageType }
-
-func cloneBytes(b []byte) []byte {
-	if b == nil {
-		return nil
-	}
-	c := make([]byte, len(b))
-	copy(c, b)
-	return c
-}
+//
+// The ObjectRepository fake lives in internal/repository/objectstore/memstore
+// (see that package's doc comment for why) rather than here; this file keeps
+// only the MetadataRepository fake and small test-only helpers.
 
 // memMetadataRepo is an in-memory MetadataRepository for testing.
 type memMetadataRepo struct {
@@ -162,8 +98,8 @@ func makeTestData(size int) []byte {
 // downloads during reconstruction).
 func newTestFileService(t *testing.T) (*FileService, placement.Placer) {
 	t.Helper()
-	repoA := newMemRepo("bucket-a", "s3")
-	repoB := newMemRepo("bucket-b", "gcs")
+	repoA := memstore.New("bucket-a", "s3")
+	repoB := memstore.New("bucket-b", "gcs")
 	placer := placement.NewRoundRobinPlacer()
 	if err := placer.RegisterBucket("primary", repoA); err != nil {
 		t.Fatalf("register bucket a: %v", err)

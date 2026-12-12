@@ -51,18 +51,29 @@ type MetadataRepository interface {
 }
 
 type FileService struct {
-	placer       placement.Placer
-	metadataRepo MetadataRepository
-	concurrency  int
+	placer           placement.Placer
+	metadataRepo     MetadataRepository
+	concurrency      int
+	parallelSegments int
 }
 
 // NewFileService creates a new FileService instance
 func NewFileService(placer placement.Placer, metadataRepo MetadataRepository) *FileService {
 	return &FileService{
-		placer:       placer,
-		metadataRepo: metadataRepo,
-		concurrency:  1,
+		placer:           placer,
+		metadataRepo:     metadataRepo,
+		concurrency:      1,
+		parallelSegments: 1,
 	}
+}
+
+// SetParallelSegments sets how many segments UploadFileV2/DownloadFile (for
+// version-2 objects) process at once.
+func (s *FileService) SetParallelSegments(n int) {
+	if n < 1 {
+		n = 1
+	}
+	s.parallelSegments = n
 }
 
 // Chunk method identifiers persisted on ObjectMetadata.ChunkMethod describe how
@@ -208,9 +219,19 @@ func (s *FileService) uploadFileLegacy(ctx context.Context, key string, r io.Rea
 // per-chunk metadata (with populated shard locations) onto the returned
 // ObjectMetadata.Chunks slice.
 func (s *FileService) uploadFileChunked(ctx context.Context, key string, r io.Reader, quiet bool, dataShards, parityShards, concurrency int, chunkSize int64, chunkMethod string) (domain.ObjectMetadata, error) {
-	chunker, err := newChunker(chunkMethod, chunkSize, r)
+	totalSize, err := readerSize(r)
+	if err != nil {
+		return domain.ObjectMetadata{}, fmt.Errorf("%q chunking requires a seekable reader: %w", chunkMethod, err)
+	}
+
+	chunker, err := newChunker(chunkMethod, chunkSize)
 	if err != nil {
 		return domain.ObjectMetadata{}, err
+	}
+
+	segments, err := chunker.Segments(totalSize)
+	if err != nil {
+		return domain.ObjectMetadata{}, fmt.Errorf("failed to compute chunk boundaries: %w", err)
 	}
 
 	var metadata domain.ObjectMetadata
@@ -219,44 +240,39 @@ func (s *FileService) uploadFileChunked(ctx context.Context, key string, r io.Re
 
 	chunkUploadStart := time.Now()
 
-	for {
-		chunk, err := chunker.NextChunk(r)
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return domain.ObjectMetadata{}, fmt.Errorf("failed to read next chunk: %w", err)
-		}
-
-		if len(chunk.Data) == 0 {
-			continue
+	for _, seg := range segments {
+		// Read exactly this segment's bytes. Segments are produced in
+		// offset order and read sequentially from r, so no seek is needed.
+		data := make([]byte, seg.Length)
+		if _, err := io.ReadFull(r, data); err != nil {
+			return domain.ObjectMetadata{}, fmt.Errorf("failed to read chunk %d: %w", seg.Index, err)
 		}
 
 		// Erasure-code this chunk independently
 		shardStart := time.Now()
-		chunkMeta, chunkShards, err := ShardFile(chunk.Data, dataShards, parityShards)
+		chunkMeta, chunkShards, err := ShardFile(data, dataShards, parityShards)
 		if err != nil {
-			return domain.ObjectMetadata{}, fmt.Errorf("failed to shard chunk %d: %w", chunk.Index, err)
+			return domain.ObjectMetadata{}, fmt.Errorf("failed to shard chunk %d: %w", seg.Index, err)
 		}
-		log.Debugf("Chunk %d sharding took: %v", chunk.Index, time.Since(shardStart))
+		log.Debugf("Chunk %d sharding took: %v", seg.Index, time.Since(shardStart))
 
 		// Upload this chunk's shards under "<key>/chunk_<N>/<hash>".
 		// Key format: <prefix>/<filename>/chunk_<N>/<shardHash>
-		shardKeyPrefix := fmt.Sprintf("%s/chunk_%d", key, chunk.Index)
+		shardKeyPrefix := fmt.Sprintf("%s/chunk_%d", key, seg.Index)
 		uploadStart := time.Now()
 		if err := s.uploadShards(ctx, shardKeyPrefix, chunkShards, chunkMeta.ShardHashes, quiet, concurrency, parityShards); err != nil {
-			log.Debugf("Chunk %d shard uploads took: %v", chunk.Index, time.Since(uploadStart))
-			return domain.ObjectMetadata{}, fmt.Errorf("failed to upload chunk %d shards: %w", chunk.Index, err)
+			log.Debugf("Chunk %d shard uploads took: %v", seg.Index, time.Since(uploadStart))
+			return domain.ObjectMetadata{}, fmt.Errorf("failed to upload chunk %d shards: %w", seg.Index, err)
 		}
-		log.Debugf("Chunk %d shard uploads took: %v", chunk.Index, time.Since(uploadStart))
+		log.Debugf("Chunk %d shard uploads took: %v", seg.Index, time.Since(uploadStart))
 
 		// Accumulate chunk metadata
 		metadata.Chunks = append(metadata.Chunks, domain.ChunkMetadata{
-			ChunkIndex: chunk.Index,
-			ChunkSize:  int64(len(chunk.Data)),
+			ChunkIndex: seg.Index,
+			ChunkSize:  seg.Length,
 			Shards:     chunkMeta.ShardHashes,
 		})
-		metadata.OriginalSize += int64(len(chunk.Data))
+		metadata.OriginalSize += seg.Length
 		if metadata.ShardSize == 0 && len(chunkShards) > 0 {
 			metadata.ShardSize = int64(len(chunkShards[0]))
 		}
@@ -277,12 +293,11 @@ func (s *FileService) uploadFileChunked(ctx context.Context, key string, r io.Re
 }
 
 // newChunker constructs the appropriate Chunker implementation for the given
-// chunking strategy. For ChunkMethodEqualSplit the reader must be seekable so
-// the total file size can be determined up front.
+// chunking strategy.
 //
 // For ChunkMethodEqualSplit, chunkSize is interpreted as the max chunk size
 // in bytes. For ChunkMethodFixed it is the byte size of each chunk.
-func newChunker(chunkMethod string, chunkSize int64, r io.Reader) (chunking.Chunker, error) {
+func newChunker(chunkMethod string, chunkSize int64) (chunking.Chunker, error) {
 	switch chunkMethod {
 	case ChunkMethodFixed:
 		if chunkSize <= 0 {
@@ -290,14 +305,10 @@ func newChunker(chunkMethod string, chunkSize int64, r io.Reader) (chunking.Chun
 		}
 		return chunking.NewFixedChunker(int(chunkSize))
 	case ChunkMethodEqualSplit:
-		total, err := readerSize(r)
-		if err != nil {
-			return nil, fmt.Errorf("%q chunking requires a seekable reader: %w", ChunkMethodEqualSplit, err)
-		}
 		if chunkSize <= 0 {
 			return nil, fmt.Errorf("chunkSize (max chunk size in bytes) must be greater than 0 for %q chunking", ChunkMethodEqualSplit)
 		}
-		return chunking.NewEqualSplitChunker(chunkSize, total)
+		return chunking.NewEqualSplitChunker(chunkSize)
 	default:
 		return nil, fmt.Errorf("unsupported chunk method: %q", chunkMethod)
 	}
@@ -339,6 +350,13 @@ func (s *FileService) DownloadFile(ctx context.Context, key string, dest io.Writ
 	}
 
 	log.Debugf("Object Metadata: %+v\n", metadata)
+
+	// Version-2 objects (streaming stripe-based erasure coding) use their
+	// own download path; items without FormatVersion are untouched and
+	// keep using the paths below exactly as before.
+	if metadata.FormatVersion == 2 {
+		return s.downloadFileV2(ctx, dest, metadata, DownloadV2Params{ParallelSegments: s.parallelSegments})
+	}
 
 	// Check if file is chunked
 	if chunked && metadata.ChunkMethod != ChunkMethodNone && len(metadata.Chunks) > 0 {

@@ -2,9 +2,96 @@
 
 This document walks through what happens during each zstore operation, referencing the source files involved.
 
-## Upload (Erasure-Coded)
+## Upload (Version 2, streaming - default)
 
-**Entry:** `cmd/file.go` → `uploadCmd` → `FileService.UploadFile()`
+**Entry:** `cmd/file.go` → `uploadCmd` (no `--legacy`) → `FileService.UploadFileV2()`
+
+```
+file.txt ──Stat()──▶ size
+                       │
+             domain.SegmentCount(size, segmentSize)
+                       │
+        ┌──────────────┼──────────────┐         (up to --parallel-segments at once)
+        ▼              ▼              ▼
+   segment 0       segment 1      segment N
+        │
+        │  per segment (uploadSegmentV2):
+        │    1. PlaceShard(seed, seg, i) for i in 0..data+parity-1
+        │    2. io.Pipe per shard ──▶ Upload(ctx, shardKey, pipeReader)   (goroutine per shard)
+        │    3. striping.EncodeSegment(sectionReader, length, pipeWriters)
+        │       - reads data_shards*block_size bytes per stripe from the
+        │         segment's own io.SectionReader of the source file
+        │       - Encode()s one stripe, writes one block per shard
+        │    4. a failed shard upload doesn't abort the others (its writer
+        │       discards further blocks); afterwards, retryShardWithFallback
+        │       re-encodes just that shard onto a different bucket
+        │
+        ▼
+  (concurrently, a second sequential read pass over the whole file computes
+   the whole-object SHA-256)
+        │
+        ▼
+  all segments done ──▶ CreateMetadata (format_version 2, upload_id, file_sha256, ...)
+        │
+        ▼ (only on overwrite, only after the above)
+  delete the previous upload_id's shards
+```
+
+**Steps** (`internal/service/segment_upload.go`):
+
+1. **Plan** - stat the source file for its size; reject empty files (`ErrEmptyFile`). Look up any existing metadata at the key first, so a previous version-2 upload's shards can be cleaned up after the new one lands.
+2. **Mint an upload_id** - a random 32-hex-character id; `placement.SeedFromUploadID` turns it into the seed `PlaceShard` uses.
+3. **Run segments** - up to `--parallel-segments` at once. Each segment opens `data_shards+parity_shards` `io.Pipe`s, one per shard, each feeding a goroutine calling `Upload(ctx, shardKey, pipeReader, quiet)`; `striping.Encoder.EncodeSegment` reads the segment's bytes from an `io.SectionReader` of the source file and writes blocks into the pipes stripe by stripe. Peak memory for this part is bounded by `block_size * data_shards * parallel_segments` plus a few pipe buffers, not by segment or object size.
+4. **Hash concurrently** - a second goroutine does one more sequential pass over the whole source file into a SHA-256 hash, running at the same time as step 3 (not derived from the same bytes the segments read, since segments run out of order relative to each other and SHA-256 cannot be combined out of order).
+5. **Shard upload fallback** - if a shard's `Upload` call fails, the segment is not aborted: that shard's `BlockWriter` just discards the rest of its blocks (see `discardingShardWriter`), and after the segment's encode finishes, `retryShardWithFallback` re-encodes the segment once more (discarding every other shard's output) targeting the next untried bucket, in stable order, until one succeeds or buckets run out. A successful fallback is recorded as a `domain.PlacementOverride`; a segment with more such failures than `parity_shards` fails the whole upload.
+6. **Write metadata last** - only once every segment has landed and the hash is ready, `CreateMetadata` writes the format-version-2 item (see [DATA_MODEL.md](DATA_MODEL.md#version-2-metadata-streaming-stripe-based-erasure-coding)).
+7. **Clean up the old upload on overwrite** - only after the new metadata item has replaced the old one, the previous upload's shards (addressed by its own `upload_id`, re-deriving keys and placement) are deleted, best-effort. There is no delete-prefix step before the new upload starts, unlike the legacy path - the old object stays fully readable for as long as the new upload is in flight.
+
+## Download (Version 2, streaming - default for format_version 2 items)
+
+**Entry:** `cmd/file.go` → `downloadCmd` → `FileService.DownloadFile()` → (when `metadata.FormatVersion == 2`) `downloadFileV2()`
+
+```
+GetMetadata ──▶ FormatVersion == 2? ──yes──▶ downloadFileV2
+                                                  │
+                                    for each segment (up to --parallel-segments):
+                                      1. resolve each shard's bucket: a
+                                         PlacementOverride first, else
+                                         PlaceShard(seed, seg, shard)
+                                      2. striping.Decoder.DecodeSegment reads
+                                         data_shards shards; on a source
+                                         error for one stripe, swaps in the
+                                         next unused source and keeps going
+                                      3. write the decoded segment out
+                                                  │
+                        dest implements io.WriterAt? ──yes──▶ write straight into
+                        (a real output file)                 dest at the segment's
+                              │                               own offset, in parallel
+                              no
+                              │
+                              ▼
+                   decode into a per-segment buffer, but release buffers to
+                   the destination strictly in order (a reorder buffer bounded
+                   to --parallel-segments segments' worth of memory), hashing
+                   as they are written
+                                                  │
+                                                  ▼
+                              compare the recomputed SHA-256 against
+                              metadata.FileSHA256 (ErrObjectHashMismatch on
+                              mismatch, non-zero exit)
+```
+
+**Steps** (`internal/service/segment_download.go`):
+
+1. **Dispatch** - `DownloadFile` fetches metadata as before; a `FormatVersion` of `2` routes to `downloadFileV2`, everything else (including items with no `FormatVersion` at all) keeps using the paths below, unchanged.
+2. **Open sources per segment** - for each of `data_shards+parity_shards` shards, resolve its bucket (an override first, then derived placement) and build a `striping.BlockSource` (`newShardSource`) over a ranged `OpenReader`. No connection is made until `DecodeSegment` actually reads a block.
+3. **Decode** - `Decoder.DecodeSegment` reads from the `data_shards` sources normally; a read failure on one stripe retires that source for the rest of the segment and swaps in the next unused source (a parity shard, or deeper spare), resuming from the correct block by index (random access). More than `parity_shards` missing blocks on one stripe fails with `ErrStripeUnrecoverable`, naming the stripe (the segment index is added by the caller).
+4. **Write** - straight into the destination's own byte range with `io.WriterAt` when the destination supports it (an output file, the common case; segments run in parallel with no reordering needed); otherwise through a bounded in-order buffer sized to `--parallel-segments` segments, for a destination like stdout that can only be written to once, in order.
+5. **Verify** - the whole object's SHA-256 is recomputed (either by re-reading the completed `io.ReaderAt` destination once, or inline while writing the ordered-buffer path) and compared with `metadata.FileSHA256`. A mismatch returns `errors.ErrObjectHashMismatch` and a non-zero exit; this replaces the optional `--verify-integrity` flag for version-2 objects, which is always on.
+
+## Upload (Erasure-Coded, legacy - `--legacy`)
+
+**Entry:** `cmd/file.go` → `uploadCmd --legacy` → `FileService.UploadFile()`
 
 ```
 file.txt ──Read──▶ []byte ──ShardFile──▶ [shard0, shard1, ..., shardN+M]
@@ -48,9 +135,9 @@ file.txt ──Read──▶ []byte ──ShardFile──▶ [shard0, shard1, ..
 
 6. **Store metadata** — `metadataRepo.CreateMetadata()` writes the `ObjectMetadata` to DynamoDB via `PutItem`
 
-## Download (Erasure-Coded)
+## Download (Erasure-Coded, pre-version-2 items)
 
-**Entry:** `cmd/file.go` → `downloadCmd` → `FileService.DownloadFile()`
+**Entry:** `cmd/file.go` → `downloadCmd` → `FileService.DownloadFile()` (metadata has no `FormatVersion`, or it is not `2`)
 
 ```
 DynamoDB ──GetMetadata──▶ ObjectMetadata

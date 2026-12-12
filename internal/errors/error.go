@@ -14,6 +14,8 @@ var (
 	ErrFileIntegrityCheck     = errors.New("file integrity check failed")
 	ErrBlockChecksum          = errors.New("shard object: block checksum mismatch")
 	ErrBadShardHeader         = errors.New("shard object: bad header")
+	ErrStripeUnrecoverable    = errors.New("stripe unrecoverable: too few blocks available for reconstruction")
+	ErrObjectHashMismatch     = errors.New("reconstructed object sha-256 does not match stored hash")
 	ErrAWSRegionNotConfigured = errors.New(`DynamoDB region not configured. Please set region using one of:
 1. config.yaml: dynamodb_region: us-east-1
 2. Environment: export AWS_REGION=us-east-1

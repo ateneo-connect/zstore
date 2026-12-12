@@ -101,9 +101,12 @@ Note: use `source .env` to ensure that your shell is using the correct environme
 
 #### Upload Commands
 
-**Upload with Erasure Coding (default: 4 data + 2 parity shards, concurrency 3)**
+**Upload with Erasure Coding (default: 4 data + 2 parity shards, version-2 streaming)**
+
+By default, `upload` streams the file through fixed-size segments and stripes (`--segment-size`, default `1GB`; `--block-size`, default `1MB`), so peak memory stays bounded regardless of file size - see [docs/FLOWS.md](docs/FLOWS.md#upload-version-2-streaming---default) for how this works. `--parallel-segments` (default: `min(NumCPU, 4)`) controls how many segments are in flight at once.
+
 ```bash
-# Upload a file with erasure coding
+# Upload a file with erasure coding (version-2 streaming path)
 ./zstore upload /path/to/file.txt zs://my-bucket/path/file.txt
 
 # Upload with auto-detected filename to specific prefix
@@ -112,11 +115,16 @@ Note: use `source .env` to ensure that your shell is using the correct environme
 # Upload with custom shard configuration
 ./zstore upload /path/to/file.txt zs://my-bucket/path/file.txt --data-shards 6 --parity-shards 3
 
+# Tune segment/stripe size and parallelism
+./zstore upload /path/to/largefile.zip zs://my-bucket/largefile.zip --segment-size 256MB --block-size 2MB --parallel-segments 4
+
 # Upload in quiet mode (suppress progress bars)
 ./zstore upload /path/to/file.txt zs://my-bucket/path/file.txt --quiet
 ```
 
-**Chunked Uploads (for large files)**
+**Legacy Uploads (`--legacy`)**
+
+`--legacy` opts back into the pre-streaming path: either the original whole-object upload, or chunked upload (splitting the file into independently erasure-coded chunks). This path is kept for existing objects and as an explicit fallback; new uploads should use the default version-2 path above.
 
 Chunking reduces memory usage by splitting files into smaller pieces that are uploaded independently.
 
@@ -125,8 +133,8 @@ Chunking reduces memory usage by splitting files into smaller pieces that are up
 Upload with fixed-size chunks where the last chunk may be smaller:
 
 ```bash
-./zstore upload /path/to/largefile.zip zs://my-bucket/largefile.zip --chunk-size=16MB
-./zstore upload /path/to/largefile.zip zs://my-bucket/largefile.zip --chunk-size=32MB
+./zstore upload /path/to/largefile.zip zs://my-bucket/largefile.zip --legacy --chunk-size=16MB
+./zstore upload /path/to/largefile.zip zs://my-bucket/largefile.zip --legacy --chunk-size=32MB
 ```
 
 **Equal-Split Chunking (balanced chunks)**
@@ -134,11 +142,11 @@ Upload with fixed-size chunks where the last chunk may be smaller:
 Upload with equally-sized chunks (max 1 byte difference between them):
 
 ```bash
-./zstore upload /path/to/largefile.zip zs://my-bucket/largefile.zip --chunk-size=16MB --chunk-method=equal-split
-./zstore upload /path/to/largefile.zip zs://my-bucket/largefile.zip --chunk-size=32MB --chunk-method=equal-split
+./zstore upload /path/to/largefile.zip zs://my-bucket/largefile.zip --legacy --chunk-size=16MB --chunk-method=equal-split
+./zstore upload /path/to/largefile.zip zs://my-bucket/largefile.zip --legacy --chunk-size=32MB --chunk-method=equal-split
 ```
 
-**Chunking Options:**
+**Chunking Options (`--legacy` only):**
 
 - `--chunk-size`: Target chunk size (supports `16MB`, `1GB`, `512KB`, `2.5GB`). Default: `16MB`. Enables `fixed` chunking method automatically.
 - `--chunk-method`: Chunking strategy: `fixed`, `equal-split`, `none`. Note: reduces memory but may increase API calls.
@@ -262,16 +270,23 @@ For large files that were uploaded with chunking, you can enable chunked downloa
 ### Upload Options
 - `--data-shards`: Number of data shards for erasure coding (default: 4)
 - `--parity-shards`: Number of parity shards for erasure coding (default: 2)
-- `--concurrency`: Number of concurrent shard uploads (default: 3)
-- `--chunk-size`: Target chunk size (supports `16MB`, `1GB`, `512KB`). Default: `16MB`. Enables chunking automatically when set.
-- `--chunk-method`: Chunking strategy: `fixed`, `equal-split`, or `none`. Default: `none`. Note: reduces memory but may increase API calls.
- - `--memory-limit`: Soft memory target for the operation (e.g., `512MB`, `1GB`). Sets a soft Go heap limit via `runtime/debug.SetMemoryLimit()`; does not cap allocations. Use with `--chunk-size` to actually bound memory.
+- `--legacy`: Use the pre-streaming upload path (whole-object, or chunked via `--chunk-method`) instead of the default version-2 streaming path
+- `--segment-size`: Segment size for the version-2 path - the unit of parallelism, retry and placement (default: `1GB`)
+- `--block-size`: Stripe block size for the version-2 path - the unit of encoding and memory (default: `1MB`)
+- `--parallel-segments`: Number of segments to encode and upload at once, version-2 path only (default: `min(NumCPU, 4)`)
+- `--concurrency`: Number of concurrent shard uploads, `--legacy` path only (default: 3)
+- `--chunk-size`: Target chunk size, `--legacy` path only (supports `16MB`, `1GB`, `512KB`). Default: `16MB`. Enables chunking automatically when set.
+- `--chunk-method`: Chunking strategy, `--legacy` path only: `fixed`, `equal-split`, or `none`. Default: `none`. Note: reduces memory but may increase API calls.
+ - `--memory-limit`: Soft memory target for the operation (e.g., `512MB`, `1GB`). Sets a soft Go heap limit via `runtime/debug.SetMemoryLimit()`; does not cap allocations.
 
 ### Download Options
-- `--concurrency`: Number of concurrent shard downloads (default: 3)
-- `--verify-integrity`: Enable CRC64 hash verification of downloaded shards (default: false)
-- `--chunked`: Download as chunked if available (default: true)
+- `--concurrency`: Number of concurrent shard downloads, pre-version-2 objects only (default: 3)
+- `--parallel-segments`: Number of segments to decode at once, version-2 objects only (default: `min(NumCPU, 4)`)
+- `--verify-integrity`: Enable CRC64 hash verification of downloaded shards, pre-version-2 objects only (default: false). Version-2 objects always verify the whole-object SHA-256.
+- `--chunked`: Download as chunked if available, pre-version-2 objects only (default: true)
  - `--memory-limit`: Soft memory target for the operation (e.g., `512MB`, `1GB`). Sets a soft Go heap limit via `runtime/debug.SetMemoryLimit()`; does not cap allocations.
+
+Which path a download uses is decided automatically from the object's stored metadata (`format_version`), not by a flag - you never need to tell `download` whether an object was written by the version-2 or legacy upload path.
 
 ### Raw Operations
 - `upload-raw`: Upload files directly to S3/GCS without erasure coding (uses s3:// or gs:// URLs, --region required for S3)

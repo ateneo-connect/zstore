@@ -2,6 +2,13 @@
 
 Zstore is a multi-provider erasure coding object storage system. It splits files into Reed-Solomon encoded shards, distributes them across multiple cloud storage backends (S3, GCS), and stores reconstruction metadata in DynamoDB. This provides fault tolerance (survive provider outages), load distribution, and cost optimization across providers.
 
+## Upload paths: version 2 (default) vs. legacy
+
+Two upload paths exist side by side:
+
+- **Version 2 (default, `internal/service/segment_upload.go` + `segment_download.go`)** streams an object through fixed-size segments and stripes instead of holding a whole object or chunk in memory. `internal/chunking` turns the file's size into segment boundaries, `internal/striping` Reed-Solomon-encodes one small stripe at a time straight into per-shard upload streams, and `internal/domain`'s version-2 metadata fields (`FormatVersion`, `UploadID`, `FileSHA256`, ...) make shard keys and placement derivable instead of stored. See [DATA_MODEL.md](DATA_MODEL.md) and [FLOWS.md](FLOWS.md) for the full pipeline.
+- **Legacy (`internal/service/file_service.go`, `--legacy` on the CLI)** is the original whole-object and chunked-upload code, kept working for existing objects and as an explicit opt-out. `DownloadFile` dispatches between the two paths by checking whether stored metadata has `FormatVersion == 2`, so objects written by either path stay readable regardless of which path is current.
+
 ## High-Level Diagram
 
 ```
@@ -44,13 +51,21 @@ CLI entrypoint. Contains `main.go` (Cobra root command, flag definitions, initia
 
 Configuration loading via Viper. Reads from `config.yaml`, environment variables, and CLI flags with priority: CLI flags > env vars > config file > defaults. Manages AWS SDK config, GCS client initialization, DynamoDB region resolution, and bucket configuration parsing.
 
+### `internal/chunking/`
+
+Pure segment-boundary calculation, with no I/O and no reader of its own. `Chunker.Segments(size)` turns a known file size into an ordered list of `Segment{Index, Offset, Length}`. `FixedChunker` (equal-sized segments, final one shorter) and `EqualSplitChunker` (minimum segment count, bytes spread evenly) are the two strategies; both the version-2 segment planner and the legacy chunked upload path use this package, each reading the bytes for a segment themselves.
+
+### `internal/striping/`
+
+The Reed-Solomon stripe codec used by the version-2 path, built on `github.com/klauspost/reedsolomon`. Does no I/O: `Encoder.EncodeSegment` reads one segment's bytes and writes one block per shard per stripe to caller-supplied `BlockWriter`s; `Decoder.DecodeSegment` does the reverse from caller-supplied `BlockSource`s, substituting a spare source for a failed one per stripe and failing with `ErrStripeUnrecoverable` if fewer than `data_shards` blocks are available. `BlockWriter`/`BlockSource` are the shared contract with the (separately tracked) shard object format work; see `internal/service/shard_stream.go` for how they currently map onto a plain, unframed shard stream.
+
 ### `internal/domain/`
 
-Core data model. Defines `ObjectMetadata` (the DynamoDB record representing an erasure-coded file) and `ShardStorage` (per-shard storage location info). These structs are the central data types passed between all layers. See [DATA_MODEL.md](DATA_MODEL.md) for field-by-field documentation.
+Core data model. Defines `ObjectMetadata` (the DynamoDB record representing an erasure-coded file) and `ShardStorage` (per-shard storage location info), plus the version-2 fields (`FormatVersion`, `UploadID`, `FileSHA256`, `DataShards`, `SegmentSize`, `BlockSize`, `Buckets`, `PlacementOverrides`) and pure helpers (`ShardKey`, `SegmentCount`, `SegmentLength`, `StripesIn`) that compute segment/shard layout instead of storing it. These structs are the central data types passed between all layers. See [DATA_MODEL.md](DATA_MODEL.md) for field-by-field documentation.
 
 ### `internal/errors/`
 
-Sentinel error definitions: `ErrInsufficientShards`, `ErrEmptyFile`, `ErrFileIntegrityCheck`, `ErrAWSRegionNotConfigured`, etc.
+Sentinel error definitions: `ErrInsufficientShards`, `ErrEmptyFile`, `ErrFileIntegrityCheck`, `ErrAWSRegionNotConfigured`, `ErrStripeUnrecoverable`, `ErrObjectHashMismatch`, etc.
 
 ### `internal/integration/`
 
@@ -62,7 +77,7 @@ Logrus logger initialization based on config log level.
 
 ### `internal/placement/`
 
-Shard placement strategy. Defines the `Placer` interface (methods: `Place`, `RegisterBucket`, `GetRepositoryForBucket`, `ListBuckets`) and the `RoundRobinPlacer` implementation. The placer sits between the service layer and storage layer, abstracting which bucket a shard goes to. Round-robin distributes shards evenly: shard `i` goes to bucket `i % numBuckets`.
+Shard placement strategy. Defines the `Placer` interface (methods: `Place`, `PlaceShard`, `RegisterBucket`, `GetRepositoryForBucket`, `ListBuckets`) and the `RoundRobinPlacer` implementation. The placer sits between the service layer and storage layer, abstracting which bucket a shard goes to. `Place(shardIndex)` is the legacy round-robin method: shard `i` goes to bucket `i % numBuckets`. `PlaceShard(seed, segment, shard)` is the version-2 method: `(seed + segment + shard) % numBuckets` over buckets in stable (sorted-by-name) order, so upload and download derive the same bucket independently; `seed` comes from `placement.SeedFromUploadID(uploadID)`. A bucket that fails at upload time is not retried by `PlaceShard` itself - the service layer falls back to a different bucket and records the exception as a `domain.PlacementOverride`.
 
 ### `internal/repository/db/`
 
@@ -74,7 +89,11 @@ Migration definitions. Each migration implements the `Migration` interface (`Up`
 
 ### `internal/repository/objectstore/`
 
-Storage backend implementations. Defines the `ObjectRepository` interface (`Upload`, `Download`, `Delete`, `DeletePrefix`, `GetBucketName`, `GetStorageType`). Contains `S3ObjectRepository` (uses AWS S3 Manager for multipart uploads/downloads) and `GCSObjectRepository` (uses Google Cloud Storage client). Also contains `ObjectRepositoryFactory` which creates the appropriate repository based on provider type, with S3 client caching by region.
+Storage backend implementations. Defines the `ObjectRepository` interface (`Upload`, `Download`, `OpenReader`, `Delete`, `DeletePrefix`, `GetBucketName`, `GetStorageType`). Contains `S3ObjectRepository` (uses AWS S3 Manager for multipart uploads/downloads, `GetObject`+`Range` for `OpenReader`) and `GCSObjectRepository` (uses Google Cloud Storage client, `NewRangeReader` for `OpenReader`). Also contains `ObjectRepositoryFactory` which creates the appropriate repository based on provider type, with S3 client caching by region.
+
+#### `internal/repository/objectstore/memstore/`
+
+An in-memory `ObjectRepository` fake used by service-layer tests: upload/download/delete against a plain map, plus `SetFailing`/`FailKey` to inject a dead bucket or a dead shard without touching real storage. It lives in its own package (not a `_test.go` helper) because several `internal/service` test files import it and a `_test.go`-defined type cannot be exported across files outside its own package.
 
 ### `internal/shardobjectformat/`
 
@@ -82,10 +101,12 @@ The on-disk byte format of one shard object: a 32-byte header (magic, version, s
 
 ### `internal/service/`
 
-Business logic layer. Three files:
+Business logic layer.
 
-- **`file_service.go`** — `FileService` orchestrates erasure-coded operations. Handles upload (shard + distribute + store metadata), download (fetch metadata + download shards with dynamic concurrency + reconstruct), delete (remove shards from all buckets + delete metadata), and list.
-- **`erasure_coding_service.go`** — Reed-Solomon encoding/decoding functions. `ShardFile` splits data into shards and computes CRC64 hashes. `ReconstructFile` and `ReconstructFileFromPaths` rebuild original data from available shards.
+- **`file_service.go`** — `FileService` orchestrates the legacy erasure-coded operations: upload (shard + distribute + store metadata), download (fetch metadata + download shards with dynamic concurrency + reconstruct), delete (remove shards from all buckets + delete metadata), and list. `DownloadFile` also dispatches version-2 items (`FormatVersion == 2`) to `downloadFileV2`; everything else is unchanged.
+- **`segment_upload.go` / `segment_download.go`** — The version-2 streaming path: `UploadFileV2` plans segments, places shards, runs up to `--parallel-segments` segments at once (each striping straight into upload streams via `io.Pipe`), computes the whole-object SHA-256 concurrently, and writes metadata last. `downloadFileV2` opens each segment's shard sources, decodes straight into an `io.WriterAt` destination when available (else an ordered reorder buffer), and verifies the SHA-256 at the end. See [FLOWS.md](FLOWS.md) for the full sequence.
+- **`shard_stream.go`** — The seam between `striping`'s `BlockWriter`/`BlockSource` contract and the shard byte format on the wire: `newShardWriter`/`newShardSource` currently write/read a plain, unframed concatenation of blocks. This is the only place that will change when the shard object format (header + per-block CRC32C, tracked separately) lands.
+- **`erasure_coding_service.go`** — Reed-Solomon encoding/decoding functions for the legacy path. `ShardFile` splits data into shards and computes CRC64 hashes. `ReconstructFile` and `ReconstructFileFromPaths` rebuild original data from available shards.
 - **`raw_file_service.go`** — `RawFileService` provides direct upload/download/delete to a specific bucket without erasure coding or metadata, using the `ObjectRepositoryFactory`.
 
 ## Key Interfaces
@@ -96,16 +117,17 @@ Abstracts a single storage bucket. Implementations exist for S3 and GCS. Methods
 
 - `Upload(ctx, key, reader, quiet) (path, error)`
 - `Download(ctx, key, dest WriterAt, quiet) error`
+- `OpenReader(ctx, key, offset, length) (io.ReadCloser, error)`
 - `Delete(ctx, key) error`
 - `DeletePrefix(ctx, prefix) error`
 - `GetBucketName() string`
 - `GetStorageType() string`
 
-The `Download` method takes an `io.WriterAt` (not `io.Writer`) because the S3 download manager writes chunks at arbitrary offsets in parallel. This is critical for performance.
+The `Download` method takes an `io.WriterAt` (not `io.Writer`) because the S3 download manager writes chunks at arbitrary offsets in parallel. This is critical for performance. `OpenReader` opens a ranged read of part of an object (S3 `GetObject`+`Range`, GCS `NewRangeReader`) without downloading the whole object first; the version-2 download path uses it to read one block at a time from a shard.
 
 ### `Placer` (`internal/placement/`)
 
-Abstracts shard-to-bucket mapping. The `Place(shardIndex)` method returns which bucket and repository to use. `GetRepositoryForBucket(name)` is used during downloads when the bucket is already known from metadata.
+Abstracts shard-to-bucket mapping. The `Place(shardIndex)` method (legacy) returns which bucket and repository to use via simple round robin. `PlaceShard(seed, segment, shard)` (version-2) is the deterministic, derivable equivalent described above. `GetRepositoryForBucket(name)` is used during downloads when the bucket is already known from metadata (legacy) or from a placement override (version-2).
 
 ### `MetadataRepository` (defined in `internal/service/file_service.go`)
 

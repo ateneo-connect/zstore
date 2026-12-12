@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
+	_ "net/http/pprof" // registered on http.DefaultServeMux; served only if maybeStartPprof starts a listener
 	"os"
 
 	"cloud.google.com/go/storage"
@@ -17,6 +19,23 @@ import (
 	"github.com/zzenonn/zstore/internal/repository/objectstore"
 	"github.com/zzenonn/zstore/internal/service"
 )
+
+// maybeStartPprof starts the net/http/pprof debug server only when
+// ZSTORE_PPROF_ADDR is set, for profiling a specific run (for example
+// "go tool pprof http://$ZSTORE_PPROF_ADDR/debug/pprof/heap"). No server
+// runs by default.
+func maybeStartPprof() {
+	addr := os.Getenv("ZSTORE_PPROF_ADDR")
+	if addr == "" {
+		return
+	}
+	go func() {
+		log.Warnf("ZSTORE_PPROF_ADDR set: pprof debug server listening on %s", addr)
+		if err := http.ListenAndServe(addr, nil); err != nil {
+			log.Warnf("pprof server error: %v", err)
+		}
+	}()
+}
 
 var (
 	cfg            *config.Config
@@ -41,6 +60,8 @@ func setupFlags() {
 	rootCmd.PersistentFlags().StringVar(&configPath, "config", "", "config file path (default is ./config.yaml)")
 	rootCmd.PersistentFlags().String("log-level", "info", "log level (debug, info, warn, error)")
 	rootCmd.PersistentFlags().String("dynamodb-table", "default-table", "DynamoDB table name")
+	rootCmd.PersistentFlags().String("upload-part-size", "5MB", "S3 multipart upload part size for the version-2 upload path (minimum 5MB)")
+	rootCmd.PersistentFlags().Int("upload-concurrency", 3, "S3 multipart upload concurrency (parts in flight per shard) for the version-2 upload path")
 }
 
 var initCmd = &cobra.Command{
@@ -118,7 +139,7 @@ func initConfig() {
 	if err != nil {
 		log.Fatalf("Failed to connect to the database: %v", err)
 	}
-	placer := initRepositories(cfg.AwsConfig, cfg.GcsClient, cfg.Buckets)
+	placer := initRepositories(cfg.AwsConfig, cfg.GcsClient, cfg.Buckets, cfg.UploadPartSize, cfg.UploadConcurrency)
 	metadataRepository := db.NewMetadataRepository(dynamoDb.Client, cfg.DynamoDBTable)
 
 	// Create repository factory for raw file service
@@ -128,8 +149,14 @@ func initConfig() {
 	rawFileService = service.NewRawFileService(factory)
 }
 
-// initRepositories initializes the placement system and repositories
-func initRepositories(awsConfig aws.Config, gcsClient *storage.Client, buckets map[string]config.BucketConfig) placement.Placer {
+// initRepositories initializes the placement system and repositories.
+// uploadPartSize and uploadConcurrency tune every S3 repository's
+// multipart uploader (used by the version-2 upload path) once, here,
+// before any repository is registered with the placer or handed to a
+// FileService - not from inside the service layer, since repositories are
+// shared, long-lived objects and retuning one in place while a concurrent
+// caller might be using it would race.
+func initRepositories(awsConfig aws.Config, gcsClient *storage.Client, buckets map[string]config.BucketConfig, uploadPartSize int64, uploadConcurrency int) placement.Placer {
 	// Create factory that can build S3 and GCS repositories
 	factory := objectstore.NewObjectRepositoryFactory(awsConfig, gcsClient)
 	// Create round-robin placer for distributing shards across buckets
@@ -137,7 +164,7 @@ func initRepositories(awsConfig aws.Config, gcsClient *storage.Client, buckets m
 
 	// Register each configured bucket with the placer
 	for bucketKey, bucketConfig := range buckets {
-		repo := createRepository(factory, bucketKey, bucketConfig)
+		repo := createRepository(factory, bucketKey, bucketConfig, uploadPartSize, uploadConcurrency)
 		if repo != nil {
 			// Add repository to placement system
 			placer.RegisterBucket(bucketKey, repo)
@@ -147,8 +174,8 @@ func initRepositories(awsConfig aws.Config, gcsClient *storage.Client, buckets m
 	return placer
 }
 
-// createRepository creates a single repository from bucket configuration
-func createRepository(factory *objectstore.ObjectRepositoryFactory, bucketKey string, bucketConfig config.BucketConfig) objectstore.ObjectRepository {
+// createRepository creates a single repository from bucket configuration.
+func createRepository(factory *objectstore.ObjectRepositoryFactory, bucketKey string, bucketConfig config.BucketConfig, uploadPartSize int64, uploadConcurrency int) objectstore.ObjectRepository {
 	// Convert config format to factory format
 	repoConfig := objectstore.BucketConfig{
 		Name:   bucketConfig.BucketName,
@@ -162,6 +189,10 @@ func createRepository(factory *objectstore.ObjectRepositoryFactory, bucketKey st
 		// Log warning but continue with other buckets
 		log.Warnf("Failed to create repository for bucket %s: %v", bucketKey, err)
 		return nil
+	}
+
+	if s3repo, ok := repo.(*objectstore.S3ObjectRepository); ok {
+		s3repo.SetUploadTuning(uploadPartSize, uploadConcurrency)
 	}
 
 	return repo
@@ -179,6 +210,7 @@ func addCommands() {
 }
 
 func main() {
+	maybeStartPprof()
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Println(err)
 		os.Exit(1)

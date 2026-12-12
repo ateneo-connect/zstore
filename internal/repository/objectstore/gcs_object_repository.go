@@ -116,6 +116,18 @@ func (r *GCSObjectRepository) Download(ctx context.Context, key string, dest io.
 	return nil
 }
 
+// OpenReader opens a ranged read of length bytes starting at offset in the
+// GCS object at key.
+func (r *GCSObjectRepository) OpenReader(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	bucket := r.client.Bucket(r.bucketName)
+	obj := bucket.Object(key)
+	reader, err := obj.NewRangeReader(ctx, offset, length)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open GCS range reader: %w", err)
+	}
+	return reader, nil
+}
+
 // Delete deletes an object from GCS
 func (r *GCSObjectRepository) Delete(ctx context.Context, key string) error {
 	bucket := r.client.Bucket(r.bucketName)

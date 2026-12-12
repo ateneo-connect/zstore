@@ -5,13 +5,29 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/zzenonn/zstore/internal/config"
 	"github.com/zzenonn/zstore/internal/repository/objectstore"
+	"github.com/zzenonn/zstore/internal/service"
 )
+
+// defaultParallelSegments is min(NumCPU, 4): enough to pipeline segment
+// encode/upload without creating more concurrent segment buffers than are
+// likely to help on typical hosts.
+func defaultParallelSegments() int {
+	n := runtime.NumCPU()
+	if n > 4 {
+		n = 4
+	}
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
 
 var quiet bool
 
@@ -102,16 +118,7 @@ var uploadCmd = &cobra.Command{
 		dataShards, _ := cmd.Flags().GetInt("data-shards")
 		parityShards, _ := cmd.Flags().GetInt("parity-shards")
 		concurrency, _ := cmd.Flags().GetInt("concurrency")
-		chunkSizeStr, _ := cmd.Flags().GetString("chunk-size")
-		chunkSize, err := config.ParseSize(chunkSizeStr)
-		if err != nil {
-			fmt.Printf("Error parsing chunk size: %v\n", err)
-			return
-		}
-		if chunkSize <= 0 {
-			chunkSize = 16 * 1024 * 1024 // Default to 16MB
-		}
-		chunkMethod, _ := cmd.Flags().GetString("chunk-method")
+		legacy, _ := cmd.Flags().GetBool("legacy")
 		memoryLimit, _ := cmd.Flags().GetString("memory-limit")
 
 		// Apply memory limit if set
@@ -120,7 +127,49 @@ var uploadCmd = &cobra.Command{
 			return
 		}
 
-		err = fileService.UploadFile(context.Background(), key, file, quiet, dataShards, parityShards, concurrency, chunkSize, chunkMethod)
+		if legacy {
+			chunkSizeStr, _ := cmd.Flags().GetString("chunk-size")
+			chunkSize, err := config.ParseSize(chunkSizeStr)
+			if err != nil {
+				fmt.Printf("Error parsing chunk size: %v\n", err)
+				return
+			}
+			if chunkSize <= 0 {
+				chunkSize = 16 * 1024 * 1024 // Default to 16MB
+			}
+			chunkMethod, _ := cmd.Flags().GetString("chunk-method")
+
+			err = fileService.UploadFile(context.Background(), key, file, quiet, dataShards, parityShards, concurrency, chunkSize, chunkMethod)
+			if err != nil {
+				fmt.Printf("Error uploading file: %v\n", err)
+				return
+			}
+			fmt.Printf("File uploaded successfully: %s -> %s\n", filePath, key)
+			return
+		}
+
+		segmentSizeStr, _ := cmd.Flags().GetString("segment-size")
+		segmentSize, err := config.ParseSize(segmentSizeStr)
+		if err != nil {
+			fmt.Printf("Error parsing segment size: %v\n", err)
+			return
+		}
+		blockSizeStr, _ := cmd.Flags().GetString("block-size")
+		blockSize, err := config.ParseSize(blockSizeStr)
+		if err != nil {
+			fmt.Printf("Error parsing block size: %v\n", err)
+			return
+		}
+		parallelSegments, _ := cmd.Flags().GetInt("parallel-segments")
+		fileService.SetParallelSegments(parallelSegments)
+
+		err = fileService.UploadFileV2(context.Background(), key, file, service.UploadV2Params{
+			DataShards:       dataShards,
+			ParityShards:     parityShards,
+			SegmentSize:      segmentSize,
+			BlockSize:        blockSize,
+			ParallelSegments: parallelSegments,
+		})
 		if err != nil {
 			fmt.Printf("Error uploading file: %v\n", err)
 			return
@@ -216,6 +265,7 @@ var downloadCmd = &cobra.Command{
 		concurrency, _ := cmd.Flags().GetInt("concurrency")
 		verifyIntegrity, _ := cmd.Flags().GetBool("verify-integrity")
 		chunked, _ := cmd.Flags().GetBool("chunked")
+		parallelSegments, _ := cmd.Flags().GetInt("parallel-segments")
 		memoryLimit, _ := cmd.Flags().GetString("memory-limit")
 
 		// Apply memory limit if set
@@ -244,6 +294,7 @@ var downloadCmd = &cobra.Command{
 		defer outFile.Close()
 
 		fileService.SetConcurrency(concurrency)
+		fileService.SetParallelSegments(parallelSegments)
 		err = fileService.DownloadFile(context.Background(), key, outFile, quiet, verifyIntegrity, chunked)
 		if err != nil {
 			fmt.Printf("Error downloading file: %v\n", err)
@@ -429,16 +480,21 @@ func init() {
 	uploadCmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "Suppress progress bars")
 	uploadCmd.Flags().Int("data-shards", 4, "Number of data shards for erasure coding")
 	uploadCmd.Flags().Int("parity-shards", 2, "Number of parity shards for erasure coding")
-	uploadCmd.Flags().Int("concurrency", 3, "Number of concurrent shard uploads")
-	uploadCmd.Flags().String("chunk-size", "16MB", "Target chunk size for chunked uploads (e.g., '16MB', '1GB', '512KB')")
-	uploadCmd.Flags().String("chunk-method", "none", "Chunking method: none, fixed, equal-split")
+	uploadCmd.Flags().Int("concurrency", 3, "Number of concurrent shard uploads (legacy path only)")
+	uploadCmd.Flags().Bool("legacy", false, "Use the pre-streaming upload path (whole-object or --chunk-method chunked) instead of version-2 streaming striped upload")
+	uploadCmd.Flags().String("chunk-size", "16MB", "Target chunk size for --legacy chunked uploads (e.g., '16MB', '1GB', '512KB')")
+	uploadCmd.Flags().String("chunk-method", "none", "Chunking method for --legacy uploads: none, fixed, equal-split")
+	uploadCmd.Flags().String("segment-size", "1GB", "Segment size for version-2 streaming uploads: the unit of parallelism, retry and placement (e.g. '1GB', '256MB')")
+	uploadCmd.Flags().String("block-size", "1MB", "Stripe block size for version-2 streaming uploads: the unit of encoding and memory (e.g. '1MB', '512KB')")
+	uploadCmd.Flags().Int("parallel-segments", defaultParallelSegments(), "Number of segments to encode and upload at once (version-2 path)")
 	uploadCmd.Flags().String("memory-limit", "", "Memory limit for operation (e.g., '512MB', '1GB')")
 	uploadRawCmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "Suppress progress bars")
 	uploadRawCmd.Flags().String("region", "", "AWS region for S3 bucket (required for S3)")
 	downloadCmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "Suppress progress bars")
-	downloadCmd.Flags().Int("concurrency", 3, "Number of concurrent shard downloads")
-	downloadCmd.Flags().Bool("verify-integrity", false, "Verify shard integrity using CRC64 hashes")
-	downloadCmd.Flags().Bool("chunked", true, "Download as chunked if available")
+	downloadCmd.Flags().Int("concurrency", 3, "Number of concurrent shard downloads (legacy/chunked path only)")
+	downloadCmd.Flags().Bool("verify-integrity", false, "Verify shard integrity using CRC64 hashes (legacy/chunked path only; version-2 objects always verify the whole-object SHA-256)")
+	downloadCmd.Flags().Bool("chunked", true, "Download as chunked if available (pre-version-2 objects only)")
+	downloadCmd.Flags().Int("parallel-segments", defaultParallelSegments(), "Number of segments to decode at once (version-2 objects only)")
 	downloadCmd.Flags().String("memory-limit", "", "Memory limit for operation (e.g., '512MB', '1GB')")
 	downloadRawCmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "Suppress progress bars")
 	downloadRawCmd.Flags().String("region", "", "AWS region for S3 bucket (required for S3)")
