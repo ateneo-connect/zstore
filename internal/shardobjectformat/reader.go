@@ -201,6 +201,19 @@ func (r *Reader) readFrame(src io.Reader, idx uint64, buf []byte) error {
 	return nil
 }
 
+// Close releases any ranged read this Reader currently has open. Safe to
+// call on a Reader with no open stream - for example one whose most
+// recent read used readRanged, which always closes its own stream before
+// returning - or on one already closed.
+func (r *Reader) Close() error {
+	if r.stream == nil {
+		return nil
+	}
+	err := r.stream.Close()
+	r.stream = nil
+	return err
+}
+
 func (r *Reader) closeStream() {
 	if r.stream != nil {
 		r.stream.Close()

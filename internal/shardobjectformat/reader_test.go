@@ -286,6 +286,59 @@ func TestReaderCheckSizeFromSegmentLength(t *testing.T) {
 	}
 }
 
+// closeTrackingReadCloser wraps an io.ReadCloser, recording whether Close
+// was called.
+type closeTrackingReadCloser struct {
+	io.ReadCloser
+	closed *bool
+}
+
+func (c closeTrackingReadCloser) Close() error {
+	*c.closed = true
+	return c.ReadCloser.Close()
+}
+
+// TestReaderClose checks that Close releases a stream left open by
+// sequential access, is a no-op when nothing is open, and is safe to call
+// more than once.
+func TestReaderClose(t *testing.T) {
+	bs, n := 4, 5
+	h := testHeader(uint32(bs), 6, uint64(n)*4*uint64(bs))
+	blocks := randomBlocks(n, bs, 17)
+	data := buildObject(t, h, blocks)
+
+	var closed bool
+	open := func(off, n int64) (io.ReadCloser, error) {
+		rc, err := bytesOpener(data)(off, n)
+		if err != nil {
+			return nil, err
+		}
+		return closeTrackingReadCloser{ReadCloser: rc, closed: &closed}, nil
+	}
+
+	r := NewReader(open, h)
+	if err := r.Close(); err != nil {
+		t.Fatalf("Close on a Reader with nothing open: %v", err)
+	}
+
+	buf := make([]byte, bs)
+	if err := r.ReadBlock(0, buf); err != nil {
+		t.Fatalf("ReadBlock(0): %v", err)
+	}
+	if closed {
+		t.Fatal("the sequential stream was closed before Close was called")
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if !closed {
+		t.Fatal("Close did not close the open stream")
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
 // TestReaderNoAllocationsInSteadyState checks that a full sequential
 // read's allocation count does not grow with the number of blocks: the
 // only allocations are the fixed, one-time setup of the Reader and its
