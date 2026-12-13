@@ -111,7 +111,10 @@ func (f *ObjectRepositoryFactory) CreateRepository(config BucketConfig) (ObjectR
 	}
 }
 
-// getS3Client gets or creates an S3 client for the specified region
+// getS3Client gets or creates an S3 client for the specified region. The
+// client carries NewTimeoutTransport's dial/TLS/response-header timeouts
+// on a copy of awsConfig, so the shared config used elsewhere (DynamoDB)
+// is unaffected.
 func (f *ObjectRepositoryFactory) getS3Client(region string) (*s3.Client, error) {
 	if client, exists := f.s3Clients[region]; exists {
 		return client, nil
@@ -120,6 +123,7 @@ func (f *ObjectRepositoryFactory) getS3Client(region string) (*s3.Client, error)
 	// Create new S3 client for this region
 	cfg := f.awsConfig.Copy()
 	cfg.Region = region
+	cfg.HTTPClient = NewTimeoutHTTPClient()
 	client := s3.NewFromConfig(cfg)
 	f.s3Clients[region] = client
 	return client, nil

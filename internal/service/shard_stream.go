@@ -23,9 +23,11 @@ import (
 
 // readStallTimeout is how long opening a ranged read, or one Read against
 // an already-open one, may go without returning before it is cancelled
-// and treated as a read failure on that shard. The same bound is used on
-// upload for a shard whose pipe write makes no progress (see
-// stallGuardWriter). Fixed default, no flag.
+// and treated as a read failure on that shard. Fixed default, no flag.
+// Upload has no equivalent write-side guard: the S3 and GCS HTTP clients'
+// own response-header timeout (see objectstore.NewTimeoutTransport) bounds
+// a backend that stops responding, without limiting how long a slow but
+// progressing upload may take to send its body.
 const readStallTimeout = 60 * time.Second
 
 // maxChecksumMisses is how many block checksum mismatches one shard
@@ -263,32 +265,4 @@ func (g *stallGuardReader) Close() error {
 	g.timer.Stop()
 	g.cancel()
 	return g.rc.Close()
-}
-
-// stallGuardWriter wraps one shard's upload pipe writer with a timer that
-// calls abort if timeout passes with a Write actually blocked and making
-// no progress - for example because the backend has stopped consuming
-// (a hung Upload call), leaving the pipe's other end never read. Without
-// this, that single shard's blocked Write would hang Encode, and so
-// every other shard, forever. Like stallGuardReader, the timer runs only
-// across a Write call: reset just before it starts, stopped the moment
-// it returns.
-type stallGuardWriter struct {
-	w       io.Writer
-	abort   func()
-	timeout time.Duration
-	timer   *time.Timer
-}
-
-func newStallGuardWriter(w io.Writer, abort func(), timeout time.Duration) *stallGuardWriter {
-	timer := time.AfterFunc(timeout, abort)
-	timer.Stop()
-	return &stallGuardWriter{w: w, abort: abort, timeout: timeout, timer: timer}
-}
-
-func (g *stallGuardWriter) Write(p []byte) (int, error) {
-	g.timer.Reset(g.timeout)
-	n, err := g.w.Write(p)
-	g.timer.Stop()
-	return n, err
 }

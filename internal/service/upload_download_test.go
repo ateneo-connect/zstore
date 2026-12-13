@@ -797,61 +797,57 @@ func TestUploadFile_RetryCleansUpFailedAttemptBeforeNextAttempt(t *testing.T) {
 	}
 }
 
-// stuckUploadRepo wraps a *memstore.Store but never reads from the
-// reader Upload is given: it blocks until ctx is done, simulating a
-// backend that has stopped consuming (a hung Upload call), the way S2
-// describes - the shard's pipe write then has no reader draining it.
-type stuckUploadRepo struct {
+// slowConsumerRepo reads the body in bursts and pauses between them, like
+// a multipart uploader that fills a part buffer and then blocks while the
+// part is PUT. Bytes keep flowing; nothing is stalled - the old per-Write
+// stall guard (see C3) used to fail this upload anyway, because it
+// measured the uploader's per-burst latency rather than whether any
+// progress was being made at all.
+type slowConsumerRepo struct {
 	*memstore.Store
+	pause time.Duration
 }
 
-func (r *stuckUploadRepo) Upload(ctx context.Context, key string, _ io.Reader) (string, error) {
-	<-ctx.Done()
-	return "", ctx.Err()
-}
-
-// TestUpload_ShardWriteStallFailsAttemptAsTransientError covers S2's
-// upload half: a shard whose pipe write makes no progress because the
-// backend stopped consuming must fail that attempt within
-// writeStallTimeout, as an ordinary (transient) error - not hang
-// forever.
-func TestUpload_ShardWriteStallFailsAttemptAsTransientError(t *testing.T) {
-	registry := placement.NewBucketRegistry()
-	store := memstore.New("bucket-a", "s3")
-	if err := registry.RegisterBucket("bucket-a", &stuckUploadRepo{Store: store}); err != nil {
-		t.Fatalf("register bucket: %v", err)
+func (r *slowConsumerRepo) Upload(ctx context.Context, key string, rd io.Reader) (string, error) {
+	buf := make([]byte, 256)
+	var all []byte
+	for {
+		n, err := io.ReadFull(rd, buf)
+		all = append(all, buf[:n]...)
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		time.Sleep(r.pause) // "uploading a part"
 	}
-	fileService := NewFileService(registry, newMemMetadataRepo(), placement.RoundRobinStrategy)
+	r.Store.Put(key, all)
+	return key, nil
+}
 
-	data := makeTestData(200)
-	src := tempFileWithData(t, data)
-
+// TestGoldfish_SlowButProgressingConsumerSucceeds covers C3: a shard
+// upload whose consumer reads in slow bursts - a multipart uploader
+// filling a part buffer, then blocking on the part PUT - must not be
+// treated as stalled just because one burst's latency is high, as long
+// as bytes are still moving.
+func TestGoldfish_SlowButProgressingConsumerSucceeds(t *testing.T) {
+	registry := placement.NewBucketRegistry()
+	registry.RegisterBucket("a", &slowConsumerRepo{Store: memstore.New("a", "s3"), pause: 80 * time.Millisecond})
+	fs := NewFileService(registry, newMemMetadataRepo(), placement.RoundRobinStrategy)
 	enc, err := striping.NewEncoder(4, 2, 16)
 	if err != nil {
 		t.Fatalf("NewEncoder: %v", err)
 	}
-	uploadID := "stall-test-upload-id"
-	m := uploadMeta{
-		prefix: "unittest", fileName: "stall.bin", uploadID: uploadID,
-		seed: placement.SeedFromUploadID(uploadID), bucketNames: []string{"bucket-a"},
-		file:              src,
-		length:            int64(len(data)),
-		dataShards:        4,
-		parityShards:      2,
-		blockSize:         16,
-		encoder:           enc,
-		writeStallTimeout: 30 * time.Millisecond,
-	}
-
-	start := time.Now()
-	err = fileService.upload(context.Background(), m)
-	elapsed := time.Since(start)
-
-	if err == nil {
-		t.Fatal("expected an error when every shard's write stalls, got nil")
-	}
-	if elapsed > 5*time.Second {
-		t.Fatalf("upload took %s to fail, want close to the 30ms stall timeout", elapsed)
+	data := makeTestData(4096)
+	f := tempFileWithData(t, data)
+	err = fs.upload(context.Background(), uploadMeta{
+		prefix: "p", fileName: "f", uploadID: "u", seed: 0, bucketNames: []string{"a"},
+		file: f, length: int64(len(data)), dataShards: 4, parityShards: 2, blockSize: 16,
+		encoder: enc,
+	})
+	if err != nil {
+		t.Fatalf("slow-but-progressing consumer treated as stalled: %v", err)
 	}
 }
 

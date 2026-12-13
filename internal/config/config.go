@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"fmt"
+	"net/http"
 	"os"
 
 	"cloud.google.com/go/storage"
@@ -13,6 +14,9 @@ import (
 	"github.com/spf13/viper"
 	"github.com/zzenonn/zstore/internal/errors"
 	"github.com/zzenonn/zstore/internal/placement"
+	"github.com/zzenonn/zstore/internal/repository/objectstore"
+	"google.golang.org/api/option"
+	transporthttp "google.golang.org/api/transport/http"
 )
 
 // BucketConfig represents a storage bucket configuration
@@ -169,9 +173,21 @@ func loadAWSConfig() (aws.Config, string, error) {
 	return cfg, region, nil
 }
 
-// loadGCSClient loads Google Cloud Storage client
+// loadGCSClient loads Google Cloud Storage client, with
+// objectstore.NewTimeoutTransport's dial/TLS/response-header timeouts
+// (see the service package's C3 fix) so a server that stops responding
+// fails the request instead of hanging it. transporthttp.NewTransport
+// wraps that transport with the SDK's normal credential discovery
+// (Application Default Credentials, etc.) - passing a plain *http.Client
+// via option.WithHTTPClient instead would skip authentication entirely,
+// since the SDK then assumes the given client already handles it.
 func loadGCSClient() (*storage.Client, error) {
-	client, err := storage.NewClient(context.Background())
+	ctx := context.Background()
+	rt, err := transporthttp.NewTransport(ctx, objectstore.NewTimeoutTransport())
+	if err != nil {
+		return nil, fmt.Errorf("unable to configure GCS transport: %v", err)
+	}
+	client, err := storage.NewClient(ctx, option.WithHTTPClient(&http.Client{Transport: rt}))
 	if err != nil {
 		return nil, fmt.Errorf("unable to create GCS client: %v", err)
 	}

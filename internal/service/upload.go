@@ -240,13 +240,12 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 		m := uploadMeta{
 			prefix: prefix, fileName: fileName, uploadID: uploadID,
 			seed: seed, bucketNames: bucketNames, file: f,
-			length:            size,
-			dataShards:        p.DataShards,
-			parityShards:      p.ParityShards,
-			blockSize:         p.BlockSize,
-			encoder:           enc,
-			progress:          p.Progress,
-			writeStallTimeout: readStallTimeout,
+			length:       size,
+			dataShards:   p.DataShards,
+			parityShards: p.ParityShards,
+			blockSize:    p.BlockSize,
+			encoder:      enc,
+			progress:     p.Progress,
 		}
 		attemptErr = s.upload(ctx, m)
 		attemptsMade = attempt
@@ -419,12 +418,6 @@ type uploadMeta struct {
 	blockSize                  int64
 	encoder                    *striping.Encoder
 	progress                   io.Writer
-
-	// writeStallTimeout bounds how long a shard's pipe write may make no
-	// progress (see stallGuardWriter) before that attempt fails. Set to
-	// readStallTimeout by UploadFile; a field, not the constant used
-	// directly, so tests can inject a short timeout.
-	writeStallTimeout time.Duration
 }
 
 // upload encodes and uploads every shard of one attempt: data_shards+
@@ -539,14 +532,8 @@ func (s *FileService) upload(ctx context.Context, m uploadMeta) error {
 			pr.Close()
 		}(i, key, repo, pr)
 
-		guarded := newStallGuardWriter(pw, func() {
-			err := fmt.Errorf("shard %d: write stalled for %s", i, m.writeStallTimeout)
-			fail(err)
-			pw.CloseWithError(err)
-		}, m.writeStallTimeout)
-
 		header := shardHeader(m.dataShards, m.parityShards, i, uint32(m.blockSize), m.uploadID, m.length)
-		sw, err := newShardWriter(guarded, header)
+		sw, err := newShardWriter(pw, header)
 		if err != nil {
 			fail(fmt.Errorf("shard %d: write header: %w", i, err))
 			break

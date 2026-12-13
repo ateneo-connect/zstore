@@ -3,9 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -167,50 +165,5 @@ func TestStallGuardReader_NormalReadsUnaffected(t *testing.T) {
 	}
 	if !bytes.Equal(got, data) {
 		t.Fatalf("got %q, want %q", got, data)
-	}
-}
-
-// TestStallGuardWriter_StalledWriteAbortsAfterTimeout covers S2's upload
-// half directly: a Write that nobody drains (an io.Pipe with no reader)
-// must be aborted close to the timeout, not hang forever.
-func TestStallGuardWriter_StalledWriteAbortsAfterTimeout(t *testing.T) {
-	pr, pw := io.Pipe()
-	defer pr.Close()
-
-	var aborted int32
-	g := newStallGuardWriter(pw, func() {
-		atomic.StoreInt32(&aborted, 1)
-		pw.CloseWithError(errors.New("stalled"))
-	}, 30*time.Millisecond)
-
-	start := time.Now()
-	_, err := g.Write([]byte("hello"))
-	elapsed := time.Since(start)
-	if err == nil {
-		t.Fatal("expected an error when the write stalls past the timeout, got nil")
-	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("Write took %s to fail, want close to the 30ms timeout", elapsed)
-	}
-	if atomic.LoadInt32(&aborted) != 1 {
-		t.Error("expected abort to have been called")
-	}
-}
-
-// TestStallGuardWriter_NormalWritesUnaffected checks that a write a
-// reader actually drains promptly succeeds and never calls abort.
-func TestStallGuardWriter_NormalWritesUnaffected(t *testing.T) {
-	var buf bytes.Buffer
-	aborted := false
-	g := newStallGuardWriter(&buf, func() { aborted = true }, time.Hour)
-
-	if _, err := g.Write([]byte("hello")); err != nil {
-		t.Fatalf("Write: %v", err)
-	}
-	if buf.String() != "hello" {
-		t.Errorf("buf = %q, want %q", buf.String(), "hello")
-	}
-	if aborted {
-		t.Error("abort must not be called for a normal write")
 	}
 }
