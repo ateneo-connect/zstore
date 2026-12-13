@@ -873,6 +873,27 @@ func TestUploadFile_RejectsEmptyFile(t *testing.T) {
 	}
 }
 
+// TestUploadFile_RejectsNonRegularInput checks that a pipe (standing in
+// for /dev/stdin) is rejected with a clear error before any upload work,
+// rather than being treated as an empty file (Stat().Size() is 0 for a
+// pipe too).
+func TestUploadFile_RejectsNonRegularInput(t *testing.T) {
+	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b")
+	ctx := context.Background()
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	err = fileService.UploadFile(ctx, "unittest/pipe.bin", r, testParams())
+	if !errors.Is(err, zerrors.ErrNotRegularFile) {
+		t.Fatalf("expected ErrNotRegularFile, got %v", err)
+	}
+}
+
 func TestUploadFile_AllBucketsFailingFails(t *testing.T) {
 	withUploadRetryBackoff(t, func(int) time.Duration { return 0 })
 	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")

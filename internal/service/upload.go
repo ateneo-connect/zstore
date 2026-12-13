@@ -93,6 +93,9 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 	if err != nil {
 		return fmt.Errorf("stat source file: %w", err)
 	}
+	if !stat.Mode().IsRegular() {
+		return zerrors.ErrNotRegularFile
+	}
 	size := stat.Size()
 	if size == 0 {
 		return zerrors.ErrEmptyFile

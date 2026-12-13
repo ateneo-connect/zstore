@@ -10,6 +10,7 @@ var (
 	ErrInvalidUser              = errors.New("invalid username or password")
 	ErrMissingRequiredFields    = errors.New("missing required fields")
 	ErrEmptyFile                = errors.New("cannot upload empty file")
+	ErrNotRegularFile           = errors.New("input must be a regular file")
 	ErrBlockChecksum            = errors.New("shard object: block checksum mismatch")
 	ErrBadShardHeader           = errors.New("shard object: bad header")
 	ErrStripeUnrecoverable      = errors.New("stripe unrecoverable: too few blocks available for reconstruction")
