@@ -64,13 +64,17 @@ func (p *RoundRobinPlacer) GetRepositoryForBucket(bucketName string) (objectstor
 }
 
 // ComputePlacement selects a bucket from buckets deterministically:
-// (seed + shard) % len(buckets), over buckets in exactly the order given.
-// It depends only on its arguments, never on this instance's registered
-// buckets - see the Placer.ComputePlacement doc comment. buckets must be
-// non-empty; see that comment's precondition.
+// (seed%n + shard%n) % n, over buckets in exactly the order given. Each
+// term is reduced mod n before adding, so the sum never wraps past
+// uint64's range the way seed+shard could for a seed near math.MaxUint64
+// - a wrap there would shift the whole mapping and could put two shards
+// of one object in the same bucket. It depends only on its arguments,
+// never on this instance's registered buckets - see the
+// Placer.ComputePlacement doc comment. buckets must be non-empty; see
+// that comment's precondition.
 func (p *RoundRobinPlacer) ComputePlacement(buckets []string, seed uint64, shard int) string {
 	n := uint64(len(buckets))
-	idx := (seed + uint64(shard)) % n
+	idx := (seed%n + uint64(shard)%n) % n
 	return buckets[idx]
 }
 

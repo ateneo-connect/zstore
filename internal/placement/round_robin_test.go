@@ -1,6 +1,9 @@
 package placement
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 func TestComputePlacement_Deterministic(t *testing.T) {
 	p := NewRoundRobinPlacer()
@@ -61,6 +64,29 @@ func TestComputePlacement_StableAcrossSeeds(t *testing.T) {
 				t.Errorf("seed %d: bucket %q got %d shards, want 2 (counts=%v)", seed, name, counts[name], counts)
 			}
 		}
+	}
+}
+
+// TestComputePlacement_NoWrapAtMaxUint64Seed covers §4.13: seed+shard can
+// wrap past uint64's range for a seed near math.MaxUint64, which would
+// shift the whole mapping and could put two shards of one object in the
+// same bucket. Reducing each term mod n before adding must avoid that: with
+// seed = math.MaxUint64 and n = 3, (seed + 1) alone would wrap to 0, so the
+// old (seed+shard)%n formula put shards 0 and 1 in the same bucket.
+func TestComputePlacement_NoWrapAtMaxUint64Seed(t *testing.T) {
+	p := NewRoundRobinPlacer()
+	buckets := []string{"a", "b", "c"}
+	seed := uint64(math.MaxUint64)
+
+	b0 := p.ComputePlacement(buckets, seed, 0)
+	b1 := p.ComputePlacement(buckets, seed, 1)
+	b2 := p.ComputePlacement(buckets, seed, 2)
+
+	if b0 == b1 {
+		t.Errorf("shards 0 and 1 both mapped to %q at seed=MaxUint64, n=3 - the wraparound bug", b0)
+	}
+	if b0 == b2 || b1 == b2 {
+		t.Errorf("expected 3 distinct buckets for shards 0,1,2 at seed=MaxUint64, n=3; got %q, %q, %q", b0, b1, b2)
 	}
 }
 
