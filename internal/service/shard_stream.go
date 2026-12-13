@@ -148,12 +148,16 @@ func (s *formattedShardSource) open(off, n int64) (io.ReadCloser, error) {
 // here; after maxChecksumMisses of them, though, this shard is retired
 // for the rest of the download the same way a stream failure would be,
 // rather than reporting one checksum-miss note per bad block forever.
+// Once s.ctx is cancelled, the retry is skipped too - every source would
+// fail the same way, so retrying is just a slower way to report the same
+// cancellation (see DownloadFile, which reports ctx.Err() directly in
+// that case rather than an opaque stripe failure).
 func (s *formattedShardSource) ReadBlock(idx uint64, buf []byte) error {
 	if s.retiredErr != nil {
 		return s.retiredErr
 	}
 	err := s.reader.ReadBlock(idx, buf)
-	if err != nil && !errors.Is(err, zerrors.ErrBlockChecksum) {
+	if err != nil && !errors.Is(err, zerrors.ErrBlockChecksum) && s.ctx.Err() == nil {
 		log.Warnf("stripe %d: shard read failed, retrying once: bucket=%q key=%q: %v", idx, s.bucketName, s.key, err)
 		s.reader.Close()
 		s.newReader()

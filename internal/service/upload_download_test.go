@@ -637,6 +637,12 @@ func TestUploadFile_CancelledContext(t *testing.T) {
 	}
 }
 
+// TestDownloadFile_CancelledContext checks that a cancelled caller
+// context is reported as context.Canceled itself, not as an opaque
+// ErrStripeUnrecoverable naming every bucket as if each one had actually
+// failed on its own (see §4.11 / item 6: DownloadFile checks ctx.Err()
+// after Decode fails, and formattedShardSource stops retrying once
+// cancelled).
 func TestDownloadFile_CancelledContext(t *testing.T) {
 	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
@@ -660,6 +666,12 @@ func TestDownloadFile_CancelledContext(t *testing.T) {
 	case err := <-done:
 		if err == nil {
 			t.Fatal("expected an error downloading with an already-cancelled context")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("expected the error to wrap context.Canceled, got: %v", err)
+		}
+		if errors.Is(err, zerrors.ErrStripeUnrecoverable) {
+			t.Errorf("expected context.Canceled, not ErrStripeUnrecoverable, got: %v", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("DownloadFile did not return promptly for a cancelled context")
@@ -700,6 +712,39 @@ func TestFailureNotes_CapsPerBucket(t *testing.T) {
 	}
 	if !suppressed {
 		t.Error("expected a suppressed-count summary line naming bucket-a")
+	}
+}
+
+// TestDownloadFile_CancelledContext_ShardSourcesDoNotRetry checks that a
+// cancelled caller context stops formattedShardSource's one-retry-per-read
+// logic (see shard_stream.go's ReadBlock), instead of every shard
+// retrying a doomed read against a context that is already done.
+func TestDownloadFile_CancelledContext_ShardSourcesDoNotRetry(t *testing.T) {
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
+	ctx := context.Background()
+	p := testParams()
+
+	key := "unittest/download-cancel-no-retry.bin"
+	src := tempFileWithData(t, makeTestData(500))
+	if err := fileService.UploadFile(ctx, key, src, p); err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	var out bytes.Buffer
+	if err := fileService.DownloadFile(cancelledCtx, key, &out); err == nil {
+		t.Fatal("expected an error downloading with an already-cancelled context")
+	}
+
+	total := p.DataShards + p.ParityShards
+	openCalls := 0
+	for _, store := range stores {
+		openCalls += store.OpenReaderCalls()
+	}
+	if openCalls > total {
+		t.Errorf("OpenReader was called %d times across all buckets for a %d-shard object, want at most %d (no retries after cancellation)", openCalls, total, total)
 	}
 }
 

@@ -64,6 +64,14 @@ func (s *FileService) DownloadFile(ctx context.Context, key string, dest io.Writ
 
 	h := sha256.New()
 	if err := dec.Decode(srcs, io.MultiWriter(dest, h), meta.OriginalSize); err != nil {
+		// A cancelled caller looks exactly like every shard failing at
+		// once (see formattedShardSource.ReadBlock, which stops retrying
+		// once cancelled) - report the cancellation itself, not an
+		// opaque "unrecoverable" wrapping a list of buckets that were
+		// never really at fault.
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		return wrapObjectError(err, append(unavailable, notes.list()...))
 	}
 
