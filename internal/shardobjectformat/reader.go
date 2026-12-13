@@ -29,8 +29,7 @@ type Reader struct {
 	headerChecked bool
 	headerBuf     [HeaderSize]byte
 
-	stream     io.ReadCloser
-	streamNext uint64
+	stream io.ReadCloser
 
 	haveLast bool
 	lastIdx  uint64
@@ -125,7 +124,6 @@ func (r *Reader) readSequential(idx uint64, buf []byte) error {
 		r.closeStream()
 		return err
 	}
-	r.streamNext = idx + 1
 	return err
 }
 
@@ -150,7 +148,6 @@ func (r *Reader) openSequentialStream(fromIdx uint64) error {
 			return err
 		}
 		r.stream = rc
-		r.streamNext = fromIdx
 		return nil
 	}
 
@@ -163,7 +160,6 @@ func (r *Reader) openSequentialStream(fromIdx uint64) error {
 		return fmt.Errorf("shardobjectformat: shard %d: open: %w", r.want.ShardIndex, err)
 	}
 	r.stream = rc
-	r.streamNext = fromIdx
 	return nil
 }
 

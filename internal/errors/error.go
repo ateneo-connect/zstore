@@ -1,9 +1,6 @@
 package errors
 
-import (
-	"errors"
-	"fmt"
-)
+import "errors"
 
 var (
 	ErrEmptyFile                = errors.New("cannot upload empty file")
@@ -25,12 +22,3 @@ var (
 
 Common regions: us-east-1, us-west-2, eu-west-1, ap-southeast-1`)
 )
-
-// FetchingResourceError generates a formatted error for failed fetching of any resource by its type.
-func FetchingResourceError(resource string) error {
-	return fmt.Errorf("failed to fetch %s by id", resource)
-}
-
-func ConfigNotSetError(config string) error {
-	return fmt.Errorf("The %s environment variable must be set", config)
-}

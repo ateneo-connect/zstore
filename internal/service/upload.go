@@ -211,8 +211,8 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 	// computed exactly once, concurrently with the first (and any later)
 	// attempt, rather than redone per attempt - though the file itself is
 	// still read in full by this goroutine and separately by the encoder
-	// on every attempt (see question 8 in the review: a TeeReader on the
-	// first attempt could halve local I/O; not done here). hashCtx bounds
+	// on every attempt (a TeeReader on the first attempt could halve
+	// local I/O; not done here). hashCtx bounds
 	// how long this goroutine keeps reading: cancelling it stops the copy
 	// within one chunk (see ctxReader) instead of letting it read the
 	// rest of the file in the background after the upload has already
@@ -396,11 +396,11 @@ func (s *FileService) resolveStrategy(name string) (placement.Placer, error) {
 }
 
 // shardBucket resolves the bucket name for one shard of meta, using meta's
-// own recorded strategy and bucket list - never the live Placer's
-// currently registered buckets or configured strategy. meta is a snapshot
-// taken at upload time: downloads and deletes must resolve the same
-// bucket for the same shard today, yesterday, or next year, regardless of
-// configuration changes since upload.
+// own recorded strategy and bucket list - never the BucketRegistry's
+// currently registered buckets or the currently configured strategy. meta
+// is a snapshot taken at upload time: downloads and deletes must resolve
+// the same bucket for the same shard today, yesterday, or next year,
+// regardless of configuration changes since upload.
 func (s *FileService) shardBucket(meta domain.ObjectMetadata, seed uint64, shard int) (string, error) {
 	strat, err := s.resolveStrategy(meta.PlacementStrategy)
 	if err != nil {
@@ -719,7 +719,7 @@ func (s *FileService) deletePreviousShards(ctx context.Context, meta domain.Obje
 
 // resolveShardRepo resolves the repository for one shard purely from meta
 // (shardBucket: meta's own recorded strategy and bucket list), then looks
-// that bucket name up in the live Placer registry. It never asks the live
+// that bucket name up in the live BucketRegistry. It never asks the live
 // Placer to compute placement itself: that would derive placement from
 // whatever strategy and buckets happen to be configured right now, which
 // silently changes if the configuration has changed since upload (see

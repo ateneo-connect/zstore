@@ -13,8 +13,6 @@ import (
 	"github.com/zzenonn/zstore/internal/repository/migrate"
 )
 
-
-
 type Migration interface {
 	Up(ctx context.Context, client *dynamodb.Client) error
 	Down(ctx context.Context, client *dynamodb.Client) error

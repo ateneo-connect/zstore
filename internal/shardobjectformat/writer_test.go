@@ -113,7 +113,11 @@ func (c *closeTrackingWriter) Close() error {
 	return nil
 }
 
-func TestWriterCloseClosesUnderlyingCloser(t *testing.T) {
+// TestWriterCloseDoesNotCloseUnderlyingWriter covers the item 5 cleanup:
+// the caller owns the underlying writer (upload closes its shard pipes
+// itself via closePipes) and must be the one to close it, even when it
+// happens to implement io.Closer.
+func TestWriterCloseDoesNotCloseUnderlyingWriter(t *testing.T) {
 	cw := &closeTrackingWriter{}
 	w, err := NewWriter(cw, testHeader(4, 0, testObjectLength))
 	if err != nil {
@@ -122,8 +126,8 @@ func TestWriterCloseClosesUnderlyingCloser(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if !cw.closed {
-		t.Fatal("Close did not close the underlying io.Closer")
+	if cw.closed {
+		t.Fatal("Close closed the underlying io.Closer, want it left to the caller")
 	}
 }
 

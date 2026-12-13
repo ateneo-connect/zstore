@@ -953,8 +953,8 @@ func TestUploadFile_RetryBackoffStopsEarlyOnCancel(t *testing.T) {
 // FileService built the same way. This lets a test upload with one set of
 // registered buckets and then download/delete with a different set, while
 // still reading the same stored metadata item: placement must be derived
-// from meta.Buckets, not from whatever the live Placer happens to have
-// registered right now.
+// from meta.Buckets, not from whatever the live BucketRegistry happens
+// to have registered right now.
 func newFileServiceWithStores(t *testing.T, metadataRepo MetadataRepository, stores map[string]*memstore.Store) *FileService {
 	t.Helper()
 	registry := placement.NewBucketRegistry()

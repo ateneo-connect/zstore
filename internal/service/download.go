@@ -108,7 +108,7 @@ func (s *FileService) DownloadFile(ctx context.Context, key string, dest io.Writ
 // failureNotes collects human-readable notes about this download's shard
 // resolution or read failures, so a download that ultimately can't be
 // rebuilt can name every bucket involved - not just the ones missing from
-// the Placer registry, but also ones that failed to read despite being
+// the BucketRegistry, but also ones that failed to read despite being
 // registered (see notingShardSource). Safe for concurrent use. Each
 // bucket contributes at most maxNotesPerBucket notes; list appends a
 // summary line for any bucket that exceeded that.
@@ -185,13 +185,13 @@ func (m missingShardSource) ReadBlock(_ uint64, _ []byte) error { return m.err }
 // buildShardSources opens (lazily - no I/O happens here) the
 // data_shards+parity_shards block sources for meta's object, resolving
 // each shard's bucket from meta alone (see resolveShardRepo - never the
-// live Placer registry's current bucket list or configured strategy). A
-// shard whose bucket is no longer registered gets a missingShardSource
-// instead of failing the whole download; its bucket name and reason are
-// noted in the returned unavailable list. A real source is wrapped so a
-// later read failure is noted in the returned *failureNotes - the caller
-// should combine both lists if the download ultimately can't be rebuilt
-// (see wrapObjectError).
+// BucketRegistry's current bucket list or the currently configured
+// strategy). A shard whose bucket is no longer registered gets a
+// missingShardSource instead of failing the whole download; its bucket
+// name and reason are noted in the returned unavailable list. A real
+// source is wrapped so a later read failure is noted in the returned
+// *failureNotes - the caller should combine both lists if the download
+// ultimately can't be rebuilt (see wrapObjectError).
 func (s *FileService) buildShardSources(ctx context.Context, meta domain.ObjectMetadata, seed uint64, total int) ([]striping.BlockSource, []string, *failureNotes) {
 	srcs := make([]striping.BlockSource, total)
 	notes := &failureNotes{}

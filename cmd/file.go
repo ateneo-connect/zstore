@@ -129,7 +129,7 @@ func applyMemoryLimit(memoryLimit string) error {
 	if memoryLimit == "" {
 		return nil
 	}
-	limitBytes, err := config.ParseMemoryLimit(memoryLimit)
+	limitBytes, err := config.ParseSize(memoryLimit)
 	if err != nil {
 		return err
 	}

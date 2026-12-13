@@ -52,10 +52,9 @@ func (wr *Writer) WriteBlock(idx uint64, block []byte) error {
 	return nil
 }
 
-// Close closes the underlying writer if it implements io.Closer.
+// Close is a no-op: the caller owns the underlying writer (upload closes
+// its shard pipes itself via closePipes) and is responsible for closing
+// it.
 func (wr *Writer) Close() error {
-	if c, ok := wr.w.(io.Closer); ok {
-		return c.Close()
-	}
 	return nil
 }
