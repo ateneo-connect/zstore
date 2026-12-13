@@ -209,37 +209,39 @@ var uploadRawCmd = &cobra.Command{
 	},
 }
 
-// downloadToFile downloads key to outputPath: it writes to
-// "<outputPath>.partial" and renames it to outputPath only after
-// DownloadFile's SHA-256 check passes. On any failure the partial file is
-// removed, so a failed download never leaves one behind. outputPath (or,
-// if it does not exist yet, the partial file actually created) must be a
-// regular file; anything else - a pipe, a character device such as
-// /dev/stdout, a symlink to one - fails clearly before anything is
-// written.
+// downloadToFile downloads key to outputPath: it writes to a fresh
+// temporary file next to outputPath (named "<base>.<random>.partial" via
+// os.CreateTemp, so two concurrent downloads to the same outputPath never
+// collide or clobber each other's partial file), fsyncs it, and renames
+// it to outputPath only after DownloadFile's SHA-256 check passes. On any
+// failure, including a sync or close error, the partial file is removed,
+// so a failed download never leaves one behind - except if the process is
+// killed outright, which no rename-on-success scheme can prevent.
+// outputPath, if it already exists, must be a regular file; anything else
+// - a pipe, a character device such as /dev/stdout, a symlink to one -
+// fails clearly before anything is written.
 func downloadToFile(ctx context.Context, key, outputPath string) error {
 	if info, err := os.Stat(outputPath); err == nil && !info.Mode().IsRegular() {
 		return fmt.Errorf("output must be a regular file")
 	}
 
-	partialPath := outputPath + ".partial"
-	outFile, err := os.Create(partialPath)
+	dir := filepath.Dir(outputPath)
+	base := filepath.Base(outputPath)
+	outFile, err := os.CreateTemp(dir, base+".*.partial")
 	if err != nil {
-		return fmt.Errorf("create %s: %w", partialPath, err)
+		return fmt.Errorf("create partial file next to %s: %w", outputPath, err)
 	}
-	if info, statErr := outFile.Stat(); statErr != nil || !info.Mode().IsRegular() {
-		outFile.Close()
-		os.Remove(partialPath)
-		if statErr != nil {
-			return fmt.Errorf("stat %s: %w", partialPath, statErr)
-		}
-		return fmt.Errorf("output must be a regular file")
-	}
+	partialPath := outFile.Name()
 
 	if err := fileService.DownloadFile(ctx, key, outFile); err != nil {
 		outFile.Close()
 		os.Remove(partialPath)
 		return err
+	}
+	if err := outFile.Sync(); err != nil {
+		outFile.Close()
+		os.Remove(partialPath)
+		return fmt.Errorf("sync %s: %w", partialPath, err)
 	}
 	if err := outFile.Close(); err != nil {
 		os.Remove(partialPath)
