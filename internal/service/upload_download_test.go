@@ -32,7 +32,7 @@ import (
 // failures (SetFailing, FailKey) or inspect which keys exist.
 func newTestFileService(t *testing.T, bucketNames ...string) (*FileService, map[string]*memstore.Store) {
 	t.Helper()
-	placer := placement.NewRoundRobinPlacer()
+	registry := placement.NewBucketRegistry()
 	stores := make(map[string]*memstore.Store, len(bucketNames))
 	for i, name := range bucketNames {
 		storageType := "s3"
@@ -41,11 +41,11 @@ func newTestFileService(t *testing.T, bucketNames ...string) (*FileService, map[
 		}
 		store := memstore.New(name, storageType)
 		stores[name] = store
-		if err := placer.RegisterBucket(name, store); err != nil {
+		if err := registry.RegisterBucket(name, store); err != nil {
 			t.Fatalf("register bucket %s: %v", name, err)
 		}
 	}
-	return NewFileService(placer, newMemMetadataRepo(), placement.RoundRobinStrategy), stores
+	return NewFileService(registry, newMemMetadataRepo(), placement.RoundRobinStrategy), stores
 }
 
 func tempFileWithData(t *testing.T, data []byte) *os.File {
@@ -384,12 +384,16 @@ func TestUploadFile_FailingBucketFailsAndCleansUp(t *testing.T) {
 
 // accessDeniedUploadRepo wraps a *memstore.Store but always fails
 // Upload with a non-retryable S3 error code, for the item 12 test
-// below.
+// below. It drains r first, like a real backend consuming the request
+// body before responding with an error, so the shard's pipe writer
+// (still writing its header/blocks) never sees a premature closed-pipe
+// error race ahead of this one.
 type accessDeniedUploadRepo struct {
 	*memstore.Store
 }
 
-func (r *accessDeniedUploadRepo) Upload(ctx context.Context, key string, _ io.Reader, quiet bool) (string, error) {
+func (r *accessDeniedUploadRepo) Upload(ctx context.Context, key string, rd io.Reader, quiet bool) (string, error) {
+	io.Copy(io.Discard, rd)
 	return "", &smithy.GenericAPIError{Code: "AccessDenied", Message: "simulated access denied"}
 }
 
@@ -404,22 +408,22 @@ func TestUploadFile_NonRetryableErrorFailsAfterOneAttempt(t *testing.T) {
 	// waited through even one backoff to retry.
 	withUploadRetryBackoff(t, func(int) time.Duration { return 10 * time.Second })
 
-	placer := placement.NewRoundRobinPlacer()
+	registry := placement.NewBucketRegistry()
 	stores := map[string]*memstore.Store{
 		"bucket-a": memstore.New("bucket-a", "s3"),
 		"bucket-c": memstore.New("bucket-c", "s3"),
 	}
 	deniedStore := memstore.New("bucket-b", "s3")
-	if err := placer.RegisterBucket("bucket-a", stores["bucket-a"]); err != nil {
+	if err := registry.RegisterBucket("bucket-a", stores["bucket-a"]); err != nil {
 		t.Fatalf("register bucket-a: %v", err)
 	}
-	if err := placer.RegisterBucket("bucket-b", &accessDeniedUploadRepo{Store: deniedStore}); err != nil {
+	if err := registry.RegisterBucket("bucket-b", &accessDeniedUploadRepo{Store: deniedStore}); err != nil {
 		t.Fatalf("register bucket-b: %v", err)
 	}
-	if err := placer.RegisterBucket("bucket-c", stores["bucket-c"]); err != nil {
+	if err := registry.RegisterBucket("bucket-c", stores["bucket-c"]); err != nil {
 		t.Fatalf("register bucket-c: %v", err)
 	}
-	fileService := NewFileService(placer, newMemMetadataRepo(), placement.RoundRobinStrategy)
+	fileService := NewFileService(registry, newMemMetadataRepo(), placement.RoundRobinStrategy)
 	ctx := context.Background()
 
 	src := tempFileWithData(t, makeTestData(700))
@@ -524,17 +528,17 @@ func (r *countingUploadRepo) BytesRead() int64 {
 func TestUploadFile_EncodeStopsEarlyOnShardFailure(t *testing.T) {
 	withUploadRetryBackoff(t, func(int) time.Duration { return 0 })
 
-	placer := placement.NewRoundRobinPlacer()
+	registry := placement.NewBucketRegistry()
 	healthy := &countingUploadRepo{Store: memstore.New("bucket-a", "s3")}
 	failing := memstore.New("bucket-b", "s3")
 	failing.SetFailing(true)
-	if err := placer.RegisterBucket("bucket-a", healthy); err != nil {
+	if err := registry.RegisterBucket("bucket-a", healthy); err != nil {
 		t.Fatalf("register bucket-a: %v", err)
 	}
-	if err := placer.RegisterBucket("bucket-b", failing); err != nil {
+	if err := registry.RegisterBucket("bucket-b", failing); err != nil {
 		t.Fatalf("register bucket-b: %v", err)
 	}
-	fileService := NewFileService(placer, newMemMetadataRepo(), placement.RoundRobinStrategy)
+	fileService := NewFileService(registry, newMemMetadataRepo(), placement.RoundRobinStrategy)
 
 	p := UploadParams{DataShards: 1, ParityShards: 1, BlockSize: 16}
 	// Many stripes: if Encode did not stop early, the healthy shard would
@@ -607,67 +611,6 @@ func TestUploadFile_HashGoroutineStopsAndIsWaitedOn(t *testing.T) {
 	}
 }
 
-// fixedBucketPlacer always computes placement as the first bucket,
-// regardless of seed or shard - a deliberately "wrong" strategy, unlike
-// whatever its FileService is actually configured to report as its
-// strategyName. Bucket registry methods (RegisterBucket,
-// GetRepositoryForBucket, ListBuckets) are promoted from the embedded
-// Placer unchanged.
-type fixedBucketPlacer struct {
-	placement.Placer
-}
-
-func (fixedBucketPlacer) ComputePlacement(buckets []string, _ uint64, _ int) string {
-	return buckets[0]
-}
-
-// TestUploadFile_PlacementUsesStrategyNameNotPlacersOwnLogic covers
-// §2.12 / item 8e: a new upload's placement must come from
-// resolveStrategy(s.strategyName) - the registry-built strategy the
-// stored name actually names - never from whatever the configured
-// placer's own ComputePlacement happens to do. Here the configured
-// placer's ComputePlacement is deliberately wrong (always the first
-// bucket); if upload used it directly, every shard would land in one
-// bucket despite the object recording "round_robin".
-func TestUploadFile_PlacementUsesStrategyNameNotPlacersOwnLogic(t *testing.T) {
-	inner := placement.NewRoundRobinPlacer()
-	for _, name := range []string{"bucket-a", "bucket-b", "bucket-c"} {
-		if err := inner.RegisterBucket(name, memstore.New(name, "s3")); err != nil {
-			t.Fatalf("register %s: %v", name, err)
-		}
-	}
-	fakePlacer := fixedBucketPlacer{Placer: inner}
-	fileService := NewFileService(fakePlacer, newMemMetadataRepo(), placement.RoundRobinStrategy)
-
-	ctx := context.Background()
-	key := "unittest/strategy-mismatch.bin"
-	if err := fileService.UploadFile(ctx, key, tempFileWithData(t, makeTestData(900)), testParams()); err != nil {
-		t.Fatalf("UploadFile: %v", err)
-	}
-	meta, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))
-	if err != nil {
-		t.Fatalf("GetMetadata: %v", err)
-	}
-
-	seed := placement.SeedFromUploadID(meta.UploadID)
-	buckets := map[string]bool{}
-	for shard := 0; shard < meta.DataShards+meta.ParityShards; shard++ {
-		b, err := fileService.shardBucket(meta, seed, shard)
-		if err != nil {
-			t.Fatalf("shardBucket: %v", err)
-		}
-		buckets[b] = true
-	}
-	if len(buckets) < 2 {
-		t.Errorf("expected shards spread across multiple buckets per the recorded round_robin strategy, got only %v (the placer's own, mismatched ComputePlacement logic was used instead)", buckets)
-	}
-
-	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out, nil); err != nil {
-		t.Fatalf("DownloadFile: %v", err)
-	}
-}
-
 // lenientRepo wraps a *memstore.Store with an Upload that always reports
 // success, even when reading its input errored or was cut short partway
 // - standing in for a hypothetical backend that doesn't propagate a read
@@ -687,19 +630,19 @@ func (r *lenientRepo) Upload(_ context.Context, key string, rd io.Reader, _ bool
 func TestUploadFile_LenientShardCannotMaskAnotherShardsFailure(t *testing.T) {
 	withUploadRetryBackoff(t, func(int) time.Duration { return 0 })
 
-	placer := placement.NewRoundRobinPlacer()
-	if err := placer.RegisterBucket("bucket-a", memstore.New("bucket-a", "s3")); err != nil {
+	registry := placement.NewBucketRegistry()
+	if err := registry.RegisterBucket("bucket-a", memstore.New("bucket-a", "s3")); err != nil {
 		t.Fatalf("register bucket-a: %v", err)
 	}
 	failing := memstore.New("bucket-b", "s3")
 	failing.SetFailing(true)
-	if err := placer.RegisterBucket("bucket-b", failing); err != nil {
+	if err := registry.RegisterBucket("bucket-b", failing); err != nil {
 		t.Fatalf("register bucket-b: %v", err)
 	}
-	if err := placer.RegisterBucket("bucket-c", &lenientRepo{Store: memstore.New("bucket-c", "gcs")}); err != nil {
+	if err := registry.RegisterBucket("bucket-c", &lenientRepo{Store: memstore.New("bucket-c", "gcs")}); err != nil {
 		t.Fatalf("register bucket-c: %v", err)
 	}
-	fileService := NewFileService(placer, newMemMetadataRepo(), placement.RoundRobinStrategy)
+	fileService := NewFileService(registry, newMemMetadataRepo(), placement.RoundRobinStrategy)
 
 	ctx := context.Background()
 	key := "unittest/lenient-shard.bin"
@@ -824,12 +767,12 @@ func (r *stuckUploadRepo) Upload(ctx context.Context, key string, _ io.Reader, q
 // writeStallTimeout, as an ordinary (transient) error - not hang
 // forever.
 func TestUpload_ShardWriteStallFailsAttemptAsTransientError(t *testing.T) {
-	placer := placement.NewRoundRobinPlacer()
+	registry := placement.NewBucketRegistry()
 	store := memstore.New("bucket-a", "s3")
-	if err := placer.RegisterBucket("bucket-a", &stuckUploadRepo{Store: store}); err != nil {
+	if err := registry.RegisterBucket("bucket-a", &stuckUploadRepo{Store: store}); err != nil {
 		t.Fatalf("register bucket: %v", err)
 	}
-	fileService := NewFileService(placer, newMemMetadataRepo(), placement.RoundRobinStrategy)
+	fileService := NewFileService(registry, newMemMetadataRepo(), placement.RoundRobinStrategy)
 
 	data := makeTestData(200)
 	src := tempFileWithData(t, data)
@@ -911,13 +854,13 @@ func TestUploadFile_RetryBackoffStopsEarlyOnCancel(t *testing.T) {
 // registered right now.
 func newFileServiceWithStores(t *testing.T, metadataRepo MetadataRepository, stores map[string]*memstore.Store) *FileService {
 	t.Helper()
-	placer := placement.NewRoundRobinPlacer()
+	registry := placement.NewBucketRegistry()
 	for name, store := range stores {
-		if err := placer.RegisterBucket(name, store); err != nil {
+		if err := registry.RegisterBucket(name, store); err != nil {
 			t.Fatalf("register bucket %s: %v", name, err)
 		}
 	}
-	return NewFileService(placer, metadataRepo, placement.RoundRobinStrategy)
+	return NewFileService(registry, metadataRepo, placement.RoundRobinStrategy)
 }
 
 // TestVersion2Placement_BucketAddedAfterUpload uploads with buckets [a b c]
@@ -1767,14 +1710,14 @@ func TestUploadDownload_StrategyStoredAndMismatchRejected(t *testing.T) {
 // stored on the object), never s.strategyName (which UploadFile uses
 // only when writing new metadata), so the download must still succeed.
 func TestUploadDownload_DownloadIgnoresConfiguredStrategy(t *testing.T) {
-	placer := placement.NewRoundRobinPlacer()
+	registry := placement.NewBucketRegistry()
 	for _, name := range []string{"bucket-a", "bucket-b", "bucket-c"} {
-		if err := placer.RegisterBucket(name, memstore.New(name, "s3")); err != nil {
+		if err := registry.RegisterBucket(name, memstore.New(name, "s3")); err != nil {
 			t.Fatalf("register bucket %s: %v", name, err)
 		}
 	}
 	metadataRepo := newMemMetadataRepo()
-	uploadSvc := NewFileService(placer, metadataRepo, placement.RoundRobinStrategy)
+	uploadSvc := NewFileService(registry, metadataRepo, placement.RoundRobinStrategy)
 
 	ctx := context.Background()
 	data := makeTestData(900)
@@ -1791,7 +1734,7 @@ func TestUploadDownload_DownloadIgnoresConfiguredStrategy(t *testing.T) {
 		t.Fatalf("expected stored strategy %q, got %q", placement.RoundRobinStrategy, meta.PlacementStrategy)
 	}
 
-	downloadSvc := NewFileService(placer, metadataRepo, "not-the-stored-strategy")
+	downloadSvc := NewFileService(registry, metadataRepo, "not-the-stored-strategy")
 	var out bytes.Buffer
 	if err := downloadSvc.DownloadFile(ctx, key, &out, nil); err != nil {
 		t.Fatalf("DownloadFile with a differently-configured (even invalid) strategy name: %v", err)
