@@ -16,13 +16,23 @@ type GCSObjectRepository struct {
 	bucketName string
 }
 
+// gcsWriter is the part of *storage.Writer that uploadViaWriter needs. The
+// GCS SDK may report Write success for data it has not actually sent yet
+// (anything within one ChunkSize of the end): the real result of the
+// upload only arrives from Close.
+type gcsWriter interface {
+	io.Writer
+	Close() error
+}
+
 // Upload uploads an object to GCS
 func (r *GCSObjectRepository) Upload(ctx context.Context, key string, reader io.Reader, quiet bool) (string, error) {
 	bucket := r.client.Bucket(r.bucketName)
 	obj := bucket.Object(key)
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	writer := obj.NewWriter(ctx)
-	defer writer.Close()
 
 	// Determine size for progress bar
 	seeker, ok := reader.(io.Seeker)
@@ -44,12 +54,26 @@ func (r *GCSObjectRepository) Upload(ctx context.Context, key string, reader io.
 		proxyReader = &pbReader
 	}
 
-	_, err := io.Copy(writer, proxyReader)
-	if err != nil {
-		return "", fmt.Errorf("failed to upload to GCS: %w", err)
+	if err := uploadViaWriter(writer, proxyReader, cancel); err != nil {
+		return "", err
 	}
 
 	return fmt.Sprintf("%s/%s", r.bucketName, key), nil
+}
+
+// uploadViaWriter copies reader into writer and finalizes the upload,
+// returning writer.Close's error - the SDK's real result for the write -
+// instead of discarding it. On a copy error it cancels rather than closing,
+// so no partial object is committed.
+func uploadViaWriter(writer gcsWriter, reader io.Reader, cancel context.CancelFunc) error {
+	if _, err := io.Copy(writer, reader); err != nil {
+		cancel()
+		return fmt.Errorf("failed to upload to GCS: %w", err)
+	}
+	if err := writer.Close(); err != nil {
+		return fmt.Errorf("finalize GCS upload: %w", err)
+	}
+	return nil
 }
 
 // progressReader wraps a ReadCloser with a progress bar
