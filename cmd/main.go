@@ -32,6 +32,7 @@ const (
 
 var (
 	cfg            *config.Config
+	placer         placement.Placer
 	fileService    *service.FileService
 	rawFileService *service.RawFileService
 	configPath     string
@@ -72,11 +73,24 @@ var debugCmd = &cobra.Command{
 		fmt.Printf("  DynamoDB Region: %s\n", cfg.DynamoDBRegion)
 		fmt.Printf("  Placement Strategy: %s\n", cfg.PlacementStrategy)
 		fmt.Printf("\nBuckets:\n")
+
+		factory := objectstore.NewObjectRepositoryFactory(cfg.AwsConfig, cfg.GcsClient)
+		available := 0
 		for key, bucket := range cfg.Buckets {
 			fmt.Printf("  %s:\n", key)
 			fmt.Printf("    Name: %s\n", bucket.BucketName)
 			fmt.Printf("    Platform: %s\n", bucket.Platform)
 			fmt.Printf("    Region: %s\n", bucket.Region)
+			if _, err := createRepository(factory, key, bucket); err != nil {
+				fmt.Printf("    Status: FAILED: %v\n", err)
+				continue
+			}
+			fmt.Printf("    Status: ok\n")
+			available++
+		}
+		fmt.Printf("\n%d of %d configured bucket(s) available.\n", available, len(cfg.Buckets))
+		if available == 0 {
+			fmt.Printf("%v\n", zerrors.ErrNoBucketsConfigured)
 		}
 	},
 }
@@ -132,13 +146,14 @@ func initConfig() {
 	if err != nil {
 		log.Fatalf("Failed to connect to the database: %v", err)
 	}
-	placer, err := initRepositories(cfg.PlacementStrategy, cfg.AwsConfig, cfg.GcsClient, cfg.Buckets)
+	placer, err = initRepositories(cfg.PlacementStrategy, cfg.AwsConfig, cfg.GcsClient, cfg.Buckets)
 	if err != nil {
 		log.Fatalf("Error configuring placement strategy: %v", err)
 	}
-	if len(placer.ListBuckets()) == 0 {
-		log.Fatalf("%v", zerrors.ErrNoBucketsConfigured)
-	}
+	// Zero registered buckets is not fatal here: init, down and debug must
+	// still work with a broken bucket config. upload, download, delete and
+	// list check this themselves (see requireBuckets) before using
+	// fileService, which needs at least one working bucket.
 	metadataRepository := db.NewMetadataRepository(dynamoDb.Client, cfg.DynamoDBTable)
 
 	// Create repository factory for raw file service
@@ -162,18 +177,20 @@ func initRepositories(strategyName string, awsConfig aws.Config, gcsClient *stor
 
 	// Register each configured bucket with the placer
 	for bucketKey, bucketConfig := range buckets {
-		repo := createRepository(factory, bucketKey, bucketConfig)
-		if repo != nil {
-			// Add repository to placement system
-			placer.RegisterBucket(bucketKey, repo)
+		repo, err := createRepository(factory, bucketKey, bucketConfig)
+		if err != nil {
+			// Log a warning but continue with other buckets.
+			log.Warnf("Failed to create repository for bucket %s: %v", bucketKey, err)
+			continue
 		}
+		placer.RegisterBucket(bucketKey, repo)
 	}
 
 	return placer, nil
 }
 
 // createRepository creates a single repository from bucket configuration.
-func createRepository(factory *objectstore.ObjectRepositoryFactory, bucketKey string, bucketConfig config.BucketConfig) objectstore.ObjectRepository {
+func createRepository(factory *objectstore.ObjectRepositoryFactory, bucketKey string, bucketConfig config.BucketConfig) (objectstore.ObjectRepository, error) {
 	// Convert config format to factory format
 	repoConfig := objectstore.BucketConfig{
 		Name:   bucketConfig.BucketName,
@@ -184,16 +201,25 @@ func createRepository(factory *objectstore.ObjectRepositoryFactory, bucketKey st
 	// Use factory to create appropriate repository (S3 or GCS)
 	repo, err := factory.CreateRepository(repoConfig)
 	if err != nil {
-		// Log warning but continue with other buckets
-		log.Warnf("Failed to create repository for bucket %s: %v", bucketKey, err)
-		return nil
+		return nil, err
 	}
 
 	if s3repo, ok := repo.(*objectstore.S3ObjectRepository); ok {
 		s3repo.SetUploadTuning(defaultUploadPartSize, defaultUploadConcurrency)
 	}
 
-	return repo
+	return repo, nil
+}
+
+// requireBuckets exits with a clear error if no bucket is currently
+// usable, for the commands (upload, download, delete, list) that need
+// fileService to actually place or find shards. init, down and debug do
+// not call this and work regardless.
+func requireBuckets() {
+	if placer == nil || len(placer.ListBuckets()) == 0 {
+		fmt.Printf("Error: %v\n", zerrors.ErrNoBucketsConfigured)
+		os.Exit(1)
+	}
 }
 
 func init() {

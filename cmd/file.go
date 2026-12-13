@@ -84,6 +84,7 @@ var uploadCmd = &cobra.Command{
 	Short: "Upload a file with erasure coding (destination optional - uses filename if not specified)",
 	Args:  cobra.RangeArgs(1, 2),
 	Run: func(cmd *cobra.Command, args []string) {
+		requireBuckets()
 		filePath := args[0]
 
 		// Auto-detect destination if not provided or if destination ends with /
@@ -256,6 +257,7 @@ var downloadCmd = &cobra.Command{
 	Short: "Download a file with erasure coding reconstruction",
 	Args:  cobra.ExactArgs(2),
 	Run: func(cmd *cobra.Command, args []string) {
+		requireBuckets()
 		zsURL, outputPath := args[0], args[1]
 
 		// Parse zs:// URL to extract key
@@ -364,6 +366,7 @@ var deleteCmd = &cobra.Command{
 	Short: "Delete a file from cloud storage",
 	Args:  cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
+		requireBuckets()
 		zsURL := args[0]
 
 		// Parse zs:// URL to extract key
@@ -433,6 +436,7 @@ var listCmd = &cobra.Command{
 	Short: "List files in cloud storage",
 	Args:  cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
+		requireBuckets()
 		zsURL := args[0]
 
 		// Parse zs:// URL to extract prefix
