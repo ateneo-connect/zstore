@@ -12,9 +12,21 @@ import (
 	zerrors "github.com/zzenonn/zstore/internal/errors"
 )
 
+// dynamoDBAPI is the subset of *dynamodb.Client MetadataRepository
+// calls, narrowed to a consumer-defined interface (matching the style
+// elsewhere in this codebase) so pagination and the other operations
+// here can be unit tested against a fake client instead of a real
+// table.
+type dynamoDBAPI interface {
+	PutItem(ctx context.Context, params *dynamodb.PutItemInput, optFns ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error)
+	GetItem(ctx context.Context, params *dynamodb.GetItemInput, optFns ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error)
+	Query(ctx context.Context, params *dynamodb.QueryInput, optFns ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error)
+	DeleteItem(ctx context.Context, params *dynamodb.DeleteItemInput, optFns ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error)
+}
+
 // MetadataRepository manages DynamoDB interactions for ObjectMetadata.
 type MetadataRepository struct {
-	client    *dynamodb.Client
+	client    dynamoDBAPI
 	tableName string
 }
 
@@ -72,31 +84,44 @@ func (repo *MetadataRepository) GetMetadata(ctx context.Context, prefix, fileNam
 	return metadata, nil
 }
 
-// ListMetadataByPrefix retrieves all object metadata within a specific prefix (directory).
+// ListMetadataByPrefix retrieves all object metadata within a specific
+// prefix (directory), following LastEvaluatedKey until every page has
+// been read - a single Query page is capped at 1 MB, which a large
+// enough prefix can exceed, silently truncating the listing if not
+// followed.
 func (repo *MetadataRepository) ListMetadataByPrefix(ctx context.Context, prefix string) ([]domain.ObjectMetadata, error) {
-	input := &dynamodb.QueryInput{
-		TableName:              aws.String(repo.tableName),
-		KeyConditionExpression: aws.String("#prefix = :prefix"),
-		ExpressionAttributeNames: map[string]string{
-			"#prefix": "prefix",
-		},
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":prefix": &types.AttributeValueMemberS{Value: prefix},
-		},
-	}
-
-	result, err := repo.client.Query(ctx, input)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query metadata by prefix: %w", err)
-	}
-
 	var metadataList []domain.ObjectMetadata
-	for _, item := range result.Items {
-		var metadata domain.ObjectMetadata
-		if err := attributevalue.UnmarshalMap(item, &metadata); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal metadata: %w", err)
+	var lastKey map[string]types.AttributeValue
+	for {
+		input := &dynamodb.QueryInput{
+			TableName:              aws.String(repo.tableName),
+			KeyConditionExpression: aws.String("#prefix = :prefix"),
+			ExpressionAttributeNames: map[string]string{
+				"#prefix": "prefix",
+			},
+			ExpressionAttributeValues: map[string]types.AttributeValue{
+				":prefix": &types.AttributeValueMemberS{Value: prefix},
+			},
+			ExclusiveStartKey: lastKey,
 		}
-		metadataList = append(metadataList, metadata)
+
+		result, err := repo.client.Query(ctx, input)
+		if err != nil {
+			return nil, fmt.Errorf("failed to query metadata by prefix: %w", err)
+		}
+
+		for _, item := range result.Items {
+			var metadata domain.ObjectMetadata
+			if err := attributevalue.UnmarshalMap(item, &metadata); err != nil {
+				return nil, fmt.Errorf("failed to unmarshal metadata: %w", err)
+			}
+			metadataList = append(metadataList, metadata)
+		}
+
+		if len(result.LastEvaluatedKey) == 0 {
+			break
+		}
+		lastKey = result.LastEvaluatedKey
 	}
 
 	return metadataList, nil
