@@ -31,23 +31,22 @@ import (
 	"github.com/zzenonn/zstore/internal/striping"
 )
 
-// shardRetryLimit is the maximum number of attempts (the first try plus
-// retries) for one shard's upload before the whole upload fails. Fixed
-// default, no flag.
-const shardRetryLimit = 3
+// uploadRetryLimit is the maximum number of attempts (the first try plus
+// retries) for the whole upload before it fails. Fixed default, no flag.
+const uploadRetryLimit = 3
 
 // cleanupTimeout bounds the asynchronous best-effort cleanup goroutine
-// started when an upload fails. Fixed default, no flag.
+// started when an upload attempt fails. Fixed default, no flag.
 const cleanupTimeout = 60 * time.Second
 
-// shardRetryBackoff is the delay before retry attempt n (n=2 is the first
+// uploadRetryBackoff is the delay before retry attempt n (n=2 is the first
 // retry, after the initial attempt 1): 1s before the second attempt, 2s
-// before the third - fixed, not a flag. Exponential rather than the
-// previous 50ms/100ms so a short bucket outage has a real chance to clear
-// between attempts instead of exhausting all of them almost at once. A
-// package variable, not a constant, so tests in this package can replace
-// it and avoid actually sleeping for seconds.
-var shardRetryBackoff = func(attempt int) time.Duration {
+// before the third - fixed, not a flag. Exponential rather than a fixed
+// short delay so a short bucket outage has a real chance to clear between
+// attempts instead of exhausting all of them almost at once. A package
+// variable, not a constant, so tests in this package can replace it and
+// avoid actually sleeping for seconds.
+var uploadRetryBackoff = func(attempt int) time.Duration {
 	switch attempt {
 	case 2:
 		return 1 * time.Second
@@ -65,17 +64,20 @@ type UploadParams struct {
 
 // UploadFile uploads f: f is Reed-Solomon striped straight into per-shard
 // upload streams, and the whole object's SHA-256 is computed concurrently
-// while reading. Metadata is written only after
-// every shard is stored. On overwrite (an existing item at key), a new
-// upload_id is used throughout; the old upload's shards are deleted only
-// after the new metadata item has replaced the old one, so a failed
-// overwrite always leaves a fully readable object behind.
+// while reading. Metadata is written only after every shard is stored. On
+// overwrite (an existing item at key), a new upload_id is used throughout;
+// the old upload's shards are deleted only after the new metadata item has
+// replaced the old one, so a failed overwrite always leaves a fully
+// readable object behind.
 //
-// If any shard cannot be written (after shardRetryLimit attempts), the
-// rest of the upload is cancelled, no metadata is written, and shards
-// already written for this upload are deleted in a best-effort, detached
-// background goroutine - UploadFile returns the error without waiting
-// for that cleanup to finish; see WaitForCleanup.
+// If any shard's write or upload fails, the rest of that attempt is
+// cancelled at once (see upload) and its shards are deleted in a
+// best-effort, detached background goroutine (see WaitForCleanup). The
+// whole attempt - a fresh upload_id, so it never collides with the failed
+// attempt's shard keys - is retried up to uploadRetryLimit times in total,
+// with a backoff between attempts (uploadRetryBackoff). Only after every
+// attempt has failed, or the caller's context is cancelled, does
+// UploadFile give up and return the error; no metadata is written.
 func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p UploadParams) error {
 	if p.DataShards <= 0 || p.ParityShards <= 0 {
 		return fmt.Errorf("invalid shard configuration: %d data, %d parity", p.DataShards, p.ParityShards)
@@ -112,12 +114,6 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 		return fmt.Errorf("check existing metadata: %w", err)
 	}
 
-	uploadID, err := generateUploadID()
-	if err != nil {
-		return fmt.Errorf("generate upload id: %w", err)
-	}
-	seed := placement.SeedFromUploadID(uploadID)
-
 	buckets, err := s.bucketSnapshot()
 	if err != nil {
 		return err
@@ -131,12 +127,11 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 	if err != nil {
 		return err
 	}
-
 	total := p.DataShards + p.ParityShards
 
-	uploadCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
+	// The file's content never changes between attempts, so its hash is
+	// computed exactly once, concurrently with the first (and any later)
+	// attempt, rather than redone per attempt.
 	hashCh := make(chan string, 1)
 	hashErrCh := make(chan error, 1)
 	go func() {
@@ -148,18 +143,42 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 		hashCh <- hex.EncodeToString(h.Sum(nil))
 	}()
 
-	m := uploadMeta{
-		prefix: prefix, fileName: fileName, uploadID: uploadID,
-		seed: seed, bucketNames: bucketNames, file: f,
-		length:       size,
-		dataShards:   p.DataShards,
-		parityShards: p.ParityShards,
-		blockSize:    p.BlockSize,
-		encoder:      enc,
-	}
-	if err := s.upload(uploadCtx, m); err != nil {
+	var uploadID string
+	var seed uint64
+	var attemptErr error
+	for attempt := 1; attempt <= uploadRetryLimit; attempt++ {
+		if attempt > 1 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(uploadRetryBackoff(attempt)):
+			}
+		}
+
+		uploadID, err = generateUploadID()
+		if err != nil {
+			return fmt.Errorf("generate upload id: %w", err)
+		}
+		seed = placement.SeedFromUploadID(uploadID)
+
+		m := uploadMeta{
+			prefix: prefix, fileName: fileName, uploadID: uploadID,
+			seed: seed, bucketNames: bucketNames, file: f,
+			length:       size,
+			dataShards:   p.DataShards,
+			parityShards: p.ParityShards,
+			blockSize:    p.BlockSize,
+			encoder:      enc,
+		}
+		attemptErr = s.upload(ctx, m)
+		if attemptErr == nil {
+			break
+		}
+		log.Debugf("upload attempt %d/%d failed: %v", attempt, uploadRetryLimit, attemptErr)
 		s.cleanupFailedUpload(prefix, fileName, uploadID, seed, bucketNames, total)
-		return err
+	}
+	if attemptErr != nil {
+		return fmt.Errorf("upload failed after %d attempts: %w", uploadRetryLimit, attemptErr)
 	}
 
 	var fileSHA string
@@ -287,21 +306,15 @@ type uploadMeta struct {
 	encoder                    *striping.Encoder
 }
 
-// shardUploadResult is the outcome of one shard's upload attempt.
-type shardUploadResult struct {
-	bucketName string
-	err        error
-}
-
-// upload encodes and uploads every shard of one object:
-// data_shards+parity_shards pipes feed Encode's output straight into
-// Upload calls. A shard whose Upload fails does not abort the other
-// shards' encoding - its BlockWriter silently discards the rest of that
-// shard's blocks instead of returning an error up through Encode, since
-// one shard write failing is not the same as the object being
-// unrecoverable. After the encode completes, each failed shard is retried
-// (see retryShardUpload) up to shardRetryLimit attempts in total; if it
-// still fails, the whole upload fails.
+// upload encodes and uploads every shard of one attempt: data_shards+
+// parity_shards pipes feed Encode's output straight into Upload calls. If
+// any shard's header write or Upload call fails, a derived context is
+// cancelled so every other shard's in-flight Upload call aborts too; the
+// next write to any shard's pipe then fails, which stops Encode at once
+// instead of letting it read and encode the rest of the file for shards
+// that are still healthy. Nothing here discards a block to paper over a
+// different shard's failure - UploadFile retries the whole attempt instead
+// (see uploadRetryLimit).
 //
 // On every return path, every pipe opened so far is closed and every
 // already-started shard upload goroutine is waited for, so an early
@@ -310,15 +323,33 @@ type shardUploadResult struct {
 func (s *FileService) upload(ctx context.Context, m uploadMeta) error {
 	total := m.dataShards + m.parityShards
 
+	uploadCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	pws := make([]*io.PipeWriter, total)
-	wrapped := make([]*discardingShardWriter, total)
 	bucketNames := make([]string, total)
-	repos := make([]objectstore.ObjectRepository, total)
-	results := make([]shardUploadResult, total)
+	dst := make([]striping.BlockWriter, total)
 	var wg sync.WaitGroup
 
+	var mu sync.Mutex
+	var firstErr error
+	fail := func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+	}
+	getErr := func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		return firstErr
+	}
+
 	opened := 0
-	closePipes := func(werr error) {
+	closePipes := func() {
+		werr := getErr()
 		for i := 0; i < opened; i++ {
 			if werr != nil {
 				pws[i].CloseWithError(werr)
@@ -333,11 +364,10 @@ func (s *FileService) upload(ctx context.Context, m uploadMeta) error {
 		bucketName := s.placer.ComputePlacement(m.bucketNames, m.seed, i)
 		repo, err := s.placer.GetRepositoryForBucket(bucketName)
 		if err != nil {
-			closePipes(err)
-			return fmt.Errorf("shard %d: bucket %q: %w", i, bucketName, err)
+			fail(fmt.Errorf("shard %d: bucket %q: %w", i, bucketName, err))
+			break
 		}
 		bucketNames[i] = bucketName
-		repos[i] = repo
 
 		key := domain.ShardKey(m.prefix, m.fileName, m.uploadID, i)
 		pr, pw := io.Pipe()
@@ -352,152 +382,31 @@ func (s *FileService) upload(ctx context.Context, m uploadMeta) error {
 		wg.Add(1)
 		go func(i int, key string, repo objectstore.ObjectRepository, pr *io.PipeReader) {
 			defer wg.Done()
-			_, err := repo.Upload(ctx, key, pr, true)
+			_, err := repo.Upload(uploadCtx, key, pr, true)
 			pr.Close()
-			results[i] = shardUploadResult{bucketName: bucketNames[i], err: err}
+			if err != nil {
+				fail(fmt.Errorf("shard %d: bucket %q: %w", i, bucketNames[i], err))
+			}
 		}(i, key, repo, pr)
 
 		header := shardHeader(m.dataShards, m.parityShards, i, uint32(m.blockSize), m.uploadID, m.length)
 		sw, err := newShardWriter(pw, header)
 		if err != nil {
-			pw.CloseWithError(err)
-			wrapped[i] = &discardingShardWriter{err: err}
-			continue
+			fail(fmt.Errorf("shard %d: write header: %w", i, err))
+			break
 		}
-		wrapped[i] = &discardingShardWriter{inner: sw}
+		dst[i] = sw
 	}
 
-	dst := make([]striping.BlockWriter, total)
-	for i := range dst {
-		dst[i] = wrapped[i]
-	}
-	src := io.NewSectionReader(m.file, 0, m.length)
-	if err := m.encoder.Encode(src, m.length, dst); err != nil {
-		// Every writer swallows its own errors, so this should only
-		// happen for a genuine encoder failure (not a shard upload
-		// failure). Make sure every pipe unblocks its reader before
-		// returning.
-		closePipes(err)
-		return fmt.Errorf("encode: %w", err)
-	}
-	// Encode already closed every writer whose underlying pipe never
-	// broke; this covers the ones a discardingShardWriter swallowed a
-	// failure for (those were never forwarded a Close call). Closing an
-	// already-closed *io.PipeWriter is a no-op.
-	closePipes(nil)
-
-	for i, r := range results {
-		if r.err == nil {
-			continue
-		}
-		log.Debugf("shard %d: upload to bucket %s failed: %v; retrying", i, r.bucketName, r.err)
-		if err := s.retryShardUpload(ctx, m, i, r.bucketName, repos[i]); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// discardingShardWriter wraps a shard's real BlockWriter so that once a
-// write to it fails (because its Upload goroutine already gave up and
-// closed its side of the pipe), the rest of that shard's blocks are
-// silently discarded instead of returning an error. This keeps one shard's
-// failure from aborting Encode's single interleaved stripe loop, which
-// would otherwise truncate every other (healthy) shard too.
-type discardingShardWriter struct {
-	inner striping.BlockWriter
-	err   error
-}
-
-func (w *discardingShardWriter) WriteBlock(idx uint64, block []byte) error {
-	if w.err != nil {
-		return nil
-	}
-	if err := w.inner.WriteBlock(idx, block); err != nil {
-		w.err = err
-	}
-	return nil
-}
-
-func (w *discardingShardWriter) Close() error {
-	if w.err != nil {
-		return nil
-	}
-	return w.inner.Close()
-}
-
-// discardBlockWriter discards every block it is given; used to fill the
-// shard slots retryShardUpload is not retrying.
-type discardBlockWriter struct{}
-
-func (discardBlockWriter) WriteBlock(_ uint64, _ []byte) error { return nil }
-func (discardBlockWriter) Close() error                        { return nil }
-
-// retryShardUpload retries one shard's upload to the same bucket, up to
-// shardRetryLimit attempts in total (the first attempt already made by
-// upload counts as attempt 1), with a short backoff between attempts.
-// Each attempt re-encodes m's object from scratch, uploading only
-// shardIdx's output (every other shard's blocks are discarded): a framed
-// shard stream (see shard_stream.go) cannot be replayed from a
-// partially-consumed pipe without buffering it, and re-encoding from the
-// source file is simpler. If every attempt fails, the returned error
-// names the shard and bucket.
-func (s *FileService) retryShardUpload(ctx context.Context, m uploadMeta, shardIdx int, bucketName string, repo objectstore.ObjectRepository) error {
-	total := m.dataShards + m.parityShards
-	var lastErr error
-
-	for attempt := 2; attempt <= shardRetryLimit; attempt++ {
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("shard %d: bucket %q: %w", shardIdx, bucketName, ctx.Err())
-		case <-time.After(shardRetryBackoff(attempt)):
-		}
-
-		key := domain.ShardKey(m.prefix, m.fileName, m.uploadID, shardIdx)
-		pr, pw := io.Pipe()
-
-		// Start the reading goroutine before constructing the shard's
-		// Writer below - see the matching comment in upload.
-		uploadErrCh := make(chan error, 1)
-		go func() {
-			_, err := repo.Upload(ctx, key, pr, true)
-			pr.Close()
-			uploadErrCh <- err
-		}()
-
-		dst := make([]striping.BlockWriter, total)
-		for i := range dst {
-			dst[i] = discardBlockWriter{}
-		}
-		header := shardHeader(m.dataShards, m.parityShards, shardIdx, uint32(m.blockSize), m.uploadID, m.length)
-		sw, headerErr := newShardWriter(pw, header)
-		if headerErr == nil {
-			dst[shardIdx] = sw
-		}
-
+	if getErr() == nil {
 		src := io.NewSectionReader(m.file, 0, m.length)
-		encErr := m.encoder.Encode(src, m.length, dst)
-		if encErr == nil {
-			encErr = headerErr
+		if err := m.encoder.Encode(src, m.length, dst); err != nil {
+			fail(fmt.Errorf("encode: %w", err))
 		}
-		if encErr != nil {
-			pw.CloseWithError(encErr)
-		} else {
-			pw.Close()
-		}
-		uploadErr := <-uploadErrCh
-
-		if encErr == nil && uploadErr == nil {
-			return nil
-		}
-		lastErr = uploadErr
-		if lastErr == nil {
-			lastErr = encErr
-		}
-		log.Debugf("shard %d: retry attempt %d to bucket %s failed: encode=%v upload=%v", shardIdx, attempt, bucketName, encErr, uploadErr)
 	}
+	closePipes()
 
-	return fmt.Errorf("shard %d: bucket %q: all %d attempts failed: %w", shardIdx, bucketName, shardRetryLimit, lastErr)
+	return getErr()
 }
 
 // cleanupFailedUpload best-effort deletes every shard key a failed upload

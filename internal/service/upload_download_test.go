@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -61,15 +63,15 @@ func testParams() UploadParams {
 	}
 }
 
-// withShardRetryBackoff replaces the package's shardRetryBackoff for the
+// withUploadRetryBackoff replaces the package's uploadRetryBackoff for the
 // duration of a test, restoring the original on cleanup, so a test that
-// drives a shard through its retry attempts doesn't actually sleep for
+// drives an upload through its retry attempts doesn't actually sleep for
 // the real 1s/2s backoff.
-func withShardRetryBackoff(t *testing.T, f func(attempt int) time.Duration) {
+func withUploadRetryBackoff(t *testing.T, f func(attempt int) time.Duration) {
 	t.Helper()
-	orig := shardRetryBackoff
-	shardRetryBackoff = f
-	t.Cleanup(func() { shardRetryBackoff = orig })
+	orig := uploadRetryBackoff
+	uploadRetryBackoff = f
+	t.Cleanup(func() { uploadRetryBackoff = orig })
 }
 
 func TestUploadFile_DownloadRoundTrip(t *testing.T) {
@@ -149,12 +151,13 @@ func TestUploadFile_DownloadWithDroppedShards(t *testing.T) {
 	}
 }
 
-// TestUploadFile_FailingBucketFailsAndCleansUp covers the "no fallback
-// bucket" design: a bucket that still fails after every retry fails the
-// whole upload (naming the bucket), writes no metadata, and leaves no
-// shards behind once WaitForCleanup returns.
+// TestUploadFile_FailingBucketFailsAndCleansUp covers the fail-fast,
+// whole-upload-retry design: a bucket that still fails on every attempt
+// fails the whole upload after uploadRetryLimit attempts (naming the
+// bucket), writes no metadata, and leaves no shards from any attempt
+// behind once WaitForCleanup returns.
 func TestUploadFile_FailingBucketFailsAndCleansUp(t *testing.T) {
-	withShardRetryBackoff(t, func(int) time.Duration { return 0 })
+	withUploadRetryBackoff(t, func(int) time.Duration { return 0 })
 	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
 
@@ -193,7 +196,7 @@ func TestUploadFile_FailingBucketFailsAndCleansUp(t *testing.T) {
 // closed and every shard-upload goroutine is waited for on every return
 // path (see upload's closePipes).
 func TestUploadFile_GoroutineLeakOnFailure(t *testing.T) {
-	withShardRetryBackoff(t, func(int) time.Duration { return 0 })
+	withUploadRetryBackoff(t, func(int) time.Duration { return 0 })
 	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
 	stores["bucket-b"].SetFailing(true)
@@ -227,12 +230,92 @@ func TestUploadFile_GoroutineLeakOnFailure(t *testing.T) {
 	}
 }
 
-// TestUploadFile_BucketRecoversWithinRetryLimit covers the "retry, then
-// fail" half of the same design: a bucket that fails only at first, and
-// recovers before the shard retry limit is exhausted, must still let the
-// upload succeed.
+// countingUploadRepo wraps a *memstore.Store, counting the bytes its
+// Upload call actually receives before its reader errors out (or EOFs),
+// so a test can tell whether an upload stopped early rather than reading
+// the whole source file for a shard that was never in trouble itself.
+type countingUploadRepo struct {
+	*memstore.Store
+	mu        sync.Mutex
+	bytesRead int64
+}
+
+func (r *countingUploadRepo) Upload(ctx context.Context, key string, rd io.Reader, quiet bool) (string, error) {
+	n, err := io.Copy(io.Discard, rd)
+	r.mu.Lock()
+	r.bytesRead += n
+	r.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	return r.Store.GetBucketName() + "/" + key, nil
+}
+
+func (r *countingUploadRepo) BytesRead() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.bytesRead
+}
+
+// TestUploadFile_EncodeStopsEarlyOnShardFailure checks that one shard
+// failing immediately does not let Encode go on to read and encode the
+// rest of the (here, deliberately large relative to one stripe) source
+// file for the other, healthy shards: cancelling the upload context on
+// failure must stop Encode within a stripe or two, not after the whole
+// file.
+func TestUploadFile_EncodeStopsEarlyOnShardFailure(t *testing.T) {
+	withUploadRetryBackoff(t, func(int) time.Duration { return 0 })
+
+	placer := placement.NewRoundRobinPlacer()
+	healthy := &countingUploadRepo{Store: memstore.New("bucket-a", "s3")}
+	failing := memstore.New("bucket-b", "s3")
+	failing.SetFailing(true)
+	if err := placer.RegisterBucket("bucket-a", healthy); err != nil {
+		t.Fatalf("register bucket-a: %v", err)
+	}
+	if err := placer.RegisterBucket("bucket-b", failing); err != nil {
+		t.Fatalf("register bucket-b: %v", err)
+	}
+	fileService := NewFileService(placer, newMemMetadataRepo(), placement.RoundRobinStrategy)
+
+	p := UploadParams{DataShards: 1, ParityShards: 1, BlockSize: 16}
+	// Many stripes: if Encode did not stop early, the healthy shard would
+	// receive on the order of this many bytes.
+	data := makeTestData(10000 * int(p.BlockSize))
+	src := tempFileWithData(t, data)
+
+	ctx := context.Background()
+	err := fileService.UploadFile(ctx, "unittest/encode-stops-early.bin", src, p)
+	if err == nil {
+		t.Fatal("expected an error with one permanently failing bucket")
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := fileService.WaitForCleanup(waitCtx); err != nil {
+		t.Fatalf("WaitForCleanup: %v", err)
+	}
+
+	// Across all 3 retry attempts combined, the healthy shard should have
+	// received only a small handful of blocks per attempt, nowhere near
+	// the ~160,000 bytes (10,000 blocks) a full, un-aborted encode would
+	// have sent it. A generous per-attempt allowance (100 blocks) absorbs
+	// goroutine-scheduling slack without masking a real "read the whole
+	// file" regression, which would blow past it by two orders of
+	// magnitude.
+	if got, limit := healthy.BytesRead(), int64(p.BlockSize)*100*int64(uploadRetryLimit); got > limit {
+		t.Errorf("healthy shard received %d bytes before the upload gave up, want <= %d (a small handful of blocks per attempt): the encoder did not stop early", got, limit)
+	}
+}
+
+// TestUploadFile_BucketRecoversWithinRetryLimit covers the "retry the
+// whole upload, then succeed" half of the same design: a bucket that
+// fails only on the first attempt, and recovers before the upload retry
+// limit is exhausted, must still let the upload succeed - and the failed
+// first attempt's shards (under their own, different upload_id) must not
+// be left behind once cleanup finishes.
 func TestUploadFile_BucketRecoversWithinRetryLimit(t *testing.T) {
-	withShardRetryBackoff(t, func(int) time.Duration { return 20 * time.Millisecond })
+	withUploadRetryBackoff(t, func(int) time.Duration { return 20 * time.Millisecond })
 	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
 
@@ -245,8 +328,9 @@ func TestUploadFile_BucketRecoversWithinRetryLimit(t *testing.T) {
 	data := makeTestData(700)
 	src := tempFileWithData(t, data)
 	key := "unittest/bucket-recovers.bin"
+	p := testParams()
 
-	if err := fileService.UploadFile(ctx, key, src, testParams()); err != nil {
+	if err := fileService.UploadFile(ctx, key, src, p); err != nil {
 		t.Fatalf("UploadFile with a bucket recovering within the retry limit: %v", err)
 	}
 
@@ -257,25 +341,39 @@ func TestUploadFile_BucketRecoversWithinRetryLimit(t *testing.T) {
 	if !bytes.Equal(out.Bytes(), data) {
 		t.Fatal("round trip mismatch after the bucket recovered mid-upload")
 	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := fileService.WaitForCleanup(waitCtx); err != nil {
+		t.Fatalf("WaitForCleanup: %v", err)
+	}
+	total := p.DataShards + p.ParityShards
+	stored := 0
+	for _, store := range stores {
+		stored += store.Len()
+	}
+	if stored != total {
+		t.Errorf("stores hold %d shard objects after a recovered upload, want exactly %d (the successful attempt's, with no leftovers from the failed first attempt)", stored, total)
+	}
 }
 
-// TestShardRetryBackoff_IsExponential checks the fixed 1s/2s backoff
+// TestUploadRetryBackoff_IsExponential checks the fixed 1s/2s backoff
 // curve directly, without going through an upload.
-func TestShardRetryBackoff_IsExponential(t *testing.T) {
-	if got, want := shardRetryBackoff(2), 1*time.Second; got != want {
-		t.Errorf("shardRetryBackoff(2) = %s, want %s", got, want)
+func TestUploadRetryBackoff_IsExponential(t *testing.T) {
+	if got, want := uploadRetryBackoff(2), 1*time.Second; got != want {
+		t.Errorf("uploadRetryBackoff(2) = %s, want %s", got, want)
 	}
-	if got, want := shardRetryBackoff(3), 2*time.Second; got != want {
-		t.Errorf("shardRetryBackoff(3) = %s, want %s", got, want)
+	if got, want := uploadRetryBackoff(3), 2*time.Second; got != want {
+		t.Errorf("uploadRetryBackoff(3) = %s, want %s", got, want)
 	}
 }
 
 // TestUploadFile_RetryBackoffStopsEarlyOnCancel checks that the wait
-// between shard retry attempts is interrupted by context cancellation
-// rather than running to completion, so a cancelled upload doesn't block
-// for the rest of a (here, deliberately long) backoff.
+// between whole-upload retry attempts is interrupted by context
+// cancellation rather than running to completion, so a cancelled upload
+// doesn't block for the rest of a (here, deliberately long) backoff.
 func TestUploadFile_RetryBackoffStopsEarlyOnCancel(t *testing.T) {
-	withShardRetryBackoff(t, func(int) time.Duration { return 10 * time.Second })
+	withUploadRetryBackoff(t, func(int) time.Duration { return 10 * time.Second })
 	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	stores["bucket-b"].SetFailing(true)
 
@@ -487,7 +585,7 @@ func TestUploadFile_Overwrite(t *testing.T) {
 // item has replaced the old one, and a failed upload never reaches that
 // point.
 func TestUploadFile_OverwriteSurvivesFailedUpload(t *testing.T) {
-	withShardRetryBackoff(t, func(int) time.Duration { return 0 })
+	withUploadRetryBackoff(t, func(int) time.Duration { return 0 })
 	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
 	key := "unittest/overwrite-failed.bin"
@@ -694,7 +792,7 @@ func TestUploadFile_RejectsEmptyFile(t *testing.T) {
 }
 
 func TestUploadFile_AllBucketsFailingFails(t *testing.T) {
-	withShardRetryBackoff(t, func(int) time.Duration { return 0 })
+	withUploadRetryBackoff(t, func(int) time.Duration { return 0 })
 	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
 
