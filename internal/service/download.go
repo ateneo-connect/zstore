@@ -47,6 +47,9 @@ func (s *FileService) DownloadFile(ctx context.Context, key string, dest io.Writ
 	if meta.FormatVersion != domain.FormatVersion {
 		return fmt.Errorf("%w: %d", zerrors.ErrUnsupportedFormatVersion, meta.FormatVersion)
 	}
+	if err := validateShardBounds(meta.DataShards, meta.ParityShards, meta.BlockSize); err != nil {
+		return fmt.Errorf("stored metadata: %w", err)
+	}
 	if _, err := s.resolveStrategy(meta.PlacementStrategy); err != nil {
 		return err
 	}

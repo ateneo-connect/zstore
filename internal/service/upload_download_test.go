@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"runtime"
 	"strconv"
@@ -1111,6 +1112,83 @@ func TestUploadFile_RejectsNonRegularInput(t *testing.T) {
 	err = fileService.UploadFile(ctx, "unittest/pipe.bin", r, testParams())
 	if !errors.Is(err, zerrors.ErrNotRegularFile) {
 		t.Fatalf("expected ErrNotRegularFile, got %v", err)
+	}
+}
+
+// TestUploadFile_ShardBoundsRejected covers item 10 / §4.5 on the upload
+// path: data_shards, parity_shards and their sum are each stored in one
+// header byte (0..255, so a total above 256 shards would alias two
+// different shards onto the same stored index), and block size in four
+// bytes - UploadFile must reject anything that wouldn't fit, before any
+// upload work.
+func TestUploadFile_ShardBoundsRejected(t *testing.T) {
+	cases := []struct {
+		name         string
+		dataShards   int
+		parityShards int
+		blockSize    int64
+	}{
+		{"data shards over 255", 256, 1, 16},
+		{"parity shards over 255", 1, 256, 16},
+		{"sum over 256 though each alone is under 255", 200, 100, 16},
+		{"block size over math.MaxUint32", 4, 2, int64(math.MaxUint32) + 1},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fileService, _ := newTestFileService(t, "bucket-a", "bucket-b")
+			ctx := context.Background()
+			src := tempFileWithData(t, makeTestData(500))
+
+			err := fileService.UploadFile(ctx, "unittest/bounds.bin", src, UploadParams{
+				DataShards: c.dataShards, ParityShards: c.parityShards, BlockSize: c.blockSize,
+			})
+			if err == nil {
+				t.Fatal("expected an error, got nil")
+			}
+			if _, getErr := fileService.metadataRepo.GetMetadata(ctx, "unittest", "bounds.bin"); getErr == nil {
+				t.Error("expected no metadata item to be written for a rejected shard configuration")
+			}
+		})
+	}
+}
+
+// TestDownloadFile_ShardBoundsRejected covers item 10 / §4.5 on the
+// download path: the same bounds are checked against stored metadata
+// before building the decoder, so a corrupt or hand-edited item can't
+// force an oversized allocation in striping.NewDecoder or
+// reedsolomon.New.
+func TestDownloadFile_ShardBoundsRejected(t *testing.T) {
+	cases := []struct {
+		name         string
+		dataShards   int
+		parityShards int
+		blockSize    int64
+	}{
+		{"data shards over 255", 256, 1, 16},
+		{"parity shards over 255", 1, 256, 16},
+		{"sum over 256 though each alone is under 255", 200, 100, 16},
+		{"block size over math.MaxUint32", 4, 2, int64(math.MaxUint32) + 1},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fileService, _ := newTestFileService(t, "bucket-a", "bucket-b")
+			ctx := context.Background()
+			key := "unittest/bad-meta.bin"
+			meta := domain.ObjectMetadata{
+				Prefix: dirOf(key), FileName: baseOf(key), FormatVersion: domain.FormatVersion,
+				DataShards: c.dataShards, ParityShards: c.parityShards, BlockSize: c.blockSize,
+				PlacementStrategy: placement.RoundRobinStrategy,
+			}
+			if _, err := fileService.metadataRepo.CreateMetadata(ctx, meta); err != nil {
+				t.Fatalf("CreateMetadata: %v", err)
+			}
+
+			var out bytes.Buffer
+			err := fileService.DownloadFile(ctx, key, &out, nil)
+			if err == nil {
+				t.Fatal("expected an error, got nil")
+			}
+		})
 	}
 }
 

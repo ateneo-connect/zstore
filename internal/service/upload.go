@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -55,6 +56,40 @@ var uploadRetryBackoff = func(attempt int) time.Duration {
 	}
 }
 
+// maxShardCount is the largest data_shards or parity_shards value (and
+// the largest data_shards+parity_shards total) the shard object header
+// can represent: DataShards, ParityShards and ShardIndex are each one
+// byte (see shardobjectformat.Header), so a shard index runs 0..255 and
+// a total above 256 shards would alias two different shards onto the
+// same stored index. maxBlockSize mirrors the header's 4-byte BlockSize
+// field.
+const (
+	maxShardCount = 255
+	maxBlockSize  = int64(math.MaxUint32)
+)
+
+// validateShardBounds rejects a shard configuration (upload parameters,
+// or stored metadata about to be read) that the shard object header
+// cannot represent without silently truncating: see maxShardCount and
+// maxBlockSize. Called on both the upload and download paths, so a
+// corrupt or hand-edited metadata item can't force an oversized
+// allocation (e.g. in reedsolomon.New or NewDecoder) either.
+func validateShardBounds(dataShards, parityShards int, blockSize int64) error {
+	if dataShards > maxShardCount {
+		return fmt.Errorf("data shards %d exceeds the maximum of %d", dataShards, maxShardCount)
+	}
+	if parityShards > maxShardCount {
+		return fmt.Errorf("parity shards %d exceeds the maximum of %d", parityShards, maxShardCount)
+	}
+	if dataShards+parityShards > maxShardCount+1 {
+		return fmt.Errorf("data shards + parity shards (%d) exceeds the maximum of %d", dataShards+parityShards, maxShardCount+1)
+	}
+	if blockSize > maxBlockSize {
+		return fmt.Errorf("block size %d exceeds the maximum of %d", blockSize, maxBlockSize)
+	}
+	return nil
+}
+
 // UploadParams carries the knobs for the streaming upload path.
 type UploadParams struct {
 	DataShards   int
@@ -91,6 +126,9 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 	}
 	if p.BlockSize <= 0 {
 		return fmt.Errorf("block size must be positive")
+	}
+	if err := validateShardBounds(p.DataShards, p.ParityShards, p.BlockSize); err != nil {
+		return fmt.Errorf("invalid shard configuration: %w", err)
 	}
 
 	prefix := filepath.Dir(key)
