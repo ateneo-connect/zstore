@@ -349,6 +349,56 @@ func TestUploadFile_HashGoroutineStopsAndIsWaitedOn(t *testing.T) {
 	}
 }
 
+// lenientRepo wraps a *memstore.Store with an Upload that always reports
+// success, even when reading its input errored or was cut short partway
+// - standing in for a hypothetical backend that doesn't propagate a read
+// error - to check that such a shard can never mask a different shard's
+// genuine failure (see §4.12 / item 8b: upload's single firstErr gate,
+// not any one shard's own Upload return value, decides the attempt's
+// outcome).
+type lenientRepo struct {
+	*memstore.Store
+}
+
+func (r *lenientRepo) Upload(_ context.Context, key string, rd io.Reader, _ bool) (string, error) {
+	_, _ = io.Copy(io.Discard, rd) // deliberately ignoring any read error
+	return r.Store.GetBucketName() + "/" + key, nil
+}
+
+func TestUploadFile_LenientShardCannotMaskAnotherShardsFailure(t *testing.T) {
+	withUploadRetryBackoff(t, func(int) time.Duration { return 0 })
+
+	placer := placement.NewRoundRobinPlacer()
+	if err := placer.RegisterBucket("bucket-a", memstore.New("bucket-a", "s3")); err != nil {
+		t.Fatalf("register bucket-a: %v", err)
+	}
+	failing := memstore.New("bucket-b", "s3")
+	failing.SetFailing(true)
+	if err := placer.RegisterBucket("bucket-b", failing); err != nil {
+		t.Fatalf("register bucket-b: %v", err)
+	}
+	if err := placer.RegisterBucket("bucket-c", &lenientRepo{Store: memstore.New("bucket-c", "gcs")}); err != nil {
+		t.Fatalf("register bucket-c: %v", err)
+	}
+	fileService := NewFileService(placer, newMemMetadataRepo(), placement.RoundRobinStrategy)
+
+	ctx := context.Background()
+	key := "unittest/lenient-shard.bin"
+	src := tempFileWithData(t, makeTestData(700))
+	if err := fileService.UploadFile(ctx, key, src, testParams()); err == nil {
+		t.Fatal("expected an error: bucket-b genuinely fails, and a lenient bucket-c must not mask that")
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := fileService.WaitForCleanup(waitCtx); err != nil {
+		t.Fatalf("WaitForCleanup: %v", err)
+	}
+	if _, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key)); err == nil {
+		t.Error("expected no metadata item to be written when one shard genuinely failed")
+	}
+}
+
 // TestUploadFile_BucketRecoversWithinRetryLimit covers the "retry the
 // whole upload, then succeed" half of the same design: a bucket that
 // fails only on the first attempt, and recovers before the upload retry

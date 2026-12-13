@@ -345,6 +345,14 @@ type uploadMeta struct {
 // different shard's failure - UploadFile retries the whole attempt instead
 // (see uploadRetryLimit).
 //
+// The attempt's outcome is always firstErr, set the moment any goroutine
+// or the encode pass itself first fails - never a backend's own Upload
+// return value in isolation. A writer error always reaches firstErr via
+// Encode's return (WriteBlock or Close failing), so even a hypothetical
+// backend whose Upload call ignored a read error and returned nil could
+// not turn an attempt where some other shard genuinely failed into a
+// reported success.
+//
 // On every return path, every pipe opened so far is closed and every
 // already-started shard upload goroutine is waited for, so an early
 // return (for example a bucket lookup failing partway through opening
