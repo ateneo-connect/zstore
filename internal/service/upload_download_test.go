@@ -632,6 +632,44 @@ func TestUploadFile_BucketRecoversWithinRetryLimit(t *testing.T) {
 	}
 }
 
+// TestUploadFile_RetryCleansUpFailedAttemptBeforeNextAttempt covers C4: a
+// successful retry must leave no shards from the failed first attempt
+// behind, without the caller ever calling WaitForCleanup - cleanup of a
+// retried attempt happens synchronously, before the next attempt starts,
+// not in the background after UploadFile has already returned.
+func TestUploadFile_RetryCleansUpFailedAttemptBeforeNextAttempt(t *testing.T) {
+	withUploadRetryBackoff(t, func(int) time.Duration { return 20 * time.Millisecond })
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
+	ctx := context.Background()
+
+	stores["bucket-b"].SetFailing(true)
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		stores["bucket-b"].SetFailing(false)
+	}()
+
+	data := makeTestData(700)
+	src := tempFileWithData(t, data)
+	key := "unittest/retry-cleans-up-before-next-attempt.bin"
+	p := testParams()
+
+	if err := fileService.UploadFile(ctx, key, src, p); err != nil {
+		t.Fatalf("UploadFile with a bucket recovering within the retry limit: %v", err)
+	}
+
+	// Deliberately no WaitForCleanup call: if cleanup of the failed first
+	// attempt were still asynchronous, this check could race it and pass
+	// by luck. Checking immediately proves it already happened.
+	total := p.DataShards + p.ParityShards
+	stored := 0
+	for _, store := range stores {
+		stored += store.Len()
+	}
+	if stored != total {
+		t.Errorf("stores hold %d shard objects immediately after a recovered upload, want exactly %d (the successful attempt's, with no leftovers from the failed first attempt)", stored, total)
+	}
+}
+
 // TestUploadRetryBackoff_IsExponential checks the fixed 1s/2s backoff
 // curve directly, without going through an upload.
 func TestUploadRetryBackoff_IsExponential(t *testing.T) {

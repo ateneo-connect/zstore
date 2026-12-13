@@ -237,7 +237,18 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 			break
 		}
 		log.Debugf("upload attempt %d/%d failed: %v", attempt, uploadRetryLimit, attemptErr)
-		s.cleanupFailedUpload(prefix, fileName, uploadID, seed, bucketNames, total)
+		if attempt < uploadRetryLimit {
+			// This attempt will be retried: clean up its shards
+			// synchronously, within the backoff wait, so a success on a
+			// later attempt never leaves them behind under an upload_id
+			// nothing references.
+			s.cleanupFailedUploadNow(ctx, prefix, fileName, uploadID, seed, bucketNames, total)
+		} else {
+			// The final attempt: report the error now and clean up in
+			// the background, as before - the caller waits for it via
+			// WaitForCleanup.
+			s.cleanupFailedUpload(prefix, fileName, uploadID, seed, bucketNames, total)
+		}
 	}
 	if attemptErr != nil {
 		return fmt.Errorf("upload failed after %d attempts: %w", uploadRetryLimit, attemptErr)
@@ -516,28 +527,46 @@ func (s *FileService) cleanupFailedUpload(prefix, fileName, uploadID string, see
 
 		ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 		defer cancel()
-
-		strat, err := s.resolveStrategy(s.strategyName)
-		if err != nil {
-			log.Warnf("cleanup of failed upload %s: resolve placement strategy %q: %v", uploadID, s.strategyName, err)
-			return
-		}
-
-		for shard := 0; shard < total; shard++ {
-			bucketName := strat.ComputePlacement(bucketNames, seed, shard)
-			repo, err := s.placer.GetRepositoryForBucket(bucketName)
-			if err != nil {
-				log.Debugf("cleanup of failed upload %s shard %d: bucket %q unavailable: %v", uploadID, shard, bucketName, err)
-				continue
-			}
-			key := domain.ShardKey(prefix, fileName, uploadID, shard)
-			if err := repo.Delete(ctx, key); err != nil && !objectstore.IsNotFound(err) {
-				log.Warnf("cleanup of failed upload %s: failed to delete %s (bucket %s): %v", uploadID, key, bucketName, err)
-				continue
-			}
-			log.Debugf("cleanup of failed upload %s: deleted %s (bucket %s)", uploadID, key, bucketName)
-		}
+		s.deleteUploadAttemptShards(ctx, prefix, fileName, uploadID, seed, bucketNames, total)
 	}()
+}
+
+// cleanupFailedUploadNow deletes a failed attempt's shards synchronously,
+// bounded by cleanupTimeout, before UploadFile's retry loop starts the
+// next attempt. Unlike cleanupFailedUpload, this blocks the caller: it is
+// only for an attempt that is about to be retried, not the final failure.
+func (s *FileService) cleanupFailedUploadNow(ctx context.Context, prefix, fileName, uploadID string, seed uint64, bucketNames []string, total int) {
+	cctx, cancel := context.WithTimeout(ctx, cleanupTimeout)
+	defer cancel()
+	s.deleteUploadAttemptShards(cctx, prefix, fileName, uploadID, seed, bucketNames, total)
+}
+
+// deleteUploadAttemptShards best-effort deletes every shard key a failed
+// upload attempt may have written. Shard keys are deterministic from
+// prefix, fileName, uploadID and shard, so every shard the attempt could
+// have started is deleted; a shard that was never written is simply a
+// not-found delete, which is not treated as a failure.
+func (s *FileService) deleteUploadAttemptShards(ctx context.Context, prefix, fileName, uploadID string, seed uint64, bucketNames []string, total int) {
+	strat, err := s.resolveStrategy(s.strategyName)
+	if err != nil {
+		log.Warnf("cleanup of failed upload %s: resolve placement strategy %q: %v", uploadID, s.strategyName, err)
+		return
+	}
+
+	for shard := 0; shard < total; shard++ {
+		bucketName := strat.ComputePlacement(bucketNames, seed, shard)
+		repo, err := s.placer.GetRepositoryForBucket(bucketName)
+		if err != nil {
+			log.Debugf("cleanup of failed upload %s shard %d: bucket %q unavailable: %v", uploadID, shard, bucketName, err)
+			continue
+		}
+		key := domain.ShardKey(prefix, fileName, uploadID, shard)
+		if err := repo.Delete(ctx, key); err != nil && !objectstore.IsNotFound(err) {
+			log.Warnf("cleanup of failed upload %s: failed to delete %s (bucket %s): %v", uploadID, key, bucketName, err)
+			continue
+		}
+		log.Debugf("cleanup of failed upload %s: deleted %s (bucket %s)", uploadID, key, bucketName)
+	}
 }
 
 // deleteShards deletes every shard of an object (or, for
