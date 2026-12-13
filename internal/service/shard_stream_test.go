@@ -1,0 +1,98 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"testing"
+	"time"
+)
+
+// cyclicChunkedReader always fills as much of p as chunk allows (or less,
+// at the end of data), never returning EOF, so Read can be called
+// repeatedly without resetting any state - useful for measuring per-call
+// allocations.
+type cyclicChunkedReader struct {
+	data  []byte
+	chunk int
+}
+
+func (c *cyclicChunkedReader) Read(p []byte) (int, error) {
+	n := c.chunk
+	if n > len(p) {
+		n = len(p)
+	}
+	if n > len(c.data) {
+		n = len(c.data)
+	}
+	copy(p, c.data[:n])
+	return n, nil
+}
+
+func (c *cyclicChunkedReader) Close() error { return nil }
+
+func TestStallGuardReader_NoPerReadAllocation(t *testing.T) {
+	data := make([]byte, 32*1024)
+	rc := &cyclicChunkedReader{data: data, chunk: 32 * 1024}
+	_, cancel := context.WithCancel(context.Background())
+	g := newStallGuardReader(rc, cancel, time.Hour)
+	defer g.Close()
+
+	buf := make([]byte, 1024*1024)
+	avg := testing.AllocsPerRun(100, func() {
+		if _, err := g.Read(buf); err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+	})
+	if avg > 0 {
+		t.Fatalf("stallGuardReader.Read allocated %.1f allocs/op, want 0", avg)
+	}
+}
+
+// ctxAwareBlockingReader simulates an HTTP body whose Read blocks until
+// the request context is cancelled, the way real SDK bodies behave when
+// stallGuardReader's timer fires.
+type ctxAwareBlockingReader struct {
+	ctx context.Context
+}
+
+func (b *ctxAwareBlockingReader) Read(p []byte) (int, error) {
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (b *ctxAwareBlockingReader) Close() error { return nil }
+
+func TestStallGuardReader_StalledReadFailsAfterTimeout(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	rc := &ctxAwareBlockingReader{ctx: ctx}
+	g := newStallGuardReader(rc, cancel, 50*time.Millisecond)
+	defer g.Close()
+
+	buf := make([]byte, 1024)
+	start := time.Now()
+	_, err := g.Read(buf)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected a read error after the stall timeout, got nil")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Read took %s to fail, want close to the 50ms timeout", elapsed)
+	}
+}
+
+func TestStallGuardReader_NormalReadsUnaffected(t *testing.T) {
+	data := []byte("hello world, this is a normal read with no stalls")
+	rc := io.NopCloser(bytes.NewReader(data))
+	_, cancel := context.WithCancel(context.Background())
+	g := newStallGuardReader(rc, cancel, time.Hour)
+	defer g.Close()
+
+	got, err := io.ReadAll(g)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("got %q, want %q", got, data)
+	}
+}

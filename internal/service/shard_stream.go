@@ -120,7 +120,7 @@ func (s *formattedShardSource) open(off, n int64) (io.ReadCloser, error) {
 		s.sizeErr = fmt.Errorf("shard object size %d, want %d", total, s.wantSize)
 		return nil, s.sizeErr
 	}
-	return &stallGuardReader{rc: rc, cancel: cancel, timeout: readStallTimeout}, nil
+	return newStallGuardReader(rc, cancel, readStallTimeout), nil
 }
 
 // ReadBlock implements striping.BlockSource. A non-checksum read error
@@ -150,44 +150,36 @@ func (s *formattedShardSource) Close() error {
 	return s.reader.Close()
 }
 
-// stallGuardReader wraps one ranged read's ReadCloser so that a Read call
-// producing no bytes within timeout is cancelled and reported as a read
-// failure, instead of hanging the whole download. cancel aborts the
-// underlying request (the context passed to OpenReader), so a stalled
-// Read actually returns rather than leaking a goroutine forever. The
-// underlying Read runs against a private scratch buffer, not the caller's
-// p, so a timed-out Read's eventual, discarded result can never race with
-// whatever the caller does with p next.
+// stallGuardReader wraps one ranged read's ReadCloser with a single timer
+// that cancels the underlying request's context if timeout passes between
+// reads, instead of hanging the whole download. cancel aborts the context
+// passed to OpenReader, so a stalled Read actually returns - as a read
+// error on that shard - rather than leaking the goroutine the backend's
+// SDK is blocked in forever. Read runs directly against the caller's
+// buffer: no per-read goroutine or scratch allocation.
 type stallGuardReader struct {
 	rc      io.ReadCloser
 	cancel  context.CancelFunc
 	timeout time.Duration
+	timer   *time.Timer
 }
 
-type stallReadResult struct {
-	n   int
-	buf []byte
-	err error
-}
-
-func (g *stallGuardReader) Read(p []byte) (int, error) {
-	resultCh := make(chan stallReadResult, 1)
-	go func() {
-		scratch := make([]byte, len(p))
-		n, err := g.rc.Read(scratch)
-		resultCh <- stallReadResult{n: n, buf: scratch, err: err}
-	}()
-	select {
-	case res := <-resultCh:
-		copy(p, res.buf[:res.n])
-		return res.n, res.err
-	case <-time.After(g.timeout):
-		g.cancel()
-		return 0, fmt.Errorf("read stalled for %s", g.timeout)
+func newStallGuardReader(rc io.ReadCloser, cancel context.CancelFunc, timeout time.Duration) *stallGuardReader {
+	return &stallGuardReader{
+		rc:      rc,
+		cancel:  cancel,
+		timeout: timeout,
+		timer:   time.AfterFunc(timeout, cancel),
 	}
 }
 
+func (g *stallGuardReader) Read(p []byte) (int, error) {
+	g.timer.Reset(g.timeout)
+	return g.rc.Read(p)
+}
+
 func (g *stallGuardReader) Close() error {
+	g.timer.Stop()
 	g.cancel()
 	return g.rc.Close()
 }
