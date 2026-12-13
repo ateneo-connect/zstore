@@ -250,6 +250,21 @@ func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error 
 			return fmt.Errorf("striping: write stripe %d: %w", idx, err)
 		}
 
+		// A spare not borrowed this stripe may still be sitting on a
+		// sequential stream opened the last time it was borrowed - close
+		// it so an idle spare does not hold a connection open for the
+		// rest of the download. It reopens with a ranged read, exactly
+		// as it already would for any other non-sequential access, the
+		// next time it actually is borrowed.
+		for _, spareIdx := range pool {
+			if used[spareIdx] || retired[spareIdx] {
+				continue
+			}
+			if c, ok := srcs[spareIdx].(io.Closer); ok {
+				c.Close()
+			}
+		}
+
 		remaining -= thisStripe
 		idx++
 	}

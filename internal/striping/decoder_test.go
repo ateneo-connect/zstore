@@ -816,3 +816,64 @@ func TestGoldfish_RandomErasurePatternsWithOneOffFailures_Succeed(t *testing.T) 
 		})
 	}
 }
+
+// streamCountingSource is a BlockSource that counts how many times a
+// "stream" is opened (a read while not already open) and closed, for
+// S5: a spare borrowed for one stripe and not read again on the next
+// must be closed - it does not hold a sequential stream open past the
+// stripe it was actually used for.
+type streamCountingSource struct {
+	blocks        [][]byte
+	open          bool
+	opens, closes int
+}
+
+func (s *streamCountingSource) ReadBlock(idx uint64, buf []byte) error {
+	if !s.open {
+		s.opens++
+		s.open = true
+	}
+	copy(buf, s.blocks[idx])
+	return nil
+}
+
+func (s *streamCountingSource) Close() error {
+	if s.open {
+		s.closes++
+		s.open = false
+	}
+	return nil
+}
+
+// TestGoldfish_IdleSpareClosedAfterStripeItWasBorrowedFor covers S5: a
+// spare borrowed for exactly one stripe's checksum miss must be closed
+// before the next stripe, not left open indefinitely just because it
+// might be borrowed again later.
+func TestGoldfish_IdleSpareClosedAfterStripeItWasBorrowedFor(t *testing.T) {
+	data := make([]byte, testBlock*testData*3) // 3 stripes
+	rand.New(rand.NewSource(41)).Read(data)
+	blocks := encodeToMemory(t, data, testBlock)
+
+	srcs := newMemSources(blocks)
+	srcs[0] = newChecksumFailSource(blocks[0], 0) // checksum miss at stripe 0 only
+	spare := &streamCountingSource{blocks: blocks[4]}
+	srcs[4] = spare // pool[0]: borrowed only for stripe 0
+
+	dec, err := NewDecoder(testData, testParity, testBlock)
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+	var out bytes.Buffer
+	if err := dec.Decode(srcs, &out, int64(len(data))); err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if !bytes.Equal(out.Bytes(), data) {
+		t.Fatal("round trip mismatch")
+	}
+	if spare.opens != 1 {
+		t.Errorf("spare was opened %d times, want exactly 1 (borrowed only at stripe 0)", spare.opens)
+	}
+	if spare.closes != 1 {
+		t.Errorf("spare was closed %d times, want exactly 1 (closed once idle after stripe 0, not held open through stripes 1-2)", spare.closes)
+	}
+}
