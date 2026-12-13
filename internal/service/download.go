@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
@@ -20,6 +21,13 @@ import (
 	"github.com/zzenonn/zstore/internal/placement"
 	"github.com/zzenonn/zstore/internal/striping"
 )
+
+// maxNotesPerBucket caps how many failure notes one bucket contributes to
+// a download's final error, so a badly damaged shard or a bucket behind a
+// lot of failing shards cannot blow up the error message; any notes
+// beyond the cap are rolled up into one "N more" summary per bucket (see
+// failureNotes.list).
+const maxNotesPerBucket = 5
 
 // DownloadFile downloads key, reconstructing it from its shards and
 // writing the result to dest in order, exactly once, while hashing it;
@@ -70,22 +78,43 @@ func (s *FileService) DownloadFile(ctx context.Context, key string, dest io.Writ
 // resolution or read failures, so a download that ultimately can't be
 // rebuilt can name every bucket involved - not just the ones missing from
 // the Placer registry, but also ones that failed to read despite being
-// registered (see notingShardSource). Safe for concurrent use.
+// registered (see notingShardSource). Safe for concurrent use. Each
+// bucket contributes at most maxNotesPerBucket notes; list appends a
+// summary line for any bucket that exceeded that.
 type failureNotes struct {
-	mu    sync.Mutex
-	notes []string
+	mu     sync.Mutex
+	notes  []string
+	counts map[string]int
 }
 
-func (n *failureNotes) add(note string) {
+func (n *failureNotes) add(bucketName, note string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	n.notes = append(n.notes, note)
+	if n.counts == nil {
+		n.counts = make(map[string]int)
+	}
+	n.counts[bucketName]++
+	if n.counts[bucketName] <= maxNotesPerBucket {
+		n.notes = append(n.notes, note)
+	}
 }
 
 func (n *failureNotes) list() []string {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return append([]string(nil), n.notes...)
+	out := append([]string(nil), n.notes...)
+
+	var suppressed []string
+	for name, count := range n.counts {
+		if count > maxNotesPerBucket {
+			suppressed = append(suppressed, name)
+		}
+	}
+	sort.Strings(suppressed)
+	for _, name := range suppressed {
+		out = append(out, fmt.Sprintf("bucket %q: %d more failures suppressed", name, n.counts[name]-maxNotesPerBucket))
+	}
+	return out
 }
 
 // notingShardSource wraps a real BlockSource so a read failure is noted in
@@ -100,7 +129,7 @@ type notingShardSource struct {
 func (t *notingShardSource) ReadBlock(idx uint64, buf []byte) error {
 	err := t.inner.ReadBlock(idx, buf)
 	if err != nil {
-		t.notes.add(fmt.Sprintf("bucket %q: read failed: %v", t.bucketName, err))
+		t.notes.add(t.bucketName, fmt.Sprintf("bucket %q: read failed: %v", t.bucketName, err))
 	}
 	return err
 }

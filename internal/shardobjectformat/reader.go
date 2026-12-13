@@ -69,12 +69,15 @@ func (r *Reader) ReadBlock(idx uint64, buf []byte) error {
 		r.closeStream()
 		err = r.readRanged(idx, buf)
 	}
-	if err != nil {
-		return err
-	}
+	// readFrame always consumes a full frame's bytes before reporting a
+	// checksum mismatch, so this source is correctly positioned for
+	// idx+1 whether this read succeeded or only failed its checksum -
+	// only a genuine stream error (handled by closing the stream, see
+	// readSequential) leaves the position unknown, and this source is
+	// retired by the caller in that case regardless.
 	r.haveLast = true
 	r.lastIdx = idx
-	return nil
+	return err
 }
 
 // CheckSize returns an error if actual does not match the object size
@@ -127,12 +130,16 @@ func (r *Reader) readSequential(idx uint64, buf []byte) error {
 			return err
 		}
 	}
-	if err := r.readFrame(r.stream, idx, buf); err != nil {
+	err := r.readFrame(r.stream, idx, buf)
+	if err != nil && !errors.Is(err, zerrors.ErrBlockChecksum) {
+		// Unlike a checksum mismatch, a genuine stream error may not
+		// have consumed a full frame's bytes, so the stream's position
+		// is no longer known to be correct for the next block.
 		r.closeStream()
 		return err
 	}
 	r.streamNext = idx + 1
-	return nil
+	return err
 }
 
 // openSequentialStream lazily opens the stream used for sequential

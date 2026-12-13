@@ -100,6 +100,47 @@ func TestReaderSpareShardAccess(t *testing.T) {
 	}
 }
 
+// TestReaderChecksumMiss_KeepsSequentialStreamOpen checks that a block
+// checksum failure mid-sequential-read does not force the next block to
+// reopen a fresh ranged read: the frame's bytes are fully consumed
+// regardless of whether the checksum matched, so the stream stays
+// correctly positioned for the following block.
+func TestReaderChecksumMiss_KeepsSequentialStreamOpen(t *testing.T) {
+	bs, n := 4, 5
+	h := testHeader(uint32(bs), 2, uint64(n)*4*uint64(bs))
+	blocks := randomBlocks(n, bs, 99)
+	data := buildObject(t, h, blocks)
+
+	// Corrupt one byte inside block 1's frame (past its CRC prefix), so
+	// only that block's checksum fails.
+	block1Off := BlockOffset(h, 1) + 4
+	data[block1Off] ^= 0xFF
+
+	co := &countingOpener{data: data}
+	r := NewReader(co.Open, h)
+	buf := make([]byte, bs)
+
+	for idx := uint64(0); idx < uint64(n); idx++ {
+		err := r.ReadBlock(idx, buf)
+		if idx == 1 {
+			if !errors.Is(err, zerrors.ErrBlockChecksum) {
+				t.Fatalf("ReadBlock(1): expected ErrBlockChecksum, got %v", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("ReadBlock(%d): %v", idx, err)
+		}
+		if !bytes.Equal(buf, blocks[idx]) {
+			t.Fatalf("block %d mismatch", idx)
+		}
+	}
+
+	if len(co.calls) != 1 {
+		t.Fatalf("Opener calls = %d, want 1 (one sequential stream covering the whole object, including past the checksum miss): %+v", len(co.calls), co.calls)
+	}
+}
+
 // TestReaderDetectsEveryByteFlip flips one bit of every byte position of
 // a small shard object in turn (header and both frames) and checks that
 // the right error surfaces at the right block, never silent success.

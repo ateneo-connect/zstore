@@ -185,6 +185,70 @@ func TestDownloadFile_RepeatedChecksumMissesInOneShard_StillSucceeds(t *testing.
 	}
 }
 
+// TestDownloadFile_ShardRetiresAfterMaxChecksumMisses corrupts every
+// stripe of one shard - far more than maxChecksumMisses, though each
+// stripe individually only ever has this one bad block, well within
+// parity. The shard must be retired after maxChecksumMisses misses (a
+// log entry says so) and the rest of the object recovered via a spare,
+// rather than reporting one checksum-miss note per corrupt block forever.
+func TestDownloadFile_ShardRetiresAfterMaxChecksumMisses(t *testing.T) {
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
+	ctx := context.Background()
+	p := testParams()
+
+	data := makeTestData(1200)
+	key := "unittest/many-checksum-misses.bin"
+	if err := fileService.UploadFile(ctx, key, tempFileWithData(t, data), p); err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+	meta, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))
+	if err != nil {
+		t.Fatalf("GetMetadata: %v", err)
+	}
+
+	store, shardKey := shardStoreAndKey(t, fileService, stores, meta, 0)
+	raw, ok := store.Get(shardKey)
+	if !ok {
+		t.Fatalf("shard object missing before corruption")
+	}
+	header := shardHeader(meta.DataShards, meta.ParityShards, 0, uint32(meta.BlockSize), meta.UploadID, meta.OriginalSize)
+	stripes := int(shardobjectformat.StripeCount(header))
+	if stripes <= maxChecksumMisses {
+		t.Fatalf("test needs more than %d stripes, got %d", maxChecksumMisses, stripes)
+	}
+
+	corrupted := raw
+	for stripeIdx := 0; stripeIdx < stripes; stripeIdx++ {
+		corrupted = flipByte(corrupted, blockDataOffset(int(meta.BlockSize), stripeIdx))
+	}
+	store.Put(shardKey, corrupted)
+
+	hook := test.NewGlobal()
+	defer hook.Reset()
+	prevLevel := log.GetLevel()
+	log.SetLevel(log.WarnLevel)
+	defer log.SetLevel(prevLevel)
+
+	var out bytes.Buffer
+	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
+		t.Fatalf("DownloadFile with every block of one shard corrupted: %v", err)
+	}
+	if !bytes.Equal(out.Bytes(), data) {
+		t.Fatal("round trip mismatch after a shard was retired mid-download")
+	}
+
+	var retired bool
+	for _, e := range hook.AllEntries() {
+		if strings.Contains(e.Message, "retired after") && strings.Contains(e.Message, shardKey) {
+			retired = true
+			break
+		}
+	}
+	if !retired {
+		t.Error("expected a log entry reporting the shard was retired after too many checksum misses")
+	}
+}
+
 func TestDownloadFile_BadBlocksAcrossDifferentShards_WithinParity_Succeeds(t *testing.T) {
 	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()

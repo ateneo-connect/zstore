@@ -666,6 +666,43 @@ func TestDownloadFile_CancelledContext(t *testing.T) {
 	}
 }
 
+// TestFailureNotes_CapsPerBucket checks that failureNotes keeps at most
+// maxNotesPerBucket notes for any one bucket, replacing the rest with a
+// single "N more suppressed" summary line, so a badly damaged shard or a
+// bucket behind several failing shards cannot blow up the final error.
+func TestFailureNotes_CapsPerBucket(t *testing.T) {
+	n := &failureNotes{}
+	for i := 0; i < maxNotesPerBucket+5; i++ {
+		n.add("bucket-a", fmt.Sprintf("bucket-a failure %d", i))
+	}
+	for i := 0; i < 2; i++ {
+		n.add("bucket-b", fmt.Sprintf("bucket-b failure %d", i))
+	}
+
+	var aCount, bCount int
+	var suppressed bool
+	for _, note := range n.list() {
+		if strings.Contains(note, "bucket-a failure") {
+			aCount++
+		}
+		if strings.Contains(note, "bucket-b failure") {
+			bCount++
+		}
+		if strings.Contains(note, `"bucket-a"`) && strings.Contains(note, "more failures suppressed") {
+			suppressed = true
+		}
+	}
+	if aCount != maxNotesPerBucket {
+		t.Errorf("bucket-a notes = %d, want %d (capped)", aCount, maxNotesPerBucket)
+	}
+	if bCount != 2 {
+		t.Errorf("bucket-b notes = %d, want 2 (under the cap, not suppressed)", bCount)
+	}
+	if !suppressed {
+		t.Error("expected a suppressed-count summary line naming bucket-a")
+	}
+}
+
 // TestDownloadFile_UnsupportedFormatVersionRejected checks that a stored
 // item carrying any format_version other than domain.FormatVersion is
 // rejected with a clear error instead of being read some other way: every

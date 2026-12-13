@@ -26,6 +26,14 @@ import (
 // shard. Fixed default, no flag.
 const readStallTimeout = 60 * time.Second
 
+// maxChecksumMisses is how many block checksum mismatches one shard
+// tolerates in a single download before it is retired for the rest of the
+// object (the same way a stream-level failure already retires a shard):
+// a shard readable but corrupt in many blocks would otherwise degrade to
+// one checksum-miss note per bad block for the rest of the object instead
+// of giving up and handing its slot to a spare. Fixed default, no flag.
+const maxChecksumMisses = 8
+
 // shardHeader builds the header a shard object at this position is
 // expected to carry, for both the write side (so the header actually
 // written matches) and the read side (so Reader.Validate catches a shard
@@ -88,6 +96,14 @@ type formattedShardSource struct {
 	// size that disagrees with wantSize - every later open fails the same
 	// way without a further OpenReader call.
 	sizeErr error
+
+	// checksumMisses counts this shard's block checksum failures across
+	// the whole download. retiredErr latches once that count reaches
+	// maxChecksumMisses, so every later read fails the same way, without
+	// even attempting the read - the caller (Decoder) sees a non-checksum
+	// error and retires this source for good.
+	checksumMisses int
+	retiredErr     error
 }
 
 // newReader (re)creates the Reader this source serves ReadBlock from,
@@ -129,8 +145,13 @@ func (s *formattedShardSource) open(off, n int64) (io.ReadCloser, error) {
 // missing for this read - a single transient failure shouldn't retire an
 // otherwise healthy shard for the rest of the download. A block checksum
 // mismatch is data damage, not a stream problem, so it is not retried
-// here.
+// here; after maxChecksumMisses of them, though, this shard is retired
+// for the rest of the download the same way a stream failure would be,
+// rather than reporting one checksum-miss note per bad block forever.
 func (s *formattedShardSource) ReadBlock(idx uint64, buf []byte) error {
+	if s.retiredErr != nil {
+		return s.retiredErr
+	}
 	err := s.reader.ReadBlock(idx, buf)
 	if err != nil && !errors.Is(err, zerrors.ErrBlockChecksum) {
 		log.Warnf("stripe %d: shard read failed, retrying once: bucket=%q key=%q: %v", idx, s.bucketName, s.key, err)
@@ -138,9 +159,18 @@ func (s *formattedShardSource) ReadBlock(idx uint64, buf []byte) error {
 		s.newReader()
 		err = s.reader.ReadBlock(idx, buf)
 	}
-	if err != nil {
-		log.Warnf("stripe %d: shard rejected: bucket=%q key=%q: %v", idx, s.bucketName, s.key, err)
+	if err == nil {
+		return nil
 	}
+	if errors.Is(err, zerrors.ErrBlockChecksum) {
+		s.checksumMisses++
+		if s.checksumMisses >= maxChecksumMisses {
+			s.retiredErr = fmt.Errorf("stripe %d: bucket=%q key=%q: retired after %d checksum misses (last: %v)", idx, s.bucketName, s.key, s.checksumMisses, err)
+			log.Warnf("%v", s.retiredErr)
+			return s.retiredErr
+		}
+	}
+	log.Warnf("stripe %d: shard rejected: bucket=%q key=%q: %v", idx, s.bucketName, s.key, err)
 	return err
 }
 
