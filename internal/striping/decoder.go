@@ -41,15 +41,20 @@ func NewDecoder(dataShards, parityShards, blockSize int) (*Decoder, error) {
 // 0..data_shards-1). A source error is treated one of two ways:
 //
 //   - zerrors.ErrBlockChecksum (a shard that is readable but whose block at
-//     this stripe is corrupt) is an erasure in this stripe only: a spare
-//     source fills in for just this stripe, and the next stripe tries the
-//     same source again at its own slot - a shard with one bad block
-//     elsewhere is otherwise still fully used.
+//     this stripe is corrupt) is an erasure in this stripe only: Decode
+//     tries spares from the unused pool, in order, until one succeeds or
+//     the pool is exhausted, and the next stripe tries the original source
+//     again at its own slot - a shard with one bad block elsewhere is
+//     otherwise still fully used. A spare that itself fails with a
+//     non-checksum error during this is retired (see below); one that
+//     fails with its own checksum error is simply skipped in favor of the
+//     next spare, and may be tried again on a later stripe.
 //   - Any other error (the shard itself is unreachable, or its header or
 //     size is wrong) retires that source for the rest of the object and
 //     permanently hands its slot the next source from the unused pool (the
-//     parity shards and any further spares), never retrying a source that
-//     has already failed this way.
+//     parity shards and any further spares), trying each in turn until one
+//     succeeds or the pool is exhausted. A source retired this way, in
+//     either branch, is never tried again by any later stripe.
 //
 // If the unused pool is exhausted and a slot still has no data, the stripe -
 // and therefore the object - is unrecoverable: Decode returns an
@@ -72,6 +77,11 @@ func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error 
 	}
 	shards := make([][]byte, total)
 	used := make([]bool, total)
+	// retired marks a spare (pool entry) that has already failed with a
+	// non-checksum error, whether while borrowed transiently for a
+	// checksum miss or while permanently replacing a dead data source.
+	// Neither loop below tries a retired spare again.
+	retired := make([]bool, total)
 
 	// assigned[k] is the source index currently backing data slot k.
 	// Initially slot k reads from source k. A permanent failure (see
@@ -125,16 +135,20 @@ func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error 
 				for transientNext < len(pool) {
 					spareIdx := pool[transientNext]
 					transientNext++
-					if used[spareIdx] {
+					if used[spareIdx] || retired[spareIdx] {
 						continue
 					}
 					used[spareIdx] = true
 					spareBuf := backing[spareIdx]
-					if err2 := srcs[spareIdx].ReadBlock(idx, spareBuf); err2 == nil {
+					err2 := srcs[spareIdx].ReadBlock(idx, spareBuf)
+					if err2 == nil {
 						shards[spareIdx] = spareBuf
 						present++
+						break
 					}
-					break
+					if !errors.Is(err2, zerrors.ErrBlockChecksum) {
+						retired[spareIdx] = true
+					}
 				}
 				continue
 			}
@@ -145,16 +159,20 @@ func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error 
 				if transientNext < poolNext {
 					transientNext = poolNext
 				}
-				if used[spareIdx] {
+				if used[spareIdx] || retired[spareIdx] {
 					continue
 				}
 				assigned[k] = spareIdx
 				used[spareIdx] = true
 				spareBuf := backing[spareIdx]
-				if err2 := srcs[spareIdx].ReadBlock(idx, spareBuf); err2 == nil {
+				err2 := srcs[spareIdx].ReadBlock(idx, spareBuf)
+				if err2 == nil {
 					shards[spareIdx] = spareBuf
 					present++
 					break
+				}
+				if !errors.Is(err2, zerrors.ErrBlockChecksum) {
+					retired[spareIdx] = true
 				}
 			}
 		}

@@ -150,6 +150,162 @@ func TestDecode_TooManyChecksumMissesInOneStripe_FailsUnrecoverable(t *testing.T
 	}
 }
 
+// scriptedSource is a BlockSource whose failure mode is fully controlled:
+// either every read fails with a non-checksum error (unavailable), or
+// specific block indices fail with zerrors.ErrBlockChecksum and everything
+// else succeeds from an in-memory block list.
+type scriptedSource struct {
+	blocks      [][]byte
+	checksumBad map[uint64]bool
+	unavailable bool
+	reads       []uint64
+}
+
+func (s *scriptedSource) ReadBlock(idx uint64, buf []byte) error {
+	s.reads = append(s.reads, idx)
+	if s.unavailable {
+		return errors.New("shard unavailable")
+	}
+	if s.checksumBad[idx] {
+		return fmt.Errorf("corrupt block %d: %w", idx, zerrors.ErrBlockChecksum)
+	}
+	if idx >= uint64(len(s.blocks)) || s.blocks[idx] == nil {
+		return errors.New("no block")
+	}
+	copy(buf, s.blocks[idx])
+	return nil
+}
+
+func newScriptedChecksumSource(blocks [][]byte, badIdxs ...uint64) *scriptedSource {
+	bad := make(map[uint64]bool, len(badIdxs))
+	for _, i := range badIdxs {
+		bad[i] = true
+	}
+	return &scriptedSource{blocks: blocks, checksumBad: bad}
+}
+
+// TestDecode_ChecksumMissWithFirstSpareUnavailable_SucceedsWithSecondSpare
+// covers the §4.1 fix directly: a checksum miss must keep trying spares
+// until one succeeds, not stop at the first spare whether or not it works.
+func TestDecode_ChecksumMissWithFirstSpareUnavailable_SucceedsWithSecondSpare(t *testing.T) {
+	data := make([]byte, testBlock*testData)
+	rand.New(rand.NewSource(21)).Read(data)
+	blocks := encodeToMemory(t, data, testBlock)
+
+	dec, err := NewDecoder(testData, testParity, testBlock)
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+
+	srcs := newMemSources(blocks)
+	srcs[0] = newScriptedChecksumSource(blocks[0], 0) // checksum miss on the only stripe
+	firstSpare := &scriptedSource{unavailable: true}
+	srcs[4] = firstSpare // pool[0]: unavailable
+
+	var out bytes.Buffer
+	if err := dec.Decode(srcs, &out, int64(len(data))); err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if !bytes.Equal(out.Bytes(), data) {
+		t.Fatal("round trip mismatch: checksum miss should recover via the second spare")
+	}
+	if len(firstSpare.reads) != 1 {
+		t.Fatalf("first spare was read %d times, want exactly 1", len(firstSpare.reads))
+	}
+}
+
+// TestDecode_SpareUnavailableThenLaterChecksumMiss_SkipsRetiredSpare checks
+// that a spare which fails during a checksum-miss fallback is retired for
+// the rest of the decode, not just skipped for the rest of that stripe:
+// a later, unrelated checksum miss must go straight to the next spare
+// without calling the known-dead one again.
+func TestDecode_SpareUnavailableThenLaterChecksumMiss_SkipsRetiredSpare(t *testing.T) {
+	data := make([]byte, testBlock*testData*2) // 2 stripes
+	rand.New(rand.NewSource(22)).Read(data)
+	blocks := encodeToMemory(t, data, testBlock)
+
+	dec, err := NewDecoder(testData, testParity, testBlock)
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+
+	srcs := newMemSources(blocks)
+	srcs[0] = newScriptedChecksumSource(blocks[0], 0) // checksum miss at stripe 0
+	srcs[1] = newScriptedChecksumSource(blocks[1], 1) // checksum miss at stripe 1
+	deadSpare := &scriptedSource{unavailable: true}
+	srcs[4] = deadSpare // pool[0]: unavailable throughout
+
+	var out bytes.Buffer
+	if err := dec.Decode(srcs, &out, int64(len(data))); err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if !bytes.Equal(out.Bytes(), data) {
+		t.Fatal("round trip mismatch across two stripes with one retired spare")
+	}
+	if len(deadSpare.reads) != 1 {
+		t.Fatalf("retired spare was read %d times, want exactly 1 (never retried on the later stripe)", len(deadSpare.reads))
+	}
+}
+
+// TestDecode_DataShardRetiredPlusChecksumMissPlusOneMoreSpareMissing checks
+// that once one permanent failure has consumed one spare, a later checksum
+// miss that needs the only remaining spare - which is itself unavailable -
+// fails that stripe as unrecoverable rather than looping or succeeding
+// incorrectly.
+func TestDecode_DataShardRetiredPlusChecksumMissPlusOneMoreSpareMissing(t *testing.T) {
+	data := make([]byte, testBlock*testData*2) // 2 stripes
+	rand.New(rand.NewSource(23)).Read(data)
+	blocks := encodeToMemory(t, data, testBlock)
+
+	dec, err := NewDecoder(testData, testParity, testBlock)
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+
+	srcs := newMemSources(blocks)
+	srcs[0].(*memSource).fail = true                  // data shard permanently down
+	srcs[1] = newScriptedChecksumSource(blocks[1], 1) // checksum miss at stripe 1 only
+	srcs[5] = &scriptedSource{unavailable: true}      // the only spare left after shard 0 consumes pool[0]
+
+	var out bytes.Buffer
+	err = dec.Decode(srcs, &out, int64(len(data)))
+	if err == nil {
+		t.Fatal("expected an error when the only remaining spare is also unavailable, got nil")
+	}
+	if !errors.Is(err, zerrors.ErrStripeUnrecoverable) {
+		t.Fatalf("expected ErrStripeUnrecoverable, got: %v", err)
+	}
+}
+
+// TestDecode_MoreDamageThanParityAllows_StillFailsUnrecoverable mixes a
+// checksum miss with an unavailable shard, exceeding parity in one stripe,
+// to confirm the retry loop still terminates and fails rather than
+// succeeding incorrectly or hanging.
+func TestDecode_MoreDamageThanParityAllows_StillFailsUnrecoverable(t *testing.T) {
+	data := make([]byte, testBlock*testData)
+	rand.New(rand.NewSource(24)).Read(data)
+	blocks := encodeToMemory(t, data, testBlock)
+
+	dec, err := NewDecoder(testData, testParity, testBlock)
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+
+	srcs := newMemSources(blocks)
+	srcs[0] = newScriptedChecksumSource(blocks[0], 0) // checksum miss
+	srcs[1] = &scriptedSource{unavailable: true}      // unavailable
+	srcs[2] = newScriptedChecksumSource(blocks[2], 0) // checksum miss - 3 problems, only 2 parity
+
+	var out bytes.Buffer
+	err = dec.Decode(srcs, &out, int64(len(data)))
+	if err == nil {
+		t.Fatal("expected an error with more damage than parity allows, got nil")
+	}
+	if !errors.Is(err, zerrors.ErrStripeUnrecoverable) {
+		t.Fatalf("expected ErrStripeUnrecoverable, got: %v", err)
+	}
+}
+
 // TestDecode_PermanentFailureStaysRetired checks that a
 // non-checksum failure (the shard itself unreachable) is never retried:
 // after it fails once, every later stripe goes straight to its
