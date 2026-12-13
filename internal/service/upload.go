@@ -99,8 +99,12 @@ type UploadParams struct {
 	// Progress, if non-nil, receives every byte the encoder reads from
 	// the source file - one Write call per chunk, in order - so a caller
 	// can drive a single whole-file progress bar without this package
-	// depending on any particular progress-bar library. Re-read from the
-	// start on each retry attempt (see uploadRetryLimit).
+	// depending on any particular progress-bar library. The source file
+	// is re-read from the start on each retry attempt (see
+	// uploadRetryLimit); if Progress also implements Reset() (as
+	// *progressbar.ProgressBar does), it is reset at the start of every
+	// attempt so a retry's bytes are never counted on top of a previous
+	// attempt's.
 	Progress io.Writer
 }
 
@@ -221,6 +225,10 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 			return fmt.Errorf("generate upload id: %w", err)
 		}
 		seed = placement.SeedFromUploadID(uploadID)
+
+		if resetter, ok := p.Progress.(interface{ Reset() }); ok {
+			resetter.Reset()
+		}
 
 		m := uploadMeta{
 			prefix: prefix, fileName: fileName, uploadID: uploadID,

@@ -119,6 +119,70 @@ func TestUploadFile_ProgressReceivesBytesRead(t *testing.T) {
 	}
 }
 
+// resettableCountingWriter is a countingWriter that also implements
+// Reset(), as *progressbar.ProgressBar does, and records every call plus
+// the running total's peak, so a test can check UploadFile resets it at
+// the start of each retry attempt instead of letting a later attempt's
+// bytes pile on top of an earlier failed one's.
+type resettableCountingWriter struct {
+	countingWriter
+	resets int
+	peak   int64
+}
+
+func (w *resettableCountingWriter) Write(p []byte) (int, error) {
+	n, err := w.countingWriter.Write(p)
+	if c := w.Count(); c > w.peak {
+		w.peak = c
+	}
+	return n, err
+}
+
+func (w *resettableCountingWriter) Reset() {
+	w.countingWriter.mu.Lock()
+	w.countingWriter.n = 0
+	w.countingWriter.mu.Unlock()
+	w.resets++
+}
+
+// TestUploadFile_ProgressResetsOnEachRetryAttempt covers C6: a progress
+// sink that implements Reset() must be reset at the start of every
+// attempt, including after a failed one, so a retry's bytes are never
+// counted on top of the failed attempt's - the running total must never
+// exceed the size of the file actually being read.
+func TestUploadFile_ProgressResetsOnEachRetryAttempt(t *testing.T) {
+	withUploadRetryBackoff(t, func(int) time.Duration { return 20 * time.Millisecond })
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
+	ctx := context.Background()
+
+	stores["bucket-b"].SetFailing(true)
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		stores["bucket-b"].SetFailing(false)
+	}()
+
+	data := makeTestData(900)
+	src := tempFileWithData(t, data)
+	key := "unittest/progress-reset.bin"
+
+	progress := &resettableCountingWriter{}
+	p := testParams()
+	p.Progress = progress
+	if err := fileService.UploadFile(ctx, key, src, p); err != nil {
+		t.Fatalf("UploadFile with a bucket recovering within the retry limit: %v", err)
+	}
+
+	if progress.resets == 0 {
+		t.Error("expected Progress.Reset() to be called at least once across retry attempts")
+	}
+	if progress.peak > int64(len(data)) {
+		t.Errorf("progress total peaked at %d bytes, want at most %d (the file size): a failed attempt's bytes were not reset before the next attempt", progress.peak, len(data))
+	}
+	if got, want := progress.Count(), int64(len(data)); got != want {
+		t.Errorf("progress ended at %d bytes, want %d", got, want)
+	}
+}
+
 // TestDownloadFile_ProgressReceivesBytesWritten checks that DownloadFile's
 // progress parameter is driven by exactly the bytes written to the
 // destination (item 9: the download progress bar counts bytes written).

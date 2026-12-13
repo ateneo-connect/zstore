@@ -33,20 +33,22 @@ var quiet bool
 
 // progressCloser is the subset of *progressbar.ProgressBar's API this
 // file needs: it satisfies io.Writer (so it can be passed straight as
-// UploadParams.Progress / DownloadFile's progress parameter) plus a
-// Finish call to print the bar's final line.
+// UploadParams.Progress / DownloadFile's progress parameter), Finish to
+// print the bar's final line on success, and Exit to stop it in place -
+// without filling it to 100% - on failure.
 type progressCloser interface {
 	io.Writer
 	Finish() error
+	Exit() error
 }
 
 // newProgressBar returns a single whole-file progress bar for size bytes
 // (-1 if unknown), writing to stderr, or a true nil interface if quiet -
 // in which case the caller's Progress/progress hook is a no-op. Callers
-// must defer Finish() themselves when the result is non-nil, so the
-// bar's final line is written even on an early os.Exit-free return (it
-// will not run if the process exits via os.Exit, same as any other
-// defer).
+// must call Finish() on success or Exit() on failure themselves when the
+// result is non-nil - never deferred, since the outcome isn't known yet
+// at creation time and a deferred call would not run across an
+// os.Exit anyway.
 func newProgressBar(size int64, quiet bool, description string) progressCloser {
 	if quiet {
 		return nil
@@ -153,18 +155,12 @@ var uploadCmd = &cobra.Command{
 			fmt.Printf("Error stating file: %v\n", err)
 			os.Exit(1)
 		}
-		bar := newProgressBar(stat.Size(), quiet, "uploading")
-		if bar != nil {
-			defer bar.Finish()
-		}
 
-		err = fileService.UploadFile(context.Background(), key, file, service.UploadParams{
+		if err := uploadFile(context.Background(), key, file, stat.Size(), service.UploadParams{
 			DataShards:   dataShards,
 			ParityShards: parityShards,
 			BlockSize:    defaultBlockSize,
-			Progress:     bar,
-		})
-		if err != nil {
+		}, quiet); err != nil {
 			fmt.Printf("Error uploading file: %v\n", err)
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupWaitTimeout)
 			defer cancel()
@@ -175,6 +171,27 @@ var uploadCmd = &cobra.Command{
 		}
 		fmt.Printf("File uploaded successfully: %s -> %s\n", filePath, key)
 	},
+}
+
+// uploadFile runs UploadFile for key against src, driving a single
+// whole-file progress bar (unless quiet): it finishes (fills to 100%)
+// only if the upload actually succeeds, and exits in place - never
+// reaching 100% - on any failure, including one left by an exhausted
+// retry limit.
+func uploadFile(ctx context.Context, key string, src *os.File, size int64, p service.UploadParams, quiet bool) error {
+	bar := newProgressBar(size, quiet, "uploading")
+	p.Progress = bar
+
+	if err := fileService.UploadFile(ctx, key, src, p); err != nil {
+		if bar != nil {
+			bar.Exit()
+		}
+		return err
+	}
+	if bar != nil {
+		bar.Finish()
+	}
+	return nil
 }
 
 var uploadRawCmd = &cobra.Command{
@@ -260,7 +277,10 @@ var uploadRawCmd = &cobra.Command{
 // whole-file progress bar tracks bytes written to the output; it starts
 // as a byte-count spinner (its total isn't known here, without a second
 // metadata lookup) and becomes a percentage once DownloadFile reads the
-// object's metadata and sets it via ProgressTotal.
+// object's metadata and sets it via ProgressTotal. The bar finishes (fills
+// to 100%) only if the download actually succeeds; any failure exits it
+// in place instead, so a stripe-unrecoverable or hash-mismatch error is
+// never followed by a bar reading 100%.
 func downloadToFile(ctx context.Context, key, outputPath string, quiet bool) error {
 	if info, err := os.Stat(outputPath); err == nil && !info.Mode().IsRegular() {
 		return fmt.Errorf("output must be a regular file")
@@ -275,27 +295,39 @@ func downloadToFile(ctx context.Context, key, outputPath string, quiet bool) err
 	partialPath := outFile.Name()
 
 	bar := newProgressBar(-1, quiet, "downloading")
-	if bar != nil {
-		defer bar.Finish()
-	}
 
 	if err := fileService.DownloadFile(ctx, key, outFile, bar); err != nil {
+		if bar != nil {
+			bar.Exit()
+		}
 		outFile.Close()
 		os.Remove(partialPath)
 		return err
 	}
 	if err := outFile.Sync(); err != nil {
+		if bar != nil {
+			bar.Exit()
+		}
 		outFile.Close()
 		os.Remove(partialPath)
 		return fmt.Errorf("sync %s: %w", partialPath, err)
 	}
 	if err := outFile.Close(); err != nil {
+		if bar != nil {
+			bar.Exit()
+		}
 		os.Remove(partialPath)
 		return fmt.Errorf("close %s: %w", partialPath, err)
 	}
 	if err := os.Rename(partialPath, outputPath); err != nil {
+		if bar != nil {
+			bar.Exit()
+		}
 		os.Remove(partialPath)
 		return fmt.Errorf("rename %s to %s: %w", partialPath, outputPath, err)
+	}
+	if bar != nil {
+		bar.Finish()
 	}
 	return nil
 }
