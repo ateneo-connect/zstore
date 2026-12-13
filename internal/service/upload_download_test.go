@@ -17,6 +17,8 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	log "github.com/sirupsen/logrus"
+	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/zzenonn/zstore/internal/domain"
 	zerrors "github.com/zzenonn/zstore/internal/errors"
 	"github.com/zzenonn/zstore/internal/placement"
@@ -1045,6 +1047,121 @@ func TestUploadFile_OverwriteSurvivesFailedUpload(t *testing.T) {
 	}
 	if !bytes.Equal(out.Bytes(), dataA) {
 		t.Fatal("expected the original content to still be readable after a failed overwrite")
+	}
+}
+
+// warnHook captures logrus output at Warn level for the duration of fn,
+// for the S6 tests: failed shard deletions (overwrite cleanup, delete,
+// failed-attempt cleanup) must be visible at the default log level, not
+// buried at Debug.
+func warnHook(t *testing.T, fn func()) []string {
+	t.Helper()
+	hook := test.NewGlobal()
+	defer hook.Reset()
+	prevLevel := log.GetLevel()
+	log.SetLevel(log.WarnLevel)
+	defer log.SetLevel(prevLevel)
+
+	fn()
+
+	var msgs []string
+	for _, e := range hook.AllEntries() {
+		if e.Level == log.WarnLevel {
+			msgs = append(msgs, e.Message)
+		}
+	}
+	return msgs
+}
+
+func containsSubstring(msgs []string, substr string) bool {
+	for _, m := range msgs {
+		if strings.Contains(m, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestDeleteUploadAttemptShards_LogsUnavailableBucketAtWarn covers S6's
+// failed-attempt-cleanup case: a shard that can't even be attempted
+// because its bucket isn't registered must still be visible at Warn.
+func TestDeleteUploadAttemptShards_LogsUnavailableBucketAtWarn(t *testing.T) {
+	fileService, _ := newTestFileService(t, "bucket-a")
+
+	msgs := warnHook(t, func() {
+		fileService.deleteUploadAttemptShards(context.Background(), "unittest", "gone.bin", "deadbeef", 0, []string{"bucket-missing"}, 1)
+	})
+	if !containsSubstring(msgs, "bucket-missing") {
+		t.Errorf("expected a warn-level log naming bucket-missing, got: %v", msgs)
+	}
+}
+
+// TestDeleteShards_LogsUnavailableBucketAtWarn covers S6's delete case.
+func TestDeleteShards_LogsUnavailableBucketAtWarn(t *testing.T) {
+	fileService, _ := newTestFileService(t, "bucket-a")
+
+	meta := domain.ObjectMetadata{
+		Prefix: "unittest", FileName: "gone.bin",
+		UploadID: "deadbeef", DataShards: 1, ParityShards: 0,
+		PlacementStrategy: placement.RoundRobinStrategy,
+		Buckets:           []domain.BucketRef{{BucketName: "bucket-missing", StorageType: "s3"}},
+	}
+
+	var msgs []string
+	msgs = warnHook(t, func() {
+		if err := fileService.deleteShards(context.Background(), meta); err == nil {
+			t.Fatal("expected an error deleting shards from an unregistered bucket")
+		}
+	})
+	if !containsSubstring(msgs, "bucket-missing") {
+		t.Errorf("expected a warn-level log naming bucket-missing, got: %v", msgs)
+	}
+}
+
+// TestDeleteFile_FailingBucketLogsAtWarnAndKeepsMetadata covers S6's
+// delete case with an actual repository.Delete failure, and checks the
+// existing guarantee that the metadata item is kept when not every
+// shard could be deleted.
+func TestDeleteFile_FailingBucketLogsAtWarnAndKeepsMetadata(t *testing.T) {
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
+	ctx := context.Background()
+	key := "unittest/delete-warn.bin"
+	if err := fileService.UploadFile(ctx, key, tempFileWithData(t, makeTestData(500)), testParams()); err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+	stores["bucket-b"].SetFailing(true)
+
+	var msgs []string
+	msgs = warnHook(t, func() {
+		if err := fileService.DeleteFile(ctx, key); err == nil {
+			t.Fatal("expected an error deleting with one bucket failing")
+		}
+	})
+	if !containsSubstring(msgs, "delete") {
+		t.Errorf("expected a warn-level log about the failed shard delete, got: %v", msgs)
+	}
+	if _, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key)); err != nil {
+		t.Errorf("expected metadata to be kept after a failed delete, got: %v", err)
+	}
+}
+
+// TestDeletePreviousShards_LogsAtWarnOnFailure covers S6's overwrite
+// cleanup case.
+func TestDeletePreviousShards_LogsAtWarnOnFailure(t *testing.T) {
+	fileService, _ := newTestFileService(t, "bucket-a")
+
+	meta := domain.ObjectMetadata{
+		Prefix: "unittest", FileName: "prev.bin",
+		UploadID: "previous-upload-id", DataShards: 1, ParityShards: 0,
+		PlacementStrategy: placement.RoundRobinStrategy,
+		Buckets:           []domain.BucketRef{{BucketName: "bucket-missing", StorageType: "s3"}},
+	}
+
+	msgs := warnHook(t, func() {
+		fileService.deletePreviousShards(context.Background(), meta)
+	})
+	if !containsSubstring(msgs, "cleanup of previous upload") {
+		t.Errorf("expected a warn-level log about the failed overwrite cleanup, got: %v", msgs)
 	}
 }
 

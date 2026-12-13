@@ -581,7 +581,7 @@ func (s *FileService) deleteUploadAttemptShards(ctx context.Context, prefix, fil
 		bucketName := strat.ComputePlacement(bucketNames, seed, shard)
 		repo, err := s.placer.GetRepositoryForBucket(bucketName)
 		if err != nil {
-			log.Debugf("cleanup of failed upload %s shard %d: bucket %q unavailable: %v", uploadID, shard, bucketName, err)
+			log.Warnf("cleanup of failed upload %s shard %d: bucket %q unavailable: %v", uploadID, shard, bucketName, err)
 			continue
 		}
 		key := domain.ShardKey(prefix, fileName, uploadID, shard)
@@ -613,13 +613,13 @@ func (s *FileService) deleteShards(ctx context.Context, meta domain.ObjectMetada
 	for shard := 0; shard < total; shard++ {
 		repo, bucketName, err := s.resolveShardRepo(meta, seed, shard)
 		if err != nil || repo == nil {
-			log.Debugf("delete %s shard %d: bucket %q unavailable: %v", meta.UploadID, shard, bucketName, err)
+			log.Warnf("delete %s shard %d: bucket %q unavailable: %v", meta.UploadID, shard, bucketName, err)
 			failedBuckets[bucketName] = true
 			continue
 		}
 		key := domain.ShardKey(meta.Prefix, meta.FileName, meta.UploadID, shard)
 		if err := repo.Delete(ctx, key); err != nil && !objectstore.IsNotFound(err) {
-			log.Debugf("delete %s shard %d failed: %v", meta.UploadID, shard, err)
+			log.Warnf("delete %s shard %d failed: %v", meta.UploadID, shard, err)
 			failedBuckets[bucketName] = true
 		}
 	}
@@ -641,7 +641,7 @@ func (s *FileService) deleteShards(ctx context.Context, meta domain.ObjectMetada
 // surfaced to the caller.
 func (s *FileService) deletePreviousShards(ctx context.Context, meta domain.ObjectMetadata) {
 	if err := s.deleteShards(ctx, meta); err != nil {
-		log.Debugf("cleanup of previous upload %s: %v", meta.UploadID, err)
+		log.Warnf("cleanup of previous upload %s: %v", meta.UploadID, err)
 	}
 }
 
