@@ -21,9 +21,11 @@ import (
 	"github.com/zzenonn/zstore/internal/striping"
 )
 
-// readStallTimeout is how long one ranged read may go without producing
-// any bytes before it is cancelled and treated as a read failure on that
-// shard. Fixed default, no flag.
+// readStallTimeout is how long opening a ranged read, or one Read against
+// an already-open one, may go without returning before it is cancelled
+// and treated as a read failure on that shard. The same bound is used on
+// upload for a shard whose pipe write makes no progress (see
+// stallGuardWriter). Fixed default, no flag.
 const readStallTimeout = 60 * time.Second
 
 // maxChecksumMisses is how many block checksum mismatches one shard
@@ -76,7 +78,8 @@ func newShardWriter(w io.Writer, h shardobjectformat.Header) (striping.BlockWrit
 func newShardSource(ctx context.Context, repo objectstore.ObjectRepository, bucketName, key string, want shardobjectformat.Header) striping.BlockSource {
 	s := &formattedShardSource{
 		ctx: ctx, repo: repo, bucketName: bucketName, key: key, want: want,
-		wantSize: shardobjectformat.ObjectSize(want),
+		wantSize:     shardobjectformat.ObjectSize(want),
+		stallTimeout: readStallTimeout,
 	}
 	s.newReader()
 	return s
@@ -89,6 +92,12 @@ type formattedShardSource struct {
 	key        string
 	want       shardobjectformat.Header
 	wantSize   int64
+
+	// stallTimeout bounds both opening a ranged read (open) and each
+	// Read against the stream it returns (stallGuardReader). A field,
+	// not the readStallTimeout constant used directly, so tests can
+	// inject a short timeout instead of waiting out the real one.
+	stallTimeout time.Duration
 
 	reader *shardobjectformat.Reader
 
@@ -113,30 +122,59 @@ func (s *formattedShardSource) newReader() {
 	s.reader = shardobjectformat.NewReader(s.open, s.want)
 }
 
-// open implements shardobjectformat.Opener over repo.OpenReader, wrapping
-// the returned stream with a per-read stall guard (readStallTimeout) and
-// latching a permanent error the first time the backend reports a total
-// object size that disagrees with what the header implies: an object
-// stored with the wrong number of stripes (truncated, or with extra
-// trailing bytes) is invalid regardless of which individual blocks within
-// it still check out.
+// openResult carries OpenReader's return values across the goroutine
+// open starts to bound the call by stallTimeout.
+type openResult struct {
+	rc    io.ReadCloser
+	total int64
+	err   error
+}
+
+// open implements shardobjectformat.Opener over repo.OpenReader, bounding
+// the call itself by stallTimeout (a hung GET that never returns headers
+// must not hang the whole download any more than a stall partway through
+// the body would) and wrapping the returned stream with a per-read stall
+// guard, and latching a permanent error the first time the backend
+// reports a total object size that disagrees with what the header
+// implies: an object stored with the wrong number of stripes (truncated,
+// or with extra trailing bytes) is invalid regardless of which individual
+// blocks within it still check out.
+//
+// OpenReader runs in its own goroutine so a timeout can be detected
+// without depending on the backend noticing ctx's cancellation on its
+// own; cancelling readCtx (done either way) is still what actually makes
+// a well-behaved backend's call return.
 func (s *formattedShardSource) open(off, n int64) (io.ReadCloser, error) {
 	if s.sizeErr != nil {
 		return nil, s.sizeErr
 	}
 	readCtx, cancel := context.WithCancel(s.ctx)
-	rc, total, err := s.repo.OpenReader(readCtx, s.key, off, n)
-	if err != nil {
+
+	done := make(chan openResult, 1)
+	go func() {
+		rc, total, err := s.repo.OpenReader(readCtx, s.key, off, n)
+		done <- openResult{rc, total, err}
+	}()
+
+	var res openResult
+	select {
+	case res = <-done:
+	case <-time.After(s.stallTimeout):
 		cancel()
-		return nil, err
+		res = <-done
 	}
-	if total >= 0 && total != s.wantSize {
-		rc.Close()
+
+	if res.err != nil {
 		cancel()
-		s.sizeErr = fmt.Errorf("shard object size %d, want %d", total, s.wantSize)
+		return nil, res.err
+	}
+	if res.total >= 0 && res.total != s.wantSize {
+		res.rc.Close()
+		cancel()
+		s.sizeErr = fmt.Errorf("shard object size %d, want %d", res.total, s.wantSize)
 		return nil, s.sizeErr
 	}
-	return newStallGuardReader(rc, cancel, readStallTimeout), nil
+	return newStallGuardReader(res.rc, cancel, s.stallTimeout), nil
 }
 
 // ReadBlock implements striping.BlockSource. A non-checksum read error
@@ -225,4 +263,32 @@ func (g *stallGuardReader) Close() error {
 	g.timer.Stop()
 	g.cancel()
 	return g.rc.Close()
+}
+
+// stallGuardWriter wraps one shard's upload pipe writer with a timer that
+// calls abort if timeout passes with a Write actually blocked and making
+// no progress - for example because the backend has stopped consuming
+// (a hung Upload call), leaving the pipe's other end never read. Without
+// this, that single shard's blocked Write would hang Encode, and so
+// every other shard, forever. Like stallGuardReader, the timer runs only
+// across a Write call: reset just before it starts, stopped the moment
+// it returns.
+type stallGuardWriter struct {
+	w       io.Writer
+	abort   func()
+	timeout time.Duration
+	timer   *time.Timer
+}
+
+func newStallGuardWriter(w io.Writer, abort func(), timeout time.Duration) *stallGuardWriter {
+	timer := time.AfterFunc(timeout, abort)
+	timer.Stop()
+	return &stallGuardWriter{w: w, abort: abort, timeout: timeout, timer: timer}
+}
+
+func (g *stallGuardWriter) Write(p []byte) (int, error) {
+	g.timer.Reset(g.timeout)
+	n, err := g.w.Write(p)
+	g.timer.Stop()
+	return n, err
 }

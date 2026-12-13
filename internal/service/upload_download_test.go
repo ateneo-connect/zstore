@@ -21,6 +21,7 @@ import (
 	zerrors "github.com/zzenonn/zstore/internal/errors"
 	"github.com/zzenonn/zstore/internal/placement"
 	"github.com/zzenonn/zstore/internal/repository/objectstore/memstore"
+	"github.com/zzenonn/zstore/internal/striping"
 )
 
 // newTestFileService builds a FileService backed by named in-memory
@@ -731,6 +732,64 @@ func TestUploadFile_RetryCleansUpFailedAttemptBeforeNextAttempt(t *testing.T) {
 	}
 	if stored != total {
 		t.Errorf("stores hold %d shard objects immediately after a recovered upload, want exactly %d (the successful attempt's, with no leftovers from the failed first attempt)", stored, total)
+	}
+}
+
+// stuckUploadRepo wraps a *memstore.Store but never reads from the
+// reader Upload is given: it blocks until ctx is done, simulating a
+// backend that has stopped consuming (a hung Upload call), the way S2
+// describes - the shard's pipe write then has no reader draining it.
+type stuckUploadRepo struct {
+	*memstore.Store
+}
+
+func (r *stuckUploadRepo) Upload(ctx context.Context, key string, _ io.Reader, quiet bool) (string, error) {
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+// TestUpload_ShardWriteStallFailsAttemptAsTransientError covers S2's
+// upload half: a shard whose pipe write makes no progress because the
+// backend stopped consuming must fail that attempt within
+// writeStallTimeout, as an ordinary (transient) error - not hang
+// forever.
+func TestUpload_ShardWriteStallFailsAttemptAsTransientError(t *testing.T) {
+	placer := placement.NewRoundRobinPlacer()
+	store := memstore.New("bucket-a", "s3")
+	if err := placer.RegisterBucket("bucket-a", &stuckUploadRepo{Store: store}); err != nil {
+		t.Fatalf("register bucket: %v", err)
+	}
+	fileService := NewFileService(placer, newMemMetadataRepo(), placement.RoundRobinStrategy)
+
+	data := makeTestData(200)
+	src := tempFileWithData(t, data)
+
+	enc, err := striping.NewEncoder(4, 2, 16)
+	if err != nil {
+		t.Fatalf("NewEncoder: %v", err)
+	}
+	uploadID := "stall-test-upload-id"
+	m := uploadMeta{
+		prefix: "unittest", fileName: "stall.bin", uploadID: uploadID,
+		seed: placement.SeedFromUploadID(uploadID), bucketNames: []string{"bucket-a"},
+		file:              src,
+		length:            int64(len(data)),
+		dataShards:        4,
+		parityShards:      2,
+		blockSize:         16,
+		encoder:           enc,
+		writeStallTimeout: 30 * time.Millisecond,
+	}
+
+	start := time.Now()
+	err = fileService.upload(context.Background(), m)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("expected an error when every shard's write stalls, got nil")
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("upload took %s to fail, want close to the 30ms stall timeout", elapsed)
 	}
 }
 
