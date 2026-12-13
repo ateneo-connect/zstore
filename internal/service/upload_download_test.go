@@ -966,6 +966,44 @@ func newFileServiceWithStores(t *testing.T, metadataRepo MetadataRepository, sto
 	return NewFileService(registry, metadataRepo, placement.RoundRobinStrategy)
 }
 
+// TestUploadFile_WarnsWhenBucketLossWouldLoseObject covers S6: with 2
+// buckets and a 4+2 configuration, round robin puts 3 shards in each
+// bucket - more than parity_shards (2) - so losing either bucket loses
+// the object. Upload must log one warning naming the shard/bucket
+// counts and still succeed.
+func TestUploadFile_WarnsWhenBucketLossWouldLoseObject(t *testing.T) {
+	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b")
+	ctx := context.Background()
+	key := "unittest/bucket-loss-warning.bin"
+
+	msgs := warnHook(t, func() {
+		if err := fileService.UploadFile(ctx, key, tempFileWithData(t, makeTestData(500)), testParams()); err != nil {
+			t.Fatalf("UploadFile: %v", err)
+		}
+	})
+	if !containsSubstring(msgs, "4+2") || !containsSubstring(msgs, "losing one bucket loses the object") {
+		t.Errorf("expected a warn-level log about unrecoverable bucket loss, got: %v", msgs)
+	}
+}
+
+// TestUploadFile_NoWarningWithEnoughBuckets covers S6's other half: with
+// enough buckets that round robin never puts more than parity_shards in
+// any one bucket, no warning is logged.
+func TestUploadFile_NoWarningWithEnoughBuckets(t *testing.T) {
+	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c", "bucket-d", "bucket-e", "bucket-f")
+	ctx := context.Background()
+	key := "unittest/bucket-loss-no-warning.bin"
+
+	msgs := warnHook(t, func() {
+		if err := fileService.UploadFile(ctx, key, tempFileWithData(t, makeTestData(500)), testParams()); err != nil {
+			t.Fatalf("UploadFile: %v", err)
+		}
+	})
+	if containsSubstring(msgs, "losing one bucket loses the object") {
+		t.Errorf("expected no bucket-loss warning with enough buckets, got: %v", msgs)
+	}
+}
+
 // TestPlacement_BucketAddedAfterUpload uploads with buckets [a b c]
 // and then downloads and deletes with a Placer that additionally has bucket
 // d registered. Both must still resolve placement from the upload-time

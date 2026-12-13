@@ -467,6 +467,29 @@ type uploadMeta struct {
 // already-started shard upload goroutine is waited for, so an early
 // return (for example a bucket lookup failing partway through opening
 // shards) never leaks a goroutine blocked on an unclosed pipe.
+// warnIfBucketLossUnrecoverable logs one warning if this attempt's
+// actual placement - computed the same way upload is about to place
+// every shard, so this holds for any placement strategy, not just
+// round robin - would put more than parityShards of the object's
+// shards in any single bucket: losing that one bucket would then lose
+// the object outright, which is exactly the failure striping is meant
+// to survive. Upload proceeds regardless; this only informs.
+func warnIfBucketLossUnrecoverable(strat placement.Placer, bucketNames []string, seed uint64, dataShards, parityShards int) {
+	total := dataShards + parityShards
+	counts := make(map[string]int, len(bucketNames))
+	maxCount := 0
+	for i := 0; i < total; i++ {
+		bucketName := strat.ComputePlacement(bucketNames, seed, i)
+		counts[bucketName]++
+		if counts[bucketName] > maxCount {
+			maxCount = counts[bucketName]
+		}
+	}
+	if maxCount > parityShards {
+		log.Warnf("%d+%d shards over %d bucket(s): losing one bucket loses the object", dataShards, parityShards, len(bucketNames))
+	}
+}
+
 func (s *FileService) upload(ctx context.Context, m uploadMeta) error {
 	total := m.dataShards + m.parityShards
 
@@ -518,6 +541,7 @@ func (s *FileService) upload(ctx context.Context, m uploadMeta) error {
 	if err != nil {
 		return fmt.Errorf("resolve placement strategy %q: %w", s.strategyName, err)
 	}
+	warnIfBucketLossUnrecoverable(strat, m.bucketNames, m.seed, m.dataShards, m.parityShards)
 
 	for i := 0; i < total; i++ {
 		bucketName := strat.ComputePlacement(m.bucketNames, m.seed, i)
