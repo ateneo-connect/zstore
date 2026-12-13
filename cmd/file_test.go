@@ -132,6 +132,35 @@ func withTestFileService(t *testing.T) (*service.FileService, map[string]*memsto
 	return svc, stores
 }
 
+// TestResolveUploadKey covers C4's CLI half: a bare "zs://" (parses to
+// an empty key) must be treated the same as a key ending in "/" - both
+// store the object under the source file's base name.
+func TestResolveUploadKey(t *testing.T) {
+	cases := []struct {
+		name     string
+		args     []string
+		filePath string
+		want     string
+	}{
+		{"no destination", []string{"src.bin"}, "/tmp/src.bin", "src.bin"},
+		{"zs:// (empty key)", []string{"src.bin", "zs://"}, "/tmp/src.bin", "src.bin"},
+		{"zs:/// (root, trailing slash)", []string{"src.bin", "zs:///"}, "/tmp/src.bin", "/src.bin"},
+		{"trailing slash with prefix", []string{"src.bin", "zs://a/"}, "/tmp/src.bin", "a/src.bin"},
+		{"explicit key unchanged", []string{"src.bin", "zs://a/b.bin"}, "/tmp/src.bin", "a/b.bin"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := resolveUploadKey(c.args, c.filePath)
+			if err != nil {
+				t.Fatalf("resolveUploadKey: %v", err)
+			}
+			if got != c.want {
+				t.Errorf("resolveUploadKey(%v, %q) = %q, want %q", c.args, c.filePath, got, c.want)
+			}
+		})
+	}
+}
+
 func TestDownloadToFile_WritesTempNextToOutputAndRenames(t *testing.T) {
 	svc, _ := withTestFileService(t)
 	ctx := context.Background()

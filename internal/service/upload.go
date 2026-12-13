@@ -19,6 +19,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -91,6 +92,25 @@ func validateShardBounds(dataShards, parityShards int, blockSize int64) error {
 	return nil
 }
 
+// validateObjectKey rejects a key domain.SplitKey would turn into a
+// nonsensical prefix/fileName pair: one that is empty once cleaned, or
+// whose final path element is ".", ".." or "/" - SplitKey (path.Dir plus
+// path.Base) does not reject any of these itself, so e.g. "a/.." would
+// otherwise silently become fileName "..". A key whose cleaned form
+// simply collapses a doubled slash (e.g. "a//b" -> "a/b") is left alone:
+// that is an alias for the clean key, not an invalid one.
+func validateObjectKey(key string) error {
+	cleaned := path.Clean(key)
+	if cleaned == "" {
+		return fmt.Errorf("%w: %q", zerrors.ErrInvalidObjectKey, key)
+	}
+	switch path.Base(cleaned) {
+	case ".", "..", "/":
+		return fmt.Errorf("%w: %q", zerrors.ErrInvalidObjectKey, key)
+	}
+	return nil
+}
+
 // UploadParams carries the knobs for the streaming upload path.
 type UploadParams struct {
 	DataShards   int
@@ -137,6 +157,9 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 	}
 	if len(s.unavailableBuckets) > 0 {
 		return fmt.Errorf("%w: %s", zerrors.ErrBucketUnavailable, strings.Join(s.unavailableBuckets, ", "))
+	}
+	if err := validateObjectKey(key); err != nil {
+		return err
 	}
 
 	prefix, fileName := domain.SplitKey(key)

@@ -67,6 +67,25 @@ func parseZsURL(zsURL string) (string, error) {
 	return strings.TrimPrefix(zsURL, "zs://"), nil
 }
 
+// resolveUploadKey works out the destination key for uploadCmd: args[1],
+// if given, parsed as a zs:// URL, or the source file's own base name
+// otherwise. A destination that is empty (a bare "zs://", the bucket
+// root) or ends in "/" stores the object under the source file's name,
+// the same way upload-raw's s3://.../ and gs://.../ destinations do.
+func resolveUploadKey(args []string, filePath string) (string, error) {
+	if len(args) < 2 {
+		return filepath.Base(filePath), nil
+	}
+	key, err := parseZsURL(args[1])
+	if err != nil {
+		return "", err
+	}
+	if key == "" || strings.HasSuffix(key, "/") {
+		key = key + filepath.Base(filePath)
+	}
+	return key, nil
+}
+
 // listingPrefix maps a prefix parsed from a zs:// URL to what ListFiles
 // must actually be queried with: a request for the bucket root ("")
 // becomes domain.RootPrefix, the prefix a root-level object is actually
@@ -128,23 +147,10 @@ var uploadCmd = &cobra.Command{
 		requireBuckets()
 		filePath := args[0]
 
-		// Auto-detect destination if not provided or if destination ends with /
-		var key string
-		if len(args) == 2 {
-			// Parse zs:// URL to extract key
-			var err error
-			key, err = parseZsURL(args[1])
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				os.Exit(1)
-			}
-			// If key ends with /, append filename
-			if strings.HasSuffix(key, "/") {
-				key = key + filepath.Base(filePath)
-			}
-		} else {
-			// Use source filename as destination key
-			key = filepath.Base(filePath)
+		key, err := resolveUploadKey(args, filePath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
 		}
 
 		file, err := os.Open(filePath)

@@ -1516,6 +1516,42 @@ func TestUploadFile_RootLevelKey_ListableAtRootPrefix(t *testing.T) {
 	}
 }
 
+// TestUploadFile_RejectsBadKeys covers C4: a key that would make
+// domain.SplitKey produce a nonsensical fileName ("", "/", "a/..",
+// which all end up with a base of ".", ".." or "/") must be rejected
+// with a clear error naming the key, rather than silently uploaded
+// under that base. "a//b" is left alone: it is a valid alias for "a/b",
+// not an invalid key.
+func TestUploadFile_RejectsBadKeys(t *testing.T) {
+	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b")
+	ctx := context.Background()
+
+	for _, key := range []string{"", "/", "a/..", "."} {
+		t.Run(key, func(t *testing.T) {
+			src := tempFileWithData(t, makeTestData(200))
+			err := fileService.UploadFile(ctx, key, src, testParams())
+			if !errors.Is(err, zerrors.ErrInvalidObjectKey) {
+				t.Fatalf("UploadFile(%q): got %v, want ErrInvalidObjectKey", key, err)
+			}
+		})
+	}
+
+	// "a//b" aliases the clean key "a/b" and must succeed, storing the
+	// object exactly as "a/b" would.
+	data := makeTestData(300)
+	src := tempFileWithData(t, data)
+	if err := fileService.UploadFile(ctx, "a//b", src, testParams()); err != nil {
+		t.Fatalf("UploadFile(%q): unexpected error: %v", "a//b", err)
+	}
+	var out bytes.Buffer
+	if err := fileService.DownloadFile(ctx, "a/b", &out, nil); err != nil {
+		t.Fatalf("DownloadFile(%q): %v", "a/b", err)
+	}
+	if !bytes.Equal(out.Bytes(), data) {
+		t.Fatal("round trip mismatch: \"a//b\" did not alias \"a/b\"")
+	}
+}
+
 func TestUploadFile_RejectsEmptyFile(t *testing.T) {
 	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b")
 	ctx := context.Background()
