@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/schollz/progressbar/v3"
@@ -263,6 +264,16 @@ var uploadRawCmd = &cobra.Command{
 	},
 }
 
+// defaultFileMode returns the mode a newly created regular file gets by
+// default on this system: 0666 reduced by the process umask, the same
+// mode os.Create gives a file (unlike os.CreateTemp, which always uses
+// 0600 regardless of umask).
+func defaultFileMode() os.FileMode {
+	mask := syscall.Umask(0)
+	syscall.Umask(mask)
+	return os.FileMode(0666) &^ os.FileMode(mask)
+}
+
 // downloadToFile downloads key to outputPath: it writes to a fresh
 // temporary file next to outputPath (named "<base>.<random>.partial" via
 // os.CreateTemp, so two concurrent downloads to the same outputPath never
@@ -280,10 +291,22 @@ var uploadRawCmd = &cobra.Command{
 // object's metadata and sets it via ProgressTotal. The bar finishes (fills
 // to 100%) only if the download actually succeeds; any failure exits it
 // in place instead, so a stripe-unrecoverable or hash-mismatch error is
-// never followed by a bar reading 100%.
+// never followed by a bar reading 100%. Before the rename, the partial
+// file (os.CreateTemp always creates it 0600) is chmod'd to the mode a
+// new file would normally get (0666 &^ umask), or to outputPath's
+// existing mode when overwriting - a rename can't carry a mode over from
+// a different inode on its own.
 func downloadToFile(ctx context.Context, key, outputPath string, quiet bool) error {
-	if info, err := os.Stat(outputPath); err == nil && !info.Mode().IsRegular() {
-		return fmt.Errorf("output must be a regular file")
+	// The mode the renamed file should end up with: the existing file's
+	// mode when overwriting (os.Rename would otherwise lose it, since
+	// the partial file is a different inode), or the normal
+	// umask-reduced default for a new file.
+	mode := defaultFileMode()
+	if info, err := os.Stat(outputPath); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("output must be a regular file")
+		}
+		mode = info.Mode().Perm()
 	}
 
 	dir := filepath.Dir(outputPath)
@@ -303,6 +326,14 @@ func downloadToFile(ctx context.Context, key, outputPath string, quiet bool) err
 		outFile.Close()
 		os.Remove(partialPath)
 		return err
+	}
+	if err := outFile.Chmod(mode); err != nil {
+		if bar != nil {
+			bar.Exit()
+		}
+		outFile.Close()
+		os.Remove(partialPath)
+		return fmt.Errorf("chmod %s: %w", partialPath, err)
 	}
 	if err := outFile.Sync(); err != nil {
 		if bar != nil {

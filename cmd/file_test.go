@@ -174,6 +174,95 @@ func TestDownloadToFile_WritesTempNextToOutputAndRenames(t *testing.T) {
 	}
 }
 
+// TestDownloadToFile_NewFileGetsDefaultModeNotCreateTempsMode covers C7:
+// os.CreateTemp always creates its file 0600, but a freshly downloaded
+// file must end up with the normal umask-reduced default (0666&^umask),
+// the same as os.Create would give it.
+func TestDownloadToFile_NewFileGetsDefaultModeNotCreateTempsMode(t *testing.T) {
+	svc, _ := withTestFileService(t)
+	ctx := context.Background()
+
+	data := bytes.Repeat([]byte("mode "), 1000)
+	srcPath := filepath.Join(t.TempDir(), "src.bin")
+	if err := os.WriteFile(srcPath, data, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	src, err := os.Open(srcPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer src.Close()
+
+	key := "unittest/mode-new.bin"
+	if err := svc.UploadFile(ctx, key, src, service.UploadParams{DataShards: 4, ParityShards: 2, BlockSize: 16}); err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+
+	outDir := t.TempDir()
+	outputPath := filepath.Join(outDir, "out.bin")
+	if err := downloadToFile(ctx, key, outputPath, true); err != nil {
+		t.Fatalf("downloadToFile: %v", err)
+	}
+
+	info, err := os.Stat(outputPath)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if got, want := info.Mode().Perm(), defaultFileMode().Perm(); got != want {
+		t.Errorf("new file mode = %v, want %v (0666 &^ umask)", got, want)
+	}
+	if got := info.Mode().Perm(); got == 0o600 {
+		t.Errorf("new file mode = %v, looks like os.CreateTemp's hardcoded mode leaked through", got)
+	}
+}
+
+// TestDownloadToFile_OverwriteKeepsExistingFileMode covers C7's other
+// half: overwriting a file whose mode differs from the default must
+// preserve that mode, since a rename from a different inode (the
+// partial file) would otherwise silently replace it.
+func TestDownloadToFile_OverwriteKeepsExistingFileMode(t *testing.T) {
+	svc, _ := withTestFileService(t)
+	ctx := context.Background()
+
+	data := bytes.Repeat([]byte("mode "), 1000)
+	srcPath := filepath.Join(t.TempDir(), "src.bin")
+	if err := os.WriteFile(srcPath, data, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	src, err := os.Open(srcPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer src.Close()
+
+	key := "unittest/mode-overwrite.bin"
+	if err := svc.UploadFile(ctx, key, src, service.UploadParams{DataShards: 4, ParityShards: 2, BlockSize: 16}); err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+
+	outDir := t.TempDir()
+	outputPath := filepath.Join(outDir, "out.bin")
+	const existingMode = 0o640
+	if err := os.WriteFile(outputPath, []byte("old contents"), existingMode); err != nil {
+		t.Fatalf("WriteFile (pre-existing output): %v", err)
+	}
+	if err := os.Chmod(outputPath, existingMode); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+
+	if err := downloadToFile(ctx, key, outputPath, true); err != nil {
+		t.Fatalf("downloadToFile: %v", err)
+	}
+
+	info, err := os.Stat(outputPath)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if got, want := info.Mode().Perm(), os.FileMode(existingMode); got != want {
+		t.Errorf("overwritten file mode = %v, want %v (the pre-existing file's mode)", got, want)
+	}
+}
+
 func TestDownloadToFile_RemovesPartialOnFailure(t *testing.T) {
 	_, _ = withTestFileService(t)
 	ctx := context.Background()
