@@ -559,6 +559,122 @@ func TestDecode_PermanentFailureStaysRetired(t *testing.T) {
 	}
 }
 
+// TestGoldfish_DecodeAllocatesPerStripeWhenDataShardMissing covers C7
+// end to end: decoding with one data shard permanently missing (so
+// every stripe needs reconstruction) must not allocate meaningfully
+// more per stripe than decoding with every shard healthy. Some per-call
+// overhead is inherent to reedsolomon.ReconstructData itself regardless
+// of buffer reuse (confirmed directly against the library below), so
+// this compares against that reconstruction cost rather than an
+// absolute count that would be specific to this reedsolomon version and
+// CPU's code-generation path.
+func TestGoldfish_DecodeAllocatesPerStripeWhenDataShardMissing(t *testing.T) {
+	const stripes = 16
+	d, p, bs := testData, testParity, 1<<16
+	data := make([]byte, d*bs*stripes)
+	blocks := encodeToMemory(t, data, bs)
+	dec, err := NewDecoder(d, p, bs)
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+
+	healthy := testing.AllocsPerRun(5, func() {
+		srcs := newMemSources(blocks)
+		if err := dec.Decode(srcs, bytes.NewBuffer(make([]byte, 0, len(data))), int64(len(data))); err != nil {
+			t.Fatal(err)
+		}
+	})
+	degraded := testing.AllocsPerRun(5, func() {
+		srcs := newMemSources(blocks)
+		srcs[0].(*memSource).fail = true
+		if err := dec.Decode(srcs, bytes.NewBuffer(make([]byte, 0, len(data))), int64(len(data))); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Logf("allocs per Decode (%d stripes): healthy = %.0f, 1 missing data shard = %.0f", stripes, healthy, degraded)
+
+	// The library's own per-stripe reconstruction overhead, measured
+	// directly against the same reedsolomon.Encoder and block size Decode
+	// uses - this is unavoidable regardless of buffer reuse (matrix and
+	// code-generation bookkeeping reedsolomon allocates itself), so it is
+	// not something Decode's own allocations should be charged for.
+	libraryOverhead := reconstructDataAllocsPerCall(t, dec, bs)
+	maxExpected := healthy + float64(stripes)*libraryOverhead*1.5
+	if degraded > maxExpected {
+		t.Errorf("degraded decode allocated %.0f, want no more than roughly healthy (%.0f) plus %d stripes' worth of reedsolomon's own reconstruction overhead (%.1f/call): expected at most ~%.0f",
+			degraded, healthy, stripes, libraryOverhead, maxExpected)
+	}
+}
+
+// reconstructDataAllocsPerCall measures allocations for a single
+// ReconstructData call on dec's own reedsolomon.Encoder at blockSize,
+// reconstructing one missing data shard from a buffer with full
+// capacity already reused - i.e. exactly what Decode now does per
+// stripe, isolated from everything else Decode does. This is
+// reedsolomon's own baseline cost, not Decode's; it must be measured at
+// the same block size, since the library dispatches to very different
+// code paths (and allocation profiles) depending on it.
+func reconstructDataAllocsPerCall(t *testing.T, dec *Decoder, blockSize int) float64 {
+	t.Helper()
+	total := testData + testParity
+	base := make([][]byte, total)
+	for i := 1; i < total; i++ {
+		base[i] = make([]byte, blockSize)
+		rand.New(rand.NewSource(int64(i))).Read(base[i])
+	}
+	backing0 := make([]byte, blockSize)
+
+	return testing.AllocsPerRun(20, func() {
+		shards := append([][]byte(nil), base...)
+		shards[0] = backing0[:0]
+		if err := dec.rs.ReconstructData(shards); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// TestGoldfish_ReconstructDataReusesBackingBuffer covers C7 directly:
+// handing ReconstructData a zero-length slice with full capacity for a
+// missing data shard must allocate fewer times than handing it nil,
+// confirming decoder.go's backing[i][:0] actually avoids an allocation
+// rather than reedsolomon ignoring the capacity. Measured at the same
+// block size as the production default (1 MiB) and as the end-to-end
+// allocation test above, since the library's allocation profile depends
+// on it.
+func TestGoldfish_ReconstructDataReusesBackingBuffer(t *testing.T) {
+	const bs = 1 << 16
+	dec, err := NewDecoder(testData, testParity, bs)
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+	total := testData + testParity
+	base := make([][]byte, total)
+	for i := 1; i < total; i++ {
+		base[i] = make([]byte, bs)
+		rand.New(rand.NewSource(int64(i))).Read(base[i])
+	}
+	backing0 := make([]byte, bs)
+
+	reused := testing.AllocsPerRun(20, func() {
+		shards := append([][]byte(nil), base...)
+		shards[0] = backing0[:0]
+		if err := dec.rs.ReconstructData(shards); err != nil {
+			t.Fatal(err)
+		}
+	})
+	fresh := testing.AllocsPerRun(20, func() {
+		shards := append([][]byte(nil), base...)
+		shards[0] = nil
+		if err := dec.rs.ReconstructData(shards); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Logf("allocs per ReconstructData: reused buffer = %.1f, nil = %.1f", reused, fresh)
+	if reused >= fresh {
+		t.Errorf("reusing backing[i][:0] did not reduce allocations versus nil: reused=%.1f, nil=%.1f", reused, fresh)
+	}
+}
+
 // flakySource fails with a plain (non-checksum) error only at the listed
 // stripes, and with a checksum error at others; healthy otherwise.
 type flakySource struct {

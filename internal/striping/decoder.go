@@ -229,6 +229,19 @@ func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error 
 			return fmt.Errorf("stripe %d: only %d of %d data blocks available: %w", idx, present, d.dataShards, zerrors.ErrStripeUnrecoverable)
 		}
 
+		// A data slot whose primary source failed was filled from some
+		// other index (a spare), so its own backing buffer is still
+		// unused this stripe: hand ReconstructData a zero-length slice
+		// with full capacity rather than nil, so it reuses that buffer
+		// instead of allocating a fresh one every time this slot needs
+		// reconstructing (ReconstructData only ever looks at capacity for
+		// the data shard indices, never the parity ones).
+		for i := 0; i < d.dataShards; i++ {
+			if shards[i] == nil {
+				shards[i] = backing[i][:0]
+			}
+		}
+
 		if err := d.rs.ReconstructData(shards); err != nil {
 			return fmt.Errorf("striping: reconstruct stripe %d: %w", idx, err)
 		}
