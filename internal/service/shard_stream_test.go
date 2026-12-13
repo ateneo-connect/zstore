@@ -51,6 +51,45 @@ func TestFormattedShardSource_OpenIsBoundByStallTimeout(t *testing.T) {
 	}
 }
 
+// ignoresCancellationOpenRepo is a fake objectstore.ObjectRepository
+// whose OpenReader never returns at all, not even once its ctx is
+// cancelled - standing in for a backend that simply doesn't notice
+// cancellation. Every other method panics if called.
+type ignoresCancellationOpenRepo struct {
+	objectstore.ObjectRepository
+}
+
+func (r *ignoresCancellationOpenRepo) OpenReader(ctx context.Context, key string, offset, length int64) (io.ReadCloser, int64, error) {
+	select {}
+}
+
+// TestFormattedShardSource_OpenReturnsOnTimeoutEvenIfBackendIgnoresCancellation
+// covers C6: open must not depend on the backend ever noticing readCtx's
+// cancellation to bound itself - it must return the timeout error on its
+// own, the moment stallTimeout passes, even against a backend whose
+// OpenReader call never returns at all.
+func TestFormattedShardSource_OpenReturnsOnTimeoutEvenIfBackendIgnoresCancellation(t *testing.T) {
+	s := &formattedShardSource{
+		ctx:          context.Background(),
+		repo:         &ignoresCancellationOpenRepo{},
+		bucketName:   "bucket-a",
+		key:          "shard_0",
+		want:         shardobjectformat.Header{},
+		wantSize:     100,
+		stallTimeout: 30 * time.Millisecond,
+	}
+
+	start := time.Now()
+	_, err := s.open(0, 100)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected an error when OpenReader never returns, got nil")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("open took %s to fail, want close to the 30ms timeout even though the backend ignores cancellation", elapsed)
+	}
+}
+
 // cyclicChunkedReader always fills as much of p as chunk allows (or less,
 // at the end of data), never returning EOF, so Read can be called
 // repeatedly without resetting any state - useful for measuring per-call

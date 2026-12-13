@@ -142,10 +142,12 @@ type openResult struct {
 // or with extra trailing bytes) is invalid regardless of which individual
 // blocks within it still check out.
 //
-// OpenReader runs in its own goroutine so a timeout can be detected
-// without depending on the backend noticing ctx's cancellation on its
-// own; cancelling readCtx (done either way) is still what actually makes
-// a well-behaved backend's call return.
+// OpenReader runs in its own goroutine so open can return the timeout
+// error itself the moment stallTimeout passes, without depending on the
+// backend ever noticing readCtx's cancellation - cancelling it still
+// makes a well-behaved backend's call return promptly, but open does not
+// wait around for that: a late result is handled by drainLateOpen in the
+// background, closing whatever reader it got so it isn't leaked.
 func (s *formattedShardSource) open(off, n int64) (io.ReadCloser, error) {
 	if s.sizeErr != nil {
 		return nil, s.sizeErr
@@ -158,14 +160,38 @@ func (s *formattedShardSource) open(off, n int64) (io.ReadCloser, error) {
 		done <- openResult{rc, total, err}
 	}()
 
-	var res openResult
 	select {
-	case res = <-done:
+	case res := <-done:
+		return s.finishOpen(res, cancel)
 	case <-time.After(s.stallTimeout):
+		// Cancel now, so a well-behaved backend's call returns promptly -
+		// but don't wait around for it: drainLateOpen does that in the
+		// background, closing whatever reader eventually arrives even if
+		// the backend ignores the cancellation entirely.
 		cancel()
-		res = <-done
+		go drainLateOpen(done)
+		return nil, fmt.Errorf("shard %d: open: stalled for %s", s.want.ShardIndex, s.stallTimeout)
 	}
+}
 
+// drainLateOpen waits for an OpenReader call open has already given up
+// on (and reported a timeout for) to actually finish, and closes
+// whatever reader it got, so it isn't leaked - including from a backend
+// that ignores readCtx's cancellation entirely and only returns once its
+// own request finishes on its own.
+func drainLateOpen(done <-chan openResult) {
+	res := <-done
+	if res.err == nil && res.rc != nil {
+		res.rc.Close()
+	}
+}
+
+// finishOpen validates an OpenReader result that arrived before
+// stallTimeout: an error is returned as-is, a size disagreement latches
+// s.sizeErr, and otherwise the stream is wrapped with a per-read stall
+// guard. cancel is not called on success: it is handed to the returned
+// stallGuardReader, which calls it itself on a stalled Read or on Close.
+func (s *formattedShardSource) finishOpen(res openResult, cancel context.CancelFunc) (io.ReadCloser, error) {
 	if res.err != nil {
 		cancel()
 		return nil, res.err
