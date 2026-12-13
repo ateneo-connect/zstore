@@ -155,7 +155,7 @@ func BenchmarkFileService_ErasureCoded_DownloadFile(b *testing.B) {
 
 			for i := 0; i < b.N; i++ {
 				var out bytes.Buffer
-				if err := fileService.DownloadFile(context.Background(), key, &out); err != nil {
+				if err := fileService.DownloadFile(context.Background(), key, &out, nil); err != nil {
 					b.Fatalf("DownloadFile failed: %v", err)
 				}
 			}

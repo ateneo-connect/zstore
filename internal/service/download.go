@@ -32,8 +32,11 @@ const maxNotesPerBucket = 5
 // DownloadFile downloads key, reconstructing it from its shards and
 // writing the result to dest in order, exactly once, while hashing it;
 // the whole object's SHA-256 is verified against the stored value before
-// DownloadFile returns successfully.
-func (s *FileService) DownloadFile(ctx context.Context, key string, dest io.Writer) error {
+// DownloadFile returns successfully. progress, if non-nil, receives every
+// byte written to dest - one Write call per stripe, in order - so a
+// caller can drive a single whole-file progress bar without this package
+// depending on any particular progress-bar library.
+func (s *FileService) DownloadFile(ctx context.Context, key string, dest io.Writer, progress io.Writer) error {
 	prefix := filepath.Dir(key)
 	fileName := filepath.Base(key)
 
@@ -63,7 +66,11 @@ func (s *FileService) DownloadFile(ctx context.Context, key string, dest io.Writ
 	defer closeShardSources(srcs)
 
 	h := sha256.New()
-	if err := dec.Decode(srcs, io.MultiWriter(dest, h), meta.OriginalSize); err != nil {
+	out := io.MultiWriter(dest, h)
+	if progress != nil {
+		out = io.MultiWriter(out, progress)
+	}
+	if err := dec.Decode(srcs, out, meta.OriginalSize); err != nil {
 		// A cancelled caller looks exactly like every shard failing at
 		// once (see formattedShardSource.ReadBlock, which stops retrying
 		// once cancelled) - report the cancellation itself, not an

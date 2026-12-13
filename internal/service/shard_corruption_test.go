@@ -81,7 +81,7 @@ func TestUploadFile_FramedRoundTrip_VariousSizes(t *testing.T) {
 			}
 
 			var out bytes.Buffer
-			if err := fileService.DownloadFile(ctx, key, &out); err != nil {
+			if err := fileService.DownloadFile(ctx, key, &out, nil); err != nil {
 				t.Fatalf("DownloadFile: %v", err)
 			}
 			if !bytes.Equal(out.Bytes(), data) {
@@ -121,7 +121,7 @@ func TestDownloadFile_OneFlippedBlockByte_RecoversAndLogsWarning(t *testing.T) {
 	defer log.SetLevel(prevLevel)
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
+	if err := fileService.DownloadFile(ctx, key, &out, nil); err != nil {
 		t.Fatalf("DownloadFile after flipping one block byte: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
@@ -177,7 +177,7 @@ func TestDownloadFile_RepeatedChecksumMissesInOneShard_StillSucceeds(t *testing.
 	store.Put(shardKey, corrupted)
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
+	if err := fileService.DownloadFile(ctx, key, &out, nil); err != nil {
 		t.Fatalf("DownloadFile with 3 checksum mismatches in one shard: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
@@ -230,7 +230,7 @@ func TestDownloadFile_ShardRetiresAfterMaxChecksumMisses(t *testing.T) {
 	defer log.SetLevel(prevLevel)
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
+	if err := fileService.DownloadFile(ctx, key, &out, nil); err != nil {
 		t.Fatalf("DownloadFile with every block of one shard corrupted: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
@@ -278,7 +278,7 @@ func TestDownloadFile_BadBlocksAcrossDifferentShards_WithinParity_Succeeds(t *te
 	}
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
+	if err := fileService.DownloadFile(ctx, key, &out, nil); err != nil {
 		t.Fatalf("DownloadFile with bad blocks spread across %d shards: %v", p.ParityShards, err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
@@ -312,7 +312,7 @@ func TestDownloadFile_ParityManyBadBlocksInOneStripe_Succeeds(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
+	if err := fileService.DownloadFile(ctx, key, &out, nil); err != nil {
 		t.Fatalf("DownloadFile with %d bad blocks in one stripe (= parity_shards): %v", p.ParityShards, err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
@@ -346,7 +346,7 @@ func TestDownloadFile_TooManyBadBlocksInOneStripe_FailsUnrecoverable(t *testing.
 	}
 
 	var out bytes.Buffer
-	err = fileService.DownloadFile(ctx, key, &out)
+	err = fileService.DownloadFile(ctx, key, &out, nil)
 	if err == nil {
 		t.Fatal("expected an error with more than parity_shards bad blocks in one stripe, got nil")
 	}
@@ -399,7 +399,7 @@ func TestDownloadFile_WholeShardCorruptionVariants_TreatedAsMissing(t *testing.T
 			store.Put(shardKey, corruptWholeShard(kind)(raw))
 
 			var out bytes.Buffer
-			if err := fileService.DownloadFile(ctx, key, &out); err != nil {
+			if err := fileService.DownloadFile(ctx, key, &out, nil); err != nil {
 				t.Fatalf("DownloadFile with one %s shard (within parity): %v", kind, err)
 			}
 			if !bytes.Equal(out.Bytes(), data) {
@@ -448,7 +448,7 @@ func TestDownloadFile_ShardFromAnotherUpload_TreatedAsMissing(t *testing.T) {
 	storeA.Put(shardKeyA, rawB)
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, keyA, &out); err != nil {
+	if err := fileService.DownloadFile(ctx, keyA, &out, nil); err != nil {
 		t.Fatalf("DownloadFile A after shard 0 was overwritten with B's shard: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), dataA) {

@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"time"
 
+	"github.com/schollz/progressbar/v3"
 	"github.com/spf13/cobra"
 	"github.com/zzenonn/zstore/internal/config"
 	"github.com/zzenonn/zstore/internal/repository/objectstore"
@@ -28,6 +30,29 @@ const defaultBlockSize = 1 << 20
 const cleanupWaitTimeout = 60 * time.Second
 
 var quiet bool
+
+// progressCloser is the subset of *progressbar.ProgressBar's API this
+// file needs: it satisfies io.Writer (so it can be passed straight as
+// UploadParams.Progress / DownloadFile's progress parameter) plus a
+// Finish call to print the bar's final line.
+type progressCloser interface {
+	io.Writer
+	Finish() error
+}
+
+// newProgressBar returns a single whole-file progress bar for size bytes
+// (-1 if unknown), writing to stderr, or a true nil interface if quiet -
+// in which case the caller's Progress/progress hook is a no-op. Callers
+// must defer Finish() themselves when the result is non-nil, so the
+// bar's final line is written even on an early os.Exit-free return (it
+// will not run if the process exits via os.Exit, same as any other
+// defer).
+func newProgressBar(size int64, quiet bool, description string) progressCloser {
+	if quiet {
+		return nil
+	}
+	return progressbar.DefaultBytes(size, description)
+}
 
 // parseZsURL parses a zs:// URL and returns the key
 func parseZsURL(zsURL string) (string, error) {
@@ -116,16 +141,28 @@ var uploadCmd = &cobra.Command{
 		dataShards, _ := cmd.Flags().GetInt("data-shards")
 		parityShards, _ := cmd.Flags().GetInt("parity-shards")
 		memoryLimit, _ := cmd.Flags().GetString("memory-limit")
+		quiet, _ := cmd.Flags().GetBool("quiet")
 
 		if err := applyMemoryLimit(memoryLimit); err != nil {
 			fmt.Printf("Error setting memory limit: %v\n", err)
 			os.Exit(1)
 		}
 
+		stat, err := file.Stat()
+		if err != nil {
+			fmt.Printf("Error stating file: %v\n", err)
+			os.Exit(1)
+		}
+		bar := newProgressBar(stat.Size(), quiet, "uploading")
+		if bar != nil {
+			defer bar.Finish()
+		}
+
 		err = fileService.UploadFile(context.Background(), key, file, service.UploadParams{
 			DataShards:   dataShards,
 			ParityShards: parityShards,
 			BlockSize:    defaultBlockSize,
+			Progress:     bar,
 		})
 		if err != nil {
 			fmt.Printf("Error uploading file: %v\n", err)
@@ -219,8 +256,10 @@ var uploadRawCmd = &cobra.Command{
 // killed outright, which no rename-on-success scheme can prevent.
 // outputPath, if it already exists, must be a regular file; anything else
 // - a pipe, a character device such as /dev/stdout, a symlink to one -
-// fails clearly before anything is written.
-func downloadToFile(ctx context.Context, key, outputPath string) error {
+// fails clearly before anything is written. Unless quiet, a single
+// whole-file progress bar (byte count only - the object's total size
+// isn't known up front) tracks bytes written to the output.
+func downloadToFile(ctx context.Context, key, outputPath string, quiet bool) error {
 	if info, err := os.Stat(outputPath); err == nil && !info.Mode().IsRegular() {
 		return fmt.Errorf("output must be a regular file")
 	}
@@ -233,7 +272,12 @@ func downloadToFile(ctx context.Context, key, outputPath string) error {
 	}
 	partialPath := outFile.Name()
 
-	if err := fileService.DownloadFile(ctx, key, outFile); err != nil {
+	bar := newProgressBar(-1, quiet, "downloading")
+	if bar != nil {
+		defer bar.Finish()
+	}
+
+	if err := fileService.DownloadFile(ctx, key, outFile, bar); err != nil {
 		outFile.Close()
 		os.Remove(partialPath)
 		return err
@@ -270,6 +314,7 @@ var downloadCmd = &cobra.Command{
 		}
 
 		memoryLimit, _ := cmd.Flags().GetString("memory-limit")
+		quiet, _ := cmd.Flags().GetBool("quiet")
 		if err := applyMemoryLimit(memoryLimit); err != nil {
 			fmt.Printf("Error setting memory limit: %v\n", err)
 			os.Exit(1)
@@ -287,7 +332,7 @@ var downloadCmd = &cobra.Command{
 			os.Exit(1)
 		}
 
-		if err := downloadToFile(context.Background(), key, outputPath); err != nil {
+		if err := downloadToFile(context.Background(), key, outputPath, quiet); err != nil {
 			fmt.Printf("Error downloading file: %v\n", err)
 			os.Exit(1)
 		}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,27 @@ import (
 	"github.com/zzenonn/zstore/internal/repository/objectstore/memstore"
 	"github.com/zzenonn/zstore/internal/service"
 )
+
+// captureStderr redirects os.Stderr for the duration of fn, returning
+// everything written to it - for checking that the progress bar writes
+// there (item 9) and that --quiet actually suppresses it.
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	orig := os.Stderr
+	os.Stderr = w
+	defer func() { os.Stderr = orig }()
+
+	fn()
+
+	w.Close()
+	var buf bytes.Buffer
+	io.Copy(&buf, r)
+	return buf.String()
+}
 
 // memMetadataRepo is a minimal in-memory service.MetadataRepository, for
 // tests in this package that need a working fileService without a real
@@ -136,7 +158,7 @@ func TestDownloadToFile_WritesTempNextToOutputAndRenames(t *testing.T) {
 
 	outDir := t.TempDir()
 	outputPath := filepath.Join(outDir, "out.bin")
-	if err := downloadToFile(ctx, key, outputPath); err != nil {
+	if err := downloadToFile(ctx, key, outputPath, true); err != nil {
 		t.Fatalf("downloadToFile: %v", err)
 	}
 
@@ -161,7 +183,7 @@ func TestDownloadToFile_RemovesPartialOnFailure(t *testing.T) {
 	outDir := t.TempDir()
 	outputPath := filepath.Join(outDir, "out.bin")
 
-	if err := downloadToFile(ctx, key, outputPath); err == nil {
+	if err := downloadToFile(ctx, key, outputPath, true); err == nil {
 		t.Fatal("expected an error downloading a key with no metadata")
 	}
 	if _, err := os.Stat(outputPath); err == nil {
@@ -182,11 +204,56 @@ func TestDownloadToFile_RejectsNonRegularOutput(t *testing.T) {
 		t.Fatalf("Mkdir: %v", err)
 	}
 
-	err := downloadToFile(ctx, "unittest/whatever.bin", outputPath)
+	err := downloadToFile(ctx, "unittest/whatever.bin", outputPath, true)
 	if err == nil {
 		t.Fatal("expected an error for a non-regular output path")
 	}
 	if partials := listPartialFiles(t, outDir); len(partials) != 0 {
 		t.Errorf("expected no .partial files created for a rejected output path, found: %v", partials)
+	}
+}
+
+// TestDownloadToFile_ProgressBarWritesToStderrUnlessQuiet covers item 9:
+// a progress bar appears on stderr for a download unless --quiet is set.
+func TestDownloadToFile_ProgressBarWritesToStderrUnlessQuiet(t *testing.T) {
+	svc, _ := withTestFileService(t)
+	ctx := context.Background()
+
+	data := bytes.Repeat([]byte("progress "), 2000)
+	srcPath := filepath.Join(t.TempDir(), "src.bin")
+	if err := os.WriteFile(srcPath, data, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	src, err := os.Open(srcPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer src.Close()
+
+	key := "unittest/progress-bar.bin"
+	if err := svc.UploadFile(ctx, key, src, service.UploadParams{DataShards: 4, ParityShards: 2, BlockSize: 16}); err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+
+	outDir := t.TempDir()
+
+	loud := captureStderr(t, func() {
+		outputPath := filepath.Join(outDir, "loud.bin")
+		if err := downloadToFile(ctx, key, outputPath, false); err != nil {
+			t.Fatalf("downloadToFile (not quiet): %v", err)
+		}
+	})
+	if loud == "" {
+		t.Error("expected progress bar output on stderr when not quiet, got none")
+	}
+
+	quietOut := captureStderr(t, func() {
+		outputPath := filepath.Join(outDir, "quiet.bin")
+		if err := downloadToFile(ctx, key, outputPath, true); err != nil {
+			t.Fatalf("downloadToFile (quiet): %v", err)
+		}
+	})
+	if quietOut != "" {
+		t.Errorf("expected no stderr output with --quiet, got: %q", quietOut)
 	}
 }

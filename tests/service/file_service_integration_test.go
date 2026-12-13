@@ -112,7 +112,7 @@ func TestFileService_UploadDownloadDelete_Integration(t *testing.T) {
 			}
 
 			var out bytes.Buffer
-			if err := fileService.DownloadFile(context.Background(), key, &out); err != nil {
+			if err := fileService.DownloadFile(context.Background(), key, &out, nil); err != nil {
 				t.Fatalf("DownloadFile failed: %v", err)
 			}
 
@@ -131,7 +131,7 @@ func TestFileService_UploadDownloadDelete_Integration(t *testing.T) {
 			}
 
 			var out2 bytes.Buffer
-			err = fileService.DownloadFile(context.Background(), key, &out2)
+			err = fileService.DownloadFile(context.Background(), key, &out2, nil)
 			if err == nil {
 				t.Error("Expected download to fail after deletion, but it succeeded")
 			}
@@ -169,7 +169,7 @@ func TestFileService_UploadDownload_DifferentShardConfigurations(t *testing.T) {
 			}
 
 			var out bytes.Buffer
-			if err := fileService.DownloadFile(context.Background(), key, &out); err != nil {
+			if err := fileService.DownloadFile(context.Background(), key, &out, nil); err != nil {
 				t.Fatalf("DownloadFile failed: %v", err)
 			}
 
@@ -207,7 +207,7 @@ func TestFileService_ConcurrentUploads(t *testing.T) {
 
 	for i, key := range keys {
 		var out bytes.Buffer
-		if err := fileService.DownloadFile(context.Background(), key, &out); err != nil {
+		if err := fileService.DownloadFile(context.Background(), key, &out, nil); err != nil {
 			t.Fatalf("DownloadFile %d failed: %v", i, err)
 		}
 
@@ -256,7 +256,7 @@ func TestFileService_AutoDetectFilename(t *testing.T) {
 
 	// Download using the expected key
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(context.Background(), expectedKey, &out); err != nil {
+	if err := fileService.DownloadFile(context.Background(), expectedKey, &out, nil); err != nil {
 		t.Fatalf("DownloadFile failed: %v", err)
 	}
 

@@ -74,6 +74,74 @@ func withUploadRetryBackoff(t *testing.T, f func(attempt int) time.Duration) {
 	t.Cleanup(func() { uploadRetryBackoff = orig })
 }
 
+// countingWriter is an io.Writer that only counts the bytes it
+// receives, for checking that UploadParams.Progress / DownloadFile's
+// progress parameter is driven by the whole file's byte count.
+type countingWriter struct {
+	mu sync.Mutex
+	n  int64
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	w.n += int64(len(p))
+	w.mu.Unlock()
+	return len(p), nil
+}
+
+func (w *countingWriter) Count() int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.n
+}
+
+// TestUploadFile_ProgressReceivesBytesRead checks that UploadParams.Progress
+// is driven by exactly the bytes the encoder reads from the source file
+// (item 9: the upload progress bar counts bytes read, not bytes
+// uploaded).
+func TestUploadFile_ProgressReceivesBytesRead(t *testing.T) {
+	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
+	ctx := context.Background()
+
+	data := makeTestData(1000)
+	src := tempFileWithData(t, data)
+	key := "unittest/progress-upload.bin"
+
+	progress := &countingWriter{}
+	p := testParams()
+	p.Progress = progress
+	if err := fileService.UploadFile(ctx, key, src, p); err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+	if got, want := progress.Count(), int64(len(data)); got != want {
+		t.Errorf("progress received %d bytes, want %d (the whole source file)", got, want)
+	}
+}
+
+// TestDownloadFile_ProgressReceivesBytesWritten checks that DownloadFile's
+// progress parameter is driven by exactly the bytes written to the
+// destination (item 9: the download progress bar counts bytes written).
+func TestDownloadFile_ProgressReceivesBytesWritten(t *testing.T) {
+	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
+	ctx := context.Background()
+
+	data := makeTestData(1000)
+	src := tempFileWithData(t, data)
+	key := "unittest/progress-download.bin"
+	if err := fileService.UploadFile(ctx, key, src, testParams()); err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+
+	var out bytes.Buffer
+	progress := &countingWriter{}
+	if err := fileService.DownloadFile(ctx, key, &out, progress); err != nil {
+		t.Fatalf("DownloadFile: %v", err)
+	}
+	if got, want := progress.Count(), int64(len(data)); got != want {
+		t.Errorf("progress received %d bytes, want %d (the whole output)", got, want)
+	}
+}
+
 func TestUploadFile_DownloadRoundTrip(t *testing.T) {
 	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
@@ -98,7 +166,7 @@ func TestUploadFile_DownloadRoundTrip(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
+	if err := fileService.DownloadFile(ctx, key, &out, nil); err != nil {
 		t.Fatalf("DownloadFile: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
@@ -143,7 +211,7 @@ func TestUploadFile_DownloadWithDroppedShards(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
+	if err := fileService.DownloadFile(ctx, key, &out, nil); err != nil {
 		t.Fatalf("DownloadFile after dropping 2 shards: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
@@ -405,7 +473,7 @@ func TestUploadFile_PlacementUsesStrategyNameNotPlacersOwnLogic(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
+	if err := fileService.DownloadFile(ctx, key, &out, nil); err != nil {
 		t.Fatalf("DownloadFile: %v", err)
 	}
 }
@@ -487,7 +555,7 @@ func TestUploadFile_BucketRecoversWithinRetryLimit(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
+	if err := fileService.DownloadFile(ctx, key, &out, nil); err != nil {
 		t.Fatalf("DownloadFile: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
@@ -598,7 +666,7 @@ func TestVersion2Placement_BucketAddedAfterUpload(t *testing.T) {
 	readSvc := newFileServiceWithStores(t, metadataRepo, map[string]*memstore.Store{"a": storeA, "b": storeB, "c": storeC, "d": storeD})
 
 	var out bytes.Buffer
-	if err := readSvc.DownloadFile(ctx, key, &out); err != nil {
+	if err := readSvc.DownloadFile(ctx, key, &out, nil); err != nil {
 		t.Fatalf("download with bucket d added to the config: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
@@ -644,7 +712,7 @@ func TestVersion2Placement_OneBucketRemoved_StillTolerable(t *testing.T) {
 	readSvc := newFileServiceWithStores(t, metadataRepo, map[string]*memstore.Store{"a": storeA, "c": storeC})
 
 	var out bytes.Buffer
-	if err := readSvc.DownloadFile(ctx, key, &out); err != nil {
+	if err := readSvc.DownloadFile(ctx, key, &out, nil); err != nil {
 		t.Fatalf("download with bucket b removed from the config (should still be tolerable): %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {
@@ -675,7 +743,7 @@ func TestVersion2Placement_TwoBucketsRemoved_FailsClearly(t *testing.T) {
 	readSvc := newFileServiceWithStores(t, metadataRepo, map[string]*memstore.Store{"a": storeA})
 
 	var out bytes.Buffer
-	err := readSvc.DownloadFile(ctx, key, &out)
+	err := readSvc.DownloadFile(ctx, key, &out, nil)
 	if err == nil {
 		t.Fatal("expected an error downloading with 2 of 3 buckets removed, got nil")
 	}
@@ -712,7 +780,7 @@ func TestUploadFile_Overwrite(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
+	if err := fileService.DownloadFile(ctx, key, &out, nil); err != nil {
 		t.Fatalf("DownloadFile after overwrite: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), dataB) {
@@ -756,7 +824,7 @@ func TestUploadFile_OverwriteSurvivesFailedUpload(t *testing.T) {
 	stores["bucket-b"].SetFailing(false)
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
+	if err := fileService.DownloadFile(ctx, key, &out, nil); err != nil {
 		t.Fatalf("DownloadFile after a failed overwrite: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), dataA) {
@@ -811,7 +879,7 @@ func TestDownloadFile_CancelledContext(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		var out bytes.Buffer
-		done <- fileService.DownloadFile(cancelledCtx, key, &out)
+		done <- fileService.DownloadFile(cancelledCtx, key, &out, nil)
 	}()
 
 	select {
@@ -886,7 +954,7 @@ func TestDownloadFile_CancelledContext_ShardSourcesDoNotRetry(t *testing.T) {
 	cancel()
 
 	var out bytes.Buffer
-	if err := fileService.DownloadFile(cancelledCtx, key, &out); err == nil {
+	if err := fileService.DownloadFile(cancelledCtx, key, &out, nil); err == nil {
 		t.Fatal("expected an error downloading with an already-cancelled context")
 	}
 
@@ -915,7 +983,7 @@ func TestDownloadFile_UnsupportedFormatVersionRejected(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	err := fileService.DownloadFile(ctx, key, &out)
+	err := fileService.DownloadFile(ctx, key, &out, nil)
 	if !errors.Is(err, zerrors.ErrUnsupportedFormatVersion) {
 		t.Fatalf("DownloadFile on a format_version=1 item: expected ErrUnsupportedFormatVersion, got %v", err)
 	}
@@ -1113,7 +1181,7 @@ func TestUploadDownload_StrategyStoredAndMismatchRejected(t *testing.T) {
 		}
 
 		var out bytes.Buffer
-		if err := fileService.DownloadFile(ctx, badKey, &out); !errors.Is(err, zerrors.ErrUnknownPlacementStrategy) {
+		if err := fileService.DownloadFile(ctx, badKey, &out, nil); !errors.Is(err, zerrors.ErrUnknownPlacementStrategy) {
 			t.Errorf("DownloadFile with stored strategy %q: expected ErrUnknownPlacementStrategy, got %v", bad, err)
 		}
 		if err := fileService.DeleteFile(ctx, badKey); !errors.Is(err, zerrors.ErrUnknownPlacementStrategy) {
@@ -1158,7 +1226,7 @@ func TestUploadDownload_DownloadIgnoresConfiguredStrategy(t *testing.T) {
 
 	downloadSvc := NewFileService(placer, metadataRepo, "not-the-stored-strategy")
 	var out bytes.Buffer
-	if err := downloadSvc.DownloadFile(ctx, key, &out); err != nil {
+	if err := downloadSvc.DownloadFile(ctx, key, &out, nil); err != nil {
 		t.Fatalf("DownloadFile with a differently-configured (even invalid) strategy name: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), data) {

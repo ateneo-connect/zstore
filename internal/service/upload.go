@@ -60,6 +60,13 @@ type UploadParams struct {
 	DataShards   int
 	ParityShards int
 	BlockSize    int64
+
+	// Progress, if non-nil, receives every byte the encoder reads from
+	// the source file - one Write call per chunk, in order - so a caller
+	// can drive a single whole-file progress bar without this package
+	// depending on any particular progress-bar library. Re-read from the
+	// start on each retry attempt (see uploadRetryLimit).
+	Progress io.Writer
 }
 
 // UploadFile uploads f: f is Reed-Solomon striped straight into per-shard
@@ -185,6 +192,7 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 			parityShards: p.ParityShards,
 			blockSize:    p.BlockSize,
 			encoder:      enc,
+			progress:     p.Progress,
 		}
 		attemptErr = s.upload(ctx, m)
 		if attemptErr == nil {
@@ -333,6 +341,7 @@ type uploadMeta struct {
 	dataShards, parityShards   int
 	blockSize                  int64
 	encoder                    *striping.Encoder
+	progress                   io.Writer
 }
 
 // upload encodes and uploads every shard of one attempt: data_shards+
@@ -441,7 +450,10 @@ func (s *FileService) upload(ctx context.Context, m uploadMeta) error {
 	}
 
 	if getErr() == nil {
-		src := io.NewSectionReader(m.file, 0, m.length)
+		var src io.Reader = io.NewSectionReader(m.file, 0, m.length)
+		if m.progress != nil {
+			src = io.TeeReader(src, m.progress)
+		}
 		if err := m.encoder.Encode(src, m.length, dst); err != nil {
 			fail(fmt.Errorf("encode: %w", err))
 		}
