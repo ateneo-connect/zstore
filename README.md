@@ -226,7 +226,7 @@ A handful of things that used to be flags are now fixed defaults: the stripe blo
 ### Download Options
 - `--memory-limit`: Soft memory target for the operation (e.g., `512MB`, `1GB`). Sets a soft Go heap limit via `runtime/debug.SetMemoryLimit()`; does not cap allocations.
 
-The per-bucket read-failure limit (3) and the per-read stall timeout (60s) are fixed defaults, not flags.
+The per-read stall timeout (60s) is a fixed default, not a flag.
 
 ### Raw Operations
 - `upload-raw`: Upload files directly to S3/GCS without erasure coding (uses s3:// or gs:// URLs, --region required for S3)
