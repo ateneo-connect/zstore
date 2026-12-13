@@ -30,18 +30,27 @@ var nonRetryableAWSCodes = map[string]bool{
 }
 
 // isRetryableUploadError reports whether a failed upload attempt's error
-// might succeed on a later attempt. Network errors, stalls and timeouts
-// (see stallGuardReader/stallGuardWriter, which report a plain error,
-// not one of the types checked here), throttling and server (5xx)
-// errors are retryable. Access denied, a missing bucket, an invalid
-// request, too many parts, and the caller's own cancellation are not -
-// retrying them wastes the backoff and cleanup time on something that
-// will fail exactly the same way again.
-func isRetryableUploadError(err error) bool {
+// might succeed on a later attempt. ctx is the caller's own context, not
+// any derived context the attempt itself may have cancelled on failure:
+// classification must tell "the caller gave up" apart from "a transport
+// timeout fired", which the error value alone cannot do, since the Go
+// standard library's dial and response-header timeouts both wrap
+// context.DeadlineExceeded the same way the caller's own deadline would.
+// Network errors, those transport timeouts, stalls (see stallGuardReader,
+// which reports a plain error, not one of the types checked here),
+// throttling and server (5xx) errors are retryable. The caller's own
+// cancellation or deadline, access denied, a missing bucket, an invalid
+// request, and too many parts are not - retrying them wastes the backoff
+// and cleanup time on something that will fail exactly the same way
+// again.
+func isRetryableUploadError(ctx context.Context, err error) bool {
 	if err == nil {
 		return true
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
 		return false
 	}
 

@@ -259,7 +259,7 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 		// invalid request, too many parts, or the caller's own
 		// cancellation) can never succeed on retry, so this is the
 		// final attempt regardless of how many are left.
-		final := attempt == uploadRetryLimit || !isRetryableUploadError(attemptErr)
+		final := attempt == uploadRetryLimit || !isRetryableUploadError(ctx, attemptErr)
 		if !final {
 			// This attempt will be retried: clean up its shards
 			// synchronously, within the backoff wait, so a success on a
@@ -275,7 +275,7 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 		break
 	}
 	if attemptErr != nil {
-		if !isRetryableUploadError(attemptErr) {
+		if !isRetryableUploadError(ctx, attemptErr) {
 			return fmt.Errorf("upload failed (non-transient error, not retried): %w", attemptErr)
 		}
 		return fmt.Errorf("upload failed after %d attempt(s): %w", attemptsMade, attemptErr)
