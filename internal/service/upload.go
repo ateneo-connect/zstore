@@ -397,8 +397,13 @@ func (s *FileService) upload(ctx context.Context, m uploadMeta) error {
 		wg.Wait()
 	}
 
+	strat, err := s.resolveStrategy(s.strategyName)
+	if err != nil {
+		return fmt.Errorf("resolve placement strategy %q: %w", s.strategyName, err)
+	}
+
 	for i := 0; i < total; i++ {
-		bucketName := s.placer.ComputePlacement(m.bucketNames, m.seed, i)
+		bucketName := strat.ComputePlacement(m.bucketNames, m.seed, i)
 		repo, err := s.placer.GetRepositoryForBucket(bucketName)
 		if err != nil {
 			fail(fmt.Errorf("shard %d: bucket %q: %w", i, bucketName, err))
@@ -462,8 +467,14 @@ func (s *FileService) cleanupFailedUpload(prefix, fileName, uploadID string, see
 		ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 		defer cancel()
 
+		strat, err := s.resolveStrategy(s.strategyName)
+		if err != nil {
+			log.Warnf("cleanup of failed upload %s: resolve placement strategy %q: %v", uploadID, s.strategyName, err)
+			return
+		}
+
 		for shard := 0; shard < total; shard++ {
-			bucketName := s.placer.ComputePlacement(bucketNames, seed, shard)
+			bucketName := strat.ComputePlacement(bucketNames, seed, shard)
 			repo, err := s.placer.GetRepositoryForBucket(bucketName)
 			if err != nil {
 				log.Debugf("cleanup of failed upload %s shard %d: bucket %q unavailable: %v", uploadID, shard, bucketName, err)

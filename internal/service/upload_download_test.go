@@ -349,6 +349,67 @@ func TestUploadFile_HashGoroutineStopsAndIsWaitedOn(t *testing.T) {
 	}
 }
 
+// fixedBucketPlacer always computes placement as the first bucket,
+// regardless of seed or shard - a deliberately "wrong" strategy, unlike
+// whatever its FileService is actually configured to report as its
+// strategyName. Bucket registry methods (RegisterBucket,
+// GetRepositoryForBucket, ListBuckets) are promoted from the embedded
+// Placer unchanged.
+type fixedBucketPlacer struct {
+	placement.Placer
+}
+
+func (fixedBucketPlacer) ComputePlacement(buckets []string, _ uint64, _ int) string {
+	return buckets[0]
+}
+
+// TestUploadFile_PlacementUsesStrategyNameNotPlacersOwnLogic covers
+// §2.12 / item 8e: a new upload's placement must come from
+// resolveStrategy(s.strategyName) - the registry-built strategy the
+// stored name actually names - never from whatever the configured
+// placer's own ComputePlacement happens to do. Here the configured
+// placer's ComputePlacement is deliberately wrong (always the first
+// bucket); if upload used it directly, every shard would land in one
+// bucket despite the object recording "round_robin".
+func TestUploadFile_PlacementUsesStrategyNameNotPlacersOwnLogic(t *testing.T) {
+	inner := placement.NewRoundRobinPlacer()
+	for _, name := range []string{"bucket-a", "bucket-b", "bucket-c"} {
+		if err := inner.RegisterBucket(name, memstore.New(name, "s3")); err != nil {
+			t.Fatalf("register %s: %v", name, err)
+		}
+	}
+	fakePlacer := fixedBucketPlacer{Placer: inner}
+	fileService := NewFileService(fakePlacer, newMemMetadataRepo(), placement.RoundRobinStrategy)
+
+	ctx := context.Background()
+	key := "unittest/strategy-mismatch.bin"
+	if err := fileService.UploadFile(ctx, key, tempFileWithData(t, makeTestData(900)), testParams()); err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+	meta, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))
+	if err != nil {
+		t.Fatalf("GetMetadata: %v", err)
+	}
+
+	seed := placement.SeedFromUploadID(meta.UploadID)
+	buckets := map[string]bool{}
+	for shard := 0; shard < meta.DataShards+meta.ParityShards; shard++ {
+		b, err := fileService.shardBucket(meta, seed, shard)
+		if err != nil {
+			t.Fatalf("shardBucket: %v", err)
+		}
+		buckets[b] = true
+	}
+	if len(buckets) < 2 {
+		t.Errorf("expected shards spread across multiple buckets per the recorded round_robin strategy, got only %v (the placer's own, mismatched ComputePlacement logic was used instead)", buckets)
+	}
+
+	var out bytes.Buffer
+	if err := fileService.DownloadFile(ctx, key, &out); err != nil {
+		t.Fatalf("DownloadFile: %v", err)
+	}
+}
+
 // lenientRepo wraps a *memstore.Store with an Upload that always reports
 // success, even when reading its input errored or was cut short partway
 // - standing in for a hypothetical backend that doesn't propagate a read

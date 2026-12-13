@@ -41,12 +41,21 @@ type MetadataRepository interface {
 }
 
 type FileService struct {
+	// placer is the bucket registry: GetRepositoryForBucket, ListBuckets
+	// and (via cmd's initRepositories) RegisterBucket. Its own
+	// ComputePlacement is never called directly - see strategyName.
 	placer       placement.Placer
 	metadataRepo MetadataRepository
 
 	// strategyName is the configured placement strategy used for new
-	// uploads; see UploadFile. Download and delete use the strategy
-	// recorded on the object itself instead - see resolveStrategy.
+	// uploads; see UploadFile. The placer that actually computes a new
+	// upload's placement is always resolveStrategy(strategyName) - built
+	// fresh from the registry, never placer's own ComputePlacement - so
+	// the strategy name stored with every object always matches the
+	// placer that computed its layout, even if placer happens to be
+	// constructed with some other strategy's placement logic. Download
+	// and delete use the strategy recorded on the object itself instead
+	// - see resolveStrategy.
 	strategyName string
 
 	// strategyCache caches one placement.Placer instance per strategy
