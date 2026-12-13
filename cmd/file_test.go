@@ -82,10 +82,6 @@ func (r *memMetadataRepo) ListMetadataByPrefix(_ context.Context, prefix string)
 	return out, nil
 }
 
-func (r *memMetadataRepo) UpdateMetadata(ctx context.Context, metadata domain.ObjectMetadata) (domain.ObjectMetadata, error) {
-	return r.CreateMetadata(ctx, metadata)
-}
-
 func (r *memMetadataRepo) DeleteMetadata(_ context.Context, prefix, fileName string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

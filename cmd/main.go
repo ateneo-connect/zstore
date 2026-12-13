@@ -21,16 +21,6 @@ import (
 	"github.com/zzenonn/zstore/internal/service"
 )
 
-// defaultUploadPartSize and defaultUploadConcurrency tune every S3
-// repository's multipart uploader, applied once here, when the
-// repository is built - not from inside the service layer, since
-// repositories are shared, long-lived objects and retuning one in place
-// while a concurrent caller might be using it would race.
-const (
-	defaultUploadPartSize    = 5 * 1024 * 1024
-	defaultUploadConcurrency = 3
-)
-
 var (
 	cfg            *config.Config
 	bucketRegistry *placement.BucketRegistry
@@ -230,16 +220,7 @@ func createRepository(factory *objectstore.ObjectRepositoryFactory, bucketKey st
 	}
 
 	// Use factory to create appropriate repository (S3 or GCS)
-	repo, err := factory.CreateRepository(repoConfig)
-	if err != nil {
-		return nil, err
-	}
-
-	if s3repo, ok := repo.(*objectstore.S3ObjectRepository); ok {
-		s3repo.SetUploadTuning(defaultUploadPartSize, defaultUploadConcurrency)
-	}
-
-	return repo, nil
+	return factory.CreateRepository(repoConfig)
 }
 
 // requireBuckets exits with a clear error if no bucket is currently

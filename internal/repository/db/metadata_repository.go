@@ -102,12 +102,6 @@ func (repo *MetadataRepository) ListMetadataByPrefix(ctx context.Context, prefix
 	return metadataList, nil
 }
 
-// UpdateMetadata replaces existing object metadata (full replacement as preferred).
-func (repo *MetadataRepository) UpdateMetadata(ctx context.Context, metadata domain.ObjectMetadata) (domain.ObjectMetadata, error) {
-	// Use PutItem for full replacement as specified in requirements
-	return repo.CreateMetadata(ctx, metadata)
-}
-
 // DeleteMetadata removes object metadata by prefix and filename.
 func (repo *MetadataRepository) DeleteMetadata(ctx context.Context, prefix, fileName string) error {
 	input := &dynamodb.DeleteItemInput{

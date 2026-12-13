@@ -35,7 +35,6 @@ type MetadataRepository interface {
 	CreateMetadata(ctx context.Context, metadata domain.ObjectMetadata) (domain.ObjectMetadata, error)
 	GetMetadata(ctx context.Context, prefix, fileName string) (domain.ObjectMetadata, error)
 	ListMetadataByPrefix(ctx context.Context, prefix string) ([]domain.ObjectMetadata, error)
-	UpdateMetadata(ctx context.Context, metadata domain.ObjectMetadata) (domain.ObjectMetadata, error)
 	DeleteMetadata(ctx context.Context, prefix, fileName string) error
 }
 

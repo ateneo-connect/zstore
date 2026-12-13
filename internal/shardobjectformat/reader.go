@@ -80,20 +80,7 @@ func (r *Reader) ReadBlock(idx uint64, buf []byte) error {
 	return err
 }
 
-// CheckSize returns an error if actual does not match the object size
-// implied by the reader's header and block count.
-func (r *Reader) CheckSize(actual int64) error {
-	want := ObjectSize(r.want)
-	if actual == want {
-		return nil
-	}
-	if actual < want {
-		return fmt.Errorf("shardobjectformat: shard %d: size %d, want %d: %w", r.want.ShardIndex, actual, want, io.ErrUnexpectedEOF)
-	}
-	return fmt.Errorf("shardobjectformat: shard %d: size %d, want %d", r.want.ShardIndex, actual, want)
-}
-
-// checkHeader parses and validates a freshly-read 40-byte header,
+// checkHeader parses and validates a freshly-read 36-byte header,
 // caching success so later reads skip the check.
 func (r *Reader) checkHeader(buf []byte) error {
 	h, err := ParseHeader(buf)

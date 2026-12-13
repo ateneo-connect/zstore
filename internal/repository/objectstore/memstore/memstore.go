@@ -132,7 +132,7 @@ func (s *Store) checkAvailable(key string) error {
 }
 
 // Upload stores the full contents of r under key.
-func (s *Store) Upload(ctx context.Context, key string, r io.Reader, quiet bool) (string, error) {
+func (s *Store) Upload(ctx context.Context, key string, r io.Reader) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -161,7 +161,7 @@ func (s *Store) Upload(ctx context.Context, key string, r io.Reader, quiet bool)
 }
 
 // Download writes the full contents of key to dest at offset 0.
-func (s *Store) Download(ctx context.Context, key string, dest io.WriterAt, quiet bool) error {
+func (s *Store) Download(ctx context.Context, key string, dest io.WriterAt) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

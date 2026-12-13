@@ -3,9 +3,10 @@
 // placement, encoding straight into upload streams, whole-object hashing,
 // and metadata.
 //
-// This path never buffers more than one stripe per shard: the encoder reads
-// directly from the source file and writes directly into io.Pipes feeding
-// Upload(ctx, key, reader, quiet).
+// The encoder reads directly from the source file and writes directly into
+// io.Pipes feeding Upload(ctx, key, reader): this package never buffers
+// more than one stripe per shard itself, though the S3 uploader behind
+// Upload holds up to (concurrency+1) x part size (5 MiB) more per shard.
 package service
 
 import (
@@ -69,10 +70,11 @@ const (
 
 // validateShardBounds rejects a shard configuration (upload parameters,
 // or stored metadata about to be read) that the shard object header
-// cannot represent without silently truncating: see maxShardCount and
-// maxBlockSize. Called on both the upload and download paths, so a
-// corrupt or hand-edited metadata item can't force an oversized
-// allocation (e.g. in reedsolomon.New or NewDecoder) either.
+// cannot represent without silently truncating or aliasing two shards
+// onto the same stored index: see maxShardCount and maxBlockSize.
+// Called on both the upload and download paths. It does not bound the
+// memory NewDecoder or reedsolomon.New then allocate - at the limits
+// here (256 shards, 4 GiB blocks) that is still on the order of 1 TiB.
 func validateShardBounds(dataShards, parityShards int, blockSize int64) error {
 	if dataShards > maxShardCount {
 		return fmt.Errorf("data shards %d exceeds the maximum of %d", dataShards, maxShardCount)
@@ -184,12 +186,15 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 
 	// The file's content never changes between attempts, so its hash is
 	// computed exactly once, concurrently with the first (and any later)
-	// attempt, rather than redone per attempt. hashCtx bounds how long
-	// this goroutine keeps reading: cancelling it stops the copy within
-	// one chunk (see ctxReader) instead of letting it read the rest of
-	// the file in the background after the upload has already failed.
-	// The deferred wait guarantees the goroutine has actually stopped
-	// before UploadFile returns, on every return path.
+	// attempt, rather than redone per attempt - though the file itself is
+	// still read in full by this goroutine and separately by the encoder
+	// on every attempt (see question 8 in the review: a TeeReader on the
+	// first attempt could halve local I/O; not done here). hashCtx bounds
+	// how long this goroutine keeps reading: cancelling it stops the copy
+	// within one chunk (see ctxReader) instead of letting it read the
+	// rest of the file in the background after the upload has already
+	// failed. The deferred wait guarantees the goroutine has actually
+	// stopped before UploadFile returns, on every return path.
 	hashCtx, cancelHash := context.WithCancel(ctx)
 	hashDone := make(chan struct{})
 	var fileSHA string
@@ -300,7 +305,7 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 		return fmt.Errorf("store metadata: %w", err)
 	}
 
-	if prevMeta != nil && prevMeta.FormatVersion == domain.FormatVersion && prevMeta.UploadID != "" && prevMeta.UploadID != uploadID {
+	if prevMeta != nil && prevMeta.UploadID != "" && prevMeta.UploadID != uploadID {
 		s.deletePreviousShards(ctx, *prevMeta)
 	}
 	return nil
@@ -400,9 +405,10 @@ func (c *ctxReader) Read(p []byte) (int, error) {
 	return c.r.Read(p)
 }
 
-// uploadMeta carries the parameters one upload's encode/upload pass needs,
-// gathered in one place so upload and its retry path don't take a long,
-// error-prone positional argument list.
+// uploadMeta carries the parameters one upload attempt's encode/upload
+// pass needs, gathered in one place so upload doesn't take a long,
+// error-prone positional argument list. UploadFile builds a fresh one
+// for each attempt.
 type uploadMeta struct {
 	prefix, fileName, uploadID string
 	seed                       uint64
@@ -432,12 +438,14 @@ type uploadMeta struct {
 // (see uploadRetryLimit).
 //
 // The attempt's outcome is always firstErr, set the moment any goroutine
-// or the encode pass itself first fails - never a backend's own Upload
-// return value in isolation. A writer error always reaches firstErr via
-// Encode's return (WriteBlock or Close failing), so even a hypothetical
-// backend whose Upload call ignored a read error and returned nil could
-// not turn an attempt where some other shard genuinely failed into a
-// reported success.
+// or the encode pass itself first fails. A write error (the pipe side)
+// always reaches firstErr via Encode's return (WriteBlock or Close
+// failing) regardless of what the backend's Upload call does with it.
+// But this depends on Upload itself faithfully reporting a failure
+// whenever the object was not actually written - a backend that reports
+// success after silently discarding a late error (as the GCS repository
+// once did; see its Upload) defeats this the same way a corrupted write
+// never could.
 //
 // On every return path, every pipe opened so far is closed and every
 // already-started shard upload goroutine is waited for, so an early
@@ -510,7 +518,7 @@ func (s *FileService) upload(ctx context.Context, m uploadMeta) error {
 		wg.Add(1)
 		go func(i int, key string, repo objectstore.ObjectRepository, pr *io.PipeReader) {
 			defer wg.Done()
-			_, err := repo.Upload(uploadCtx, key, pr, true)
+			_, err := repo.Upload(uploadCtx, key, pr)
 			pr.Close()
 			if err != nil {
 				fail(fmt.Errorf("shard %d: bucket %q: %w", i, bucketNames[i], err))

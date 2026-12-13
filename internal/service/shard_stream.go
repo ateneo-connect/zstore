@@ -56,9 +56,9 @@ func shardHeader(dataShards, parityShards, shardIndex int, blockSize uint32, upl
 // shard object format: shardobjectformat.Writer already implements
 // striping.BlockWriter structurally (WriteBlock, Close), so this only
 // writes h's header immediately. The caller must already have a reader
-// draining the other end of w before calling this - see upload's and
-// retryShardUpload's goroutine order, which starts the shard's upload
-// (reading) goroutine before constructing its writer.
+// draining the other end of w before calling this - see upload's
+// goroutine order, which starts the shard's upload (reading) goroutine
+// before constructing its writer.
 func newShardWriter(w io.Writer, h shardobjectformat.Header) (striping.BlockWriter, error) {
 	return shardobjectformat.NewWriter(w, h)
 }

@@ -35,9 +35,6 @@ func TestReaderRoundTrip(t *testing.T) {
 						t.Fatalf("block %d mismatch", i)
 					}
 				}
-				if err := r.CheckSize(int64(len(data))); err != nil {
-					t.Fatalf("CheckSize: %v", err)
-				}
 			})
 		}
 	}
@@ -281,47 +278,6 @@ func TestReaderBufferSizeMismatch(t *testing.T) {
 	}
 	if err := r.ReadBlock(0, make([]byte, bs-1)); err == nil {
 		t.Fatal("ReadBlock with undersized buffer: want error, got nil")
-	}
-}
-
-func TestReaderCheckSize(t *testing.T) {
-	bs, n := 4, 3
-	h := testHeader(uint32(bs), 0, uint64(n)*4*uint64(bs))
-	data := buildObject(t, h, randomBlocks(n, bs, 3))
-	r := NewReader(bytesOpener(data), h)
-
-	if err := r.CheckSize(int64(len(data))); err != nil {
-		t.Fatalf("CheckSize(correct): %v", err)
-	}
-	if err := r.CheckSize(int64(len(data) - 1)); !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("CheckSize(short): err = %v, want wrapping io.ErrUnexpectedEOF", err)
-	}
-	if err := r.CheckSize(int64(len(data) + 1)); err == nil {
-		t.Fatal("CheckSize(long): want error, got nil")
-	}
-}
-
-// TestReaderCheckSizeFromObjectLength checks that the expected object
-// size Reader compares against comes entirely from the header's object
-// length: a header whose object length implies more stripes than the
-// object actually holds looks truncated, and one implying fewer stripes
-// looks like it has trailing extra bytes, even though the raw object
-// bytes never change.
-func TestReaderCheckSizeFromObjectLength(t *testing.T) {
-	bs, n := 4, 3
-	h := testHeader(uint32(bs), 0, uint64(n)*4*uint64(bs))
-	data := buildObject(t, h, randomBlocks(n, bs, 11))
-
-	moreStripes := h
-	moreStripes.ObjectLength = uint64(n+1) * 4 * uint64(bs)
-	if err := NewReader(bytesOpener(data), moreStripes).CheckSize(int64(len(data))); !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("CheckSize with object length implying %d stripes: err = %v, want wrapping io.ErrUnexpectedEOF", n+1, err)
-	}
-
-	fewerStripes := h
-	fewerStripes.ObjectLength = uint64(n-1) * 4 * uint64(bs)
-	if err := NewReader(bytesOpener(data), fewerStripes).CheckSize(int64(len(data))); err == nil {
-		t.Fatalf("CheckSize with object length implying %d stripes: want error, got nil", n-1)
 	}
 }
 

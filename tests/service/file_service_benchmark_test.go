@@ -198,7 +198,7 @@ func BenchmarkRawFileService_UploadFile(b *testing.B) {
 						key := "benchmark/raw-test-file"
 						reader := bytes.NewReader(data)
 
-						err := rawFileService.UploadToRepository(context.Background(), bucketConfig.BucketName, key, reader, true, objectstore.RepositoryType(bucketConfig.Platform), bucketConfig.Region)
+						err := rawFileService.UploadToRepository(context.Background(), bucketConfig.BucketName, key, reader, objectstore.RepositoryType(bucketConfig.Platform), bucketConfig.Region)
 						if err != nil {
 							b.Fatalf("Raw UploadFile failed: %v", err)
 						}
@@ -237,7 +237,7 @@ func BenchmarkRawFileService_DownloadFile(b *testing.B) {
 					rand.Read(data)
 					key := "benchmark/raw-download-test-file"
 
-					err := rawFileService.UploadToRepository(context.Background(), bucketConfig.BucketName, key, bytes.NewReader(data), true, objectstore.RepositoryType(bucketConfig.Platform), bucketConfig.Region)
+					err := rawFileService.UploadToRepository(context.Background(), bucketConfig.BucketName, key, bytes.NewReader(data), objectstore.RepositoryType(bucketConfig.Platform), bucketConfig.Region)
 					if err != nil {
 						b.Fatalf("Setup failed: %v", err)
 					}
@@ -251,7 +251,7 @@ func BenchmarkRawFileService_DownloadFile(b *testing.B) {
 						if err != nil {
 							b.Fatalf("Failed to create temp file: %v", err)
 						}
-						err = rawFileService.DownloadFromRepository(context.Background(), bucketConfig.BucketName, key, tempFile, true, objectstore.RepositoryType(bucketConfig.Platform), bucketConfig.Region)
+						err = rawFileService.DownloadFromRepository(context.Background(), bucketConfig.BucketName, key, tempFile, objectstore.RepositoryType(bucketConfig.Platform), bucketConfig.Region)
 						tempFile.Close()
 						os.Remove(tempFile.Name())
 						if err != nil {
@@ -282,7 +282,7 @@ func BenchmarkRawFileService_CrossProvider_Comparison(b *testing.B) {
 				key := "benchmark/cross-provider-test"
 				reader := bytes.NewReader(data)
 
-				err := rawFileService.UploadToRepository(context.Background(), bucketConfig.BucketName, key, reader, true, objectstore.RepositoryType(bucketConfig.Platform), bucketConfig.Region)
+				err := rawFileService.UploadToRepository(context.Background(), bucketConfig.BucketName, key, reader, objectstore.RepositoryType(bucketConfig.Platform), bucketConfig.Region)
 				if err != nil {
 					b.Fatalf("Raw UploadFile failed: %v", err)
 				}

@@ -15,8 +15,8 @@ import (
 
 // ObjectRepository defines the interface for object storage operations
 type ObjectRepository interface {
-	Upload(ctx context.Context, key string, r io.Reader, quiet bool) (string, error)
-	Download(ctx context.Context, key string, dest io.WriterAt, quiet bool) error
+	Upload(ctx context.Context, key string, r io.Reader) (string, error)
+	Download(ctx context.Context, key string, dest io.WriterAt) error
 	// OpenReader opens a ranged read of length bytes starting at offset in
 	// the object at key. The caller must Close the returned reader. Used
 	// by the download path to read individual shard blocks without

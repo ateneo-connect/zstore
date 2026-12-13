@@ -13,8 +13,8 @@ import (
 // backend.
 type fakeRepo struct{ name string }
 
-func (fakeRepo) Upload(context.Context, string, io.Reader, bool) (string, error) { return "", nil }
-func (fakeRepo) Download(context.Context, string, io.WriterAt, bool) error       { return nil }
+func (fakeRepo) Upload(context.Context, string, io.Reader) (string, error) { return "", nil }
+func (fakeRepo) Download(context.Context, string, io.WriterAt) error       { return nil }
 func (fakeRepo) OpenReader(context.Context, string, int64, int64) (io.ReadCloser, int64, error) {
 	return nil, 0, nil
 }

@@ -30,12 +30,10 @@ func NewS3ObjectStore(awsConfig aws.Config) *S3Store {
 	}
 }
 
-// NewS3ObjectRepository creates a new S3 object repository. cmd calls
-// SetUploadTuning on it once, right after construction and before the
-// repository is registered with a Placer or handed to a FileService (see
-// cmd/main.go's createRepository) - not from inside the service layer,
-// since repositories are shared, long-lived objects and retuning one in
-// place while a concurrent caller might be using it would race.
+// NewS3ObjectRepository creates a new S3 object repository. Its
+// multipart upload part size and concurrency are fixed (see
+// uploadPartSize, uploadConcurrency in s3_object_repository.go), not
+// configured by the caller.
 func NewS3ObjectRepository(client *s3.Client, bucketName string) S3ObjectRepository {
 	return S3ObjectRepository{
 		client:     client,

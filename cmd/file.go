@@ -242,23 +242,46 @@ var uploadRawCmd = &cobra.Command{
 		quiet, _ := cmd.Flags().GetBool("quiet")
 		region, _ := cmd.Flags().GetString("region")
 
+		stat, err := file.Stat()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error stating file: %v\n", err)
+			os.Exit(1)
+		}
+		bar := newProgressBar(stat.Size(), quiet, "uploading")
+		var src io.Reader = file
+		if bar != nil {
+			src = io.TeeReader(file, bar)
+		}
+
 		// Route to appropriate repository
 		if strings.HasPrefix(url, "s3://") {
 			if region == "" {
 				fmt.Fprintf(os.Stderr, "Error: --region flag is required for S3 operations\n")
 				os.Exit(1)
 			}
-			err = rawFileService.UploadToRepository(context.Background(), bucket, key, file, quiet, objectstore.S3Type, region)
+			err = rawFileService.UploadToRepository(context.Background(), bucket, key, src, objectstore.S3Type, region)
 			if err != nil {
+				if bar != nil {
+					bar.Exit()
+				}
 				fmt.Fprintf(os.Stderr, "Error uploading to S3: %v\n", err)
 				os.Exit(1)
 			}
+			if bar != nil {
+				bar.Finish()
+			}
 			fmt.Printf("File uploaded successfully: %s -> s3://%s/%s\n", filePath, bucket, key)
 		} else {
-			err = rawFileService.UploadToRepository(context.Background(), bucket, key, file, quiet, objectstore.GCSType, "")
+			err = rawFileService.UploadToRepository(context.Background(), bucket, key, src, objectstore.GCSType, "")
 			if err != nil {
+				if bar != nil {
+					bar.Exit()
+				}
 				fmt.Fprintf(os.Stderr, "Error uploading to GCS: %v\n", err)
 				os.Exit(1)
+			}
+			if bar != nil {
+				bar.Finish()
 			}
 			fmt.Printf("File uploaded successfully: %s -> gs://%s/%s\n", filePath, bucket, key)
 		}
@@ -454,24 +477,56 @@ var downloadRawCmd = &cobra.Command{
 		}
 		defer outFile.Close()
 
+		// The object's size isn't known here without an extra backend
+		// call, so this is a byte-count spinner, same as the erasure-
+		// coded download's bar before DownloadFile learns the size.
+		bar := newProgressBar(-1, quiet, "downloading")
+		var dest io.WriterAt = outFile
+		if bar != nil {
+			dest = &progressWriterAt{w: outFile, bar: bar}
+		}
+
 		// Route to appropriate repository
 		if strings.HasPrefix(url, "s3://") {
 			if region == "" {
 				fmt.Fprintf(os.Stderr, "Error: --region flag is required for S3 operations\n")
 				os.Exit(1)
 			}
-			err = rawFileService.DownloadFromRepository(context.Background(), bucket, key, outFile, quiet, objectstore.S3Type, region)
+			err = rawFileService.DownloadFromRepository(context.Background(), bucket, key, dest, objectstore.S3Type, region)
 		} else {
-			err = rawFileService.DownloadFromRepository(context.Background(), bucket, key, outFile, quiet, objectstore.GCSType, "")
+			err = rawFileService.DownloadFromRepository(context.Background(), bucket, key, dest, objectstore.GCSType, "")
 		}
 
 		if err != nil {
+			if bar != nil {
+				bar.Exit()
+			}
 			fmt.Fprintf(os.Stderr, "Error downloading file: %v\n", err)
 			os.Exit(1)
+		}
+		if bar != nil {
+			bar.Finish()
 		}
 
 		fmt.Printf("File downloaded successfully: %s -> %s\n", url, outputPath)
 	},
+}
+
+// progressWriterAt wraps a WriterAt with a progress bar, tracking bytes
+// written - used by download-raw, the only remaining caller that shows
+// progress for a WriterAt-based download (the erasure-coded path writes
+// sequentially and uses an io.Writer instead; see downloadToFile).
+type progressWriterAt struct {
+	w   io.WriterAt
+	bar progressCloser
+}
+
+func (pw *progressWriterAt) WriteAt(p []byte, off int64) (int, error) {
+	n, err := pw.w.WriteAt(p, off)
+	if n > 0 {
+		pw.bar.Write(p[:n])
+	}
+	return n, err
 }
 
 var deleteCmd = &cobra.Command{

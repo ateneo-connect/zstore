@@ -392,7 +392,7 @@ type accessDeniedUploadRepo struct {
 	*memstore.Store
 }
 
-func (r *accessDeniedUploadRepo) Upload(ctx context.Context, key string, rd io.Reader, quiet bool) (string, error) {
+func (r *accessDeniedUploadRepo) Upload(ctx context.Context, key string, rd io.Reader) (string, error) {
 	io.Copy(io.Discard, rd)
 	return "", &smithy.GenericAPIError{Code: "AccessDenied", Message: "simulated access denied"}
 }
@@ -502,7 +502,7 @@ type countingUploadRepo struct {
 	bytesRead int64
 }
 
-func (r *countingUploadRepo) Upload(ctx context.Context, key string, rd io.Reader, quiet bool) (string, error) {
+func (r *countingUploadRepo) Upload(ctx context.Context, key string, rd io.Reader) (string, error) {
 	n, err := io.Copy(io.Discard, rd)
 	r.mu.Lock()
 	r.bytesRead += n
@@ -622,7 +622,7 @@ type lenientRepo struct {
 	*memstore.Store
 }
 
-func (r *lenientRepo) Upload(_ context.Context, key string, rd io.Reader, _ bool) (string, error) {
+func (r *lenientRepo) Upload(_ context.Context, key string, rd io.Reader) (string, error) {
 	_, _ = io.Copy(io.Discard, rd) // deliberately ignoring any read error
 	return r.Store.GetBucketName() + "/" + key, nil
 }
@@ -756,7 +756,7 @@ type stuckUploadRepo struct {
 	*memstore.Store
 }
 
-func (r *stuckUploadRepo) Upload(ctx context.Context, key string, _ io.Reader, quiet bool) (string, error) {
+func (r *stuckUploadRepo) Upload(ctx context.Context, key string, _ io.Reader) (string, error) {
 	<-ctx.Done()
 	return "", ctx.Err()
 }
@@ -863,13 +863,13 @@ func newFileServiceWithStores(t *testing.T, metadataRepo MetadataRepository, sto
 	return NewFileService(registry, metadataRepo, placement.RoundRobinStrategy)
 }
 
-// TestVersion2Placement_BucketAddedAfterUpload uploads with buckets [a b c]
+// TestPlacement_BucketAddedAfterUpload uploads with buckets [a b c]
 // and then downloads and deletes with a Placer that additionally has bucket
 // d registered. Both must still resolve placement from the upload-time
 // meta.Buckets snapshot ([a b c]), not recompute (seed+shard)%4 against the
 // now-4-bucket registry - which would scatter lookups onto the wrong
 // buckets (including d, which was never written to).
-func TestVersion2Placement_BucketAddedAfterUpload(t *testing.T) {
+func TestPlacement_BucketAddedAfterUpload(t *testing.T) {
 	ctx := context.Background()
 	storeA := memstore.New("a", "s3")
 	storeB := memstore.New("b", "s3")
@@ -918,12 +918,12 @@ func TestVersion2Placement_BucketAddedAfterUpload(t *testing.T) {
 	}
 }
 
-// TestVersion2Placement_OneBucketRemoved_StillTolerable uploads with buckets
+// TestPlacement_OneBucketRemoved_StillTolerable uploads with buckets
 // [a b c] (4+2 shards split evenly, 2 per bucket) and then downloads with
 // only [a c] registered - bucket b is gone. Losing one of three buckets
 // loses exactly 2 of 6 shards, within parity_shards (2) tolerance, so the
 // download must still succeed via the decoder's spare substitution.
-func TestVersion2Placement_OneBucketRemoved_StillTolerable(t *testing.T) {
+func TestPlacement_OneBucketRemoved_StillTolerable(t *testing.T) {
 	ctx := context.Background()
 	storeA := memstore.New("a", "s3")
 	storeB := memstore.New("b", "s3")
@@ -949,12 +949,12 @@ func TestVersion2Placement_OneBucketRemoved_StillTolerable(t *testing.T) {
 	}
 }
 
-// TestVersion2Placement_TwoBucketsRemoved_FailsClearly uploads with buckets
+// TestPlacement_TwoBucketsRemoved_FailsClearly uploads with buckets
 // [a b c] and then downloads with only [a] registered - b and c are both
 // gone, losing 4 of 6 shards, beyond parity_shards (2) tolerance. The
 // download must fail, and the error must name a missing bucket rather than
 // reporting an opaque stripe failure.
-func TestVersion2Placement_TwoBucketsRemoved_FailsClearly(t *testing.T) {
+func TestPlacement_TwoBucketsRemoved_FailsClearly(t *testing.T) {
 	ctx := context.Background()
 	storeA := memstore.New("a", "s3")
 	storeB := memstore.New("b", "s3")
@@ -1686,8 +1686,8 @@ func TestUploadDownload_StrategyStoredAndMismatchRejected(t *testing.T) {
 			t.Fatalf("GetMetadata: %v", err)
 		}
 		m.PlacementStrategy = bad
-		if _, err := fileService.metadataRepo.UpdateMetadata(ctx, m); err != nil {
-			t.Fatalf("UpdateMetadata: %v", err)
+		if _, err := fileService.metadataRepo.CreateMetadata(ctx, m); err != nil {
+			t.Fatalf("CreateMetadata: %v", err)
 		}
 
 		var out bytes.Buffer

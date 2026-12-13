@@ -6,9 +6,6 @@ import (
 )
 
 var (
-	ErrNotImplemented           = errors.New("this function is not yet implemented")
-	ErrInvalidUser              = errors.New("invalid username or password")
-	ErrMissingRequiredFields    = errors.New("missing required fields")
 	ErrEmptyFile                = errors.New("cannot upload empty file")
 	ErrNotRegularFile           = errors.New("input must be a regular file")
 	ErrBlockChecksum            = errors.New("shard object: block checksum mismatch")
