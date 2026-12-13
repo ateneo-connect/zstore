@@ -11,7 +11,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -49,8 +48,7 @@ type ProgressTotal interface {
 // implements ProgressTotal, its total is set from the metadata this
 // call just read (see ProgressTotal).
 func (s *FileService) DownloadFile(ctx context.Context, key string, dest io.Writer, progress io.Writer) error {
-	prefix := filepath.Dir(key)
-	fileName := filepath.Base(key)
+	prefix, fileName := domain.SplitKey(key)
 
 	meta, err := s.metadataRepo.GetMetadata(ctx, prefix, fileName)
 	if err != nil {

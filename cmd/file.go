@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
@@ -387,7 +388,7 @@ var downloadCmd = &cobra.Command{
 
 		// If output path is a directory, use the filename from the key
 		if stat, err := os.Stat(outputPath); err == nil && stat.IsDir() {
-			fileName := filepath.Base(key)
+			fileName := path.Base(key)
 			outputPath = filepath.Join(outputPath, fileName)
 		}
 
@@ -436,7 +437,7 @@ var downloadRawCmd = &cobra.Command{
 
 		// If output path is a directory, use the filename from the key
 		if stat, err := os.Stat(outputPath); err == nil && stat.IsDir() {
-			fileName := filepath.Base(key)
+			fileName := path.Base(key)
 			outputPath = filepath.Join(outputPath, fileName)
 		}
 

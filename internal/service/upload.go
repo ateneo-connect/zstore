@@ -18,7 +18,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -138,8 +137,7 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 		return fmt.Errorf("%w: %s", zerrors.ErrBucketUnavailable, strings.Join(s.unavailableBuckets, ", "))
 	}
 
-	prefix := filepath.Dir(key)
-	fileName := filepath.Base(key)
+	prefix, fileName := domain.SplitKey(key)
 
 	stat, err := f.Stat()
 	if err != nil {

@@ -24,7 +24,6 @@ package service
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"sync"
 
 	"github.com/zzenonn/zstore/internal/domain"
@@ -132,8 +131,7 @@ func (s *FileService) ListFiles(ctx context.Context, prefix string) ([]domain.Ob
 // error names the buckets that failed. An unknown stored placement
 // strategy fails before anything is deleted.
 func (s *FileService) DeleteFile(ctx context.Context, key string) error {
-	prefix := filepath.Dir(key)
-	fileName := filepath.Base(key)
+	prefix, fileName := domain.SplitKey(key)
 
 	meta, err := s.metadataRepo.GetMetadata(ctx, prefix, fileName)
 	if err != nil {

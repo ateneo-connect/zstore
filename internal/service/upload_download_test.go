@@ -1416,6 +1416,48 @@ func TestObjectMetadata_ItemSizeIndependentOfObjectSize(t *testing.T) {
 	}
 }
 
+// TestUploadFile_RootLevelKey_ListableAtEmptyPrefix covers S8: a key
+// with no directory component ("zs://file") must round trip and be
+// found by ListFiles(ctx, "") (what "list zs://" queries), not stored
+// under a stray "." prefix that only path.Dir without normalization
+// would produce.
+func TestUploadFile_RootLevelKey_ListableAtEmptyPrefix(t *testing.T) {
+	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
+	ctx := context.Background()
+
+	data := makeTestData(500)
+	key := "root-level.bin"
+	if err := fileService.UploadFile(ctx, key, tempFileWithData(t, data), testParams()); err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+
+	var out bytes.Buffer
+	if err := fileService.DownloadFile(ctx, key, &out, nil); err != nil {
+		t.Fatalf("DownloadFile: %v", err)
+	}
+	if !bytes.Equal(out.Bytes(), data) {
+		t.Fatal("round trip mismatch")
+	}
+
+	metas, err := fileService.ListFiles(ctx, "")
+	if err != nil {
+		t.Fatalf("ListFiles: %v", err)
+	}
+	var found bool
+	for _, m := range metas {
+		if m.Prefix == "" && m.FileName == key {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected %q to be listed at the empty prefix, got metadata: %+v", key, metas)
+	}
+
+	if err := fileService.DeleteFile(ctx, key); err != nil {
+		t.Fatalf("DeleteFile: %v", err)
+	}
+}
+
 func TestUploadFile_RejectsEmptyFile(t *testing.T) {
 	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b")
 	ctx := context.Background()
