@@ -10,8 +10,7 @@ import (
 )
 
 // Worked example from issue #16: 4+2, block size 4, input "The quick
-// brown fox jumps over" (30 bytes, 2 stripes), upload id "demo-upload",
-// segment 0.
+// brown fox jumps over" (30 bytes, 2 stripes), upload id "demo-upload".
 const (
 	workedInput        = "The quick brown fox jumps over"
 	workedUploadID     = "demo-upload"
@@ -57,14 +56,13 @@ func workedExampleShards(t *testing.T) [][]byte {
 
 func workedExampleHeader(shardIndex int) Header {
 	return Header{
-		Version:       FormatVersion,
-		DataShards:    workedDataShards,
-		ParityShards:  workedParityShards,
-		ShardIndex:    uint8(shardIndex),
-		BlockSize:     workedBlockSize,
-		SegmentIndex:  0,
-		UploadHash:    UploadHash(workedUploadID),
-		SegmentLength: uint64(len(workedInput)),
+		Version:      FormatVersion,
+		DataShards:   workedDataShards,
+		ParityShards: workedParityShards,
+		ShardIndex:   uint8(shardIndex),
+		BlockSize:    workedBlockSize,
+		UploadHash:   UploadHash(workedUploadID),
+		ObjectLength: uint64(len(workedInput)),
 	}
 }
 

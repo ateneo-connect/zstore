@@ -8,25 +8,35 @@ All metadata for erasure-coded files is stored in a single DynamoDB table. This 
 |-----------|------|------|
 | `prefix` | String (S) | Partition Key |
 | `file_name` | String (S) | Sort Key |
+| `format_version` | Number (N) | always `2`; any other value is rejected on read |
+| `upload_id` | String (S) | |
 | `original_size` | Number (N) | |
-| `shard_size` | Number (N) | |
+| `file_sha256` | String (S) | |
+| `data_shards` | Number (N) | |
 | `parity_shards` | Number (N) | |
-| `shard_hashes` | List (L) | Array of maps |
+| `block_size` | Number (N) | |
+| `buckets` | List (L) | Array of maps |
+| `placement_strategy` | String (S) | |
 
 Billing mode: on-demand (pay-per-request). No GSIs.
 
 ## ObjectMetadata
 
-Defined in `internal/domain/object_metadata.go`. Represents one stored file.
+Defined in `internal/domain/object_metadata.go`. Represents one stored file. Fixed-size: nothing here grows with object size, since shard keys (`domain.ShardKey`) and placement (`placement.ComputePlacement`) are both derived from `UploadID`, not stored as a list.
 
 ```go
 type ObjectMetadata struct {
-    Prefix       string         `dynamodbav:"prefix"`
-    FileName     string         `dynamodbav:"file_name"`
-    OriginalSize int64          `dynamodbav:"original_size"`
-    ShardSize    int64          `dynamodbav:"shard_size"`
-    ParityShards int            `dynamodbav:"parity_shards"`
-    ShardHashes  []ShardStorage `dynamodbav:"shard_hashes"`
+    Prefix            string      `dynamodbav:"prefix"`
+    FileName          string      `dynamodbav:"file_name"`
+    FormatVersion     int         `dynamodbav:"format_version"`
+    UploadID          string      `dynamodbav:"upload_id"`
+    OriginalSize      int64       `dynamodbav:"original_size"`
+    FileSHA256        string      `dynamodbav:"file_sha256"`
+    DataShards        int         `dynamodbav:"data_shards"`
+    ParityShards      int         `dynamodbav:"parity_shards"`
+    BlockSize         int64       `dynamodbav:"block_size"`
+    Buckets           []BucketRef `dynamodbav:"buckets,omitempty"`
+    PlacementStrategy string      `dynamodbav:"placement_strategy"`
 }
 ```
 
@@ -36,38 +46,35 @@ type ObjectMetadata struct {
 
 - **`FileName`** (sort key) — The filename portion. Derived from `filepath.Base(key)`. For the example above: `img.jpg`.
 
-- **`OriginalSize`** — Size of the original file in bytes before sharding. Used during reconstruction: Reed-Solomon `Join()` truncates the reassembled data to this length (since shards are padded to equal size).
+- **`FormatVersion`** — `domain.FormatVersion` (`2`) for every item this binary writes; the only value it accepts on read. A stored item with any other value is rejected with a clear error rather than read some other way.
 
-- **`ShardSize`** — Size of each individual shard in bytes. All shards (data + parity) are the same size after Reed-Solomon encoding.
+- **`UploadID`** — a random 32-character hex id minted once per upload attempt (`generateUploadID`). Nothing about shard location is stored: shard keys (`domain.ShardKey`) and the placement seed (`placement.SeedFromUploadID`) are both derived from it, so the metadata item does not grow with shard count. Overwriting a key uploads under a fresh `UploadID`, swaps this metadata item to point at it, and only then deletes the previous `UploadID`'s shards - so a crash or failure mid-overwrite always leaves either the old or the new object fully readable, never a mix.
 
-- **`ParityShards`** — Number of parity shards used during encoding. The number of data shards is derived at reconstruction time: `dataShards = len(ShardHashes) - ParityShards`. This means the system can tolerate up to `ParityShards` lost/corrupted shards.
+- **`OriginalSize`** — Size of the original file in bytes. Used during reconstruction to trim the zero padding on the last stripe, and as the input to `StripeCount`/`ObjectSize` for sizing shard objects.
 
-- **`ShardHashes`** — Ordered array of `ShardStorage` entries, one per shard (data shards first, then parity shards). The array index corresponds to the shard index used during Reed-Solomon encoding/decoding.
+- **`FileSHA256`** — the SHA-256 of the whole original object, computed while uploading (a dedicated sequential read pass, run concurrently with the stripe encode/upload work) and re-verified while downloading. A mismatch on download returns `errors.ErrObjectHashMismatch`.
 
-## ShardStorage
+- **`DataShards`** / **`ParityShards`** — the erasure coding shape: `DataShards + ParityShards` is the total shard count, and the system tolerates up to `ParityShards` lost or corrupted shards.
 
-Defined in `internal/domain/object_metadata.go`. Tracks where a single shard is stored.
+- **`BlockSize`** — the size in bytes of one stripe block - one shard's share of one stripe, the unit of encoding and memory (fixed default 1 MiB; see `cmd`'s `defaultBlockSize`).
+
+- **`Buckets`** — a snapshot of which buckets and storage types were registered at upload time, in the order `ComputePlacement` was given them. Upload, download and delete all always derive placement from *this* snapshot - never from the `Placer`'s currently registered buckets - so a `Placer` reconfigured between upload and download (buckets added, removed, or renamed) does not change where an already-written object's shards are looked for.
+
+- **`PlacementStrategy`** — the name (from the `internal/placement` strategy registry, e.g. `"round_robin"`) of the algorithm that computed this object's placement over `Buckets`. Required for every item. Download and delete look this name up in the registry and use *that* placer's `ComputePlacement`, not whatever strategy the running configuration currently names - so an object stays readable after the configuration switches strategies. An empty or unknown stored name is a clear error (`errors.ErrUnknownPlacementStrategy`), not a silent fallback.
+
+## BucketRef
+
+Defined in `internal/domain/object_metadata.go`. Identifies one storage bucket an object's shards are placed across.
 
 ```go
-type ShardStorage struct {
-    Hash        string `dynamodbav:"hash"`
+type BucketRef struct {
     StorageType string `dynamodbav:"storage_type"`
     BucketName  string `dynamodbav:"bucket_name"`
-    Key         string `dynamodbav:"key"`
 }
 ```
 
-### Fields
-
-- **`Hash`** — CRC64/ISO checksum of the shard data, formatted as a 16-character lowercase hex string (e.g., `00a1b2c3d4e5f678`). Computed during upload using `crc64.MakeTable(crc64.ISO)`. Serves two purposes:
-  1. Used as the shard's object key suffix in cloud storage
-  2. Used for optional integrity verification during download (`--verify-integrity` flag)
-
-- **`StorageType`** — The storage provider: `"s3"` or `"gcs"`. Set after successful upload based on which repository handled the shard.
-
-- **`BucketName`** — The config key name of the bucket this shard was stored in (e.g., `"primary"`, `"secondary"`). This maps to the bucket registered in the placement system, not the actual cloud bucket name.
-
-- **`Key`** — The actual object key in cloud storage where the shard lives. Format: `<original-key>/<crc64-hash>` with the bucket prefix stripped. For example, if the file key is `photos/img.jpg` and the shard hash is `00a1b2c3d4e5f678`, the key stored here is `photos/img.jpg/00a1b2c3d4e5f678`.
+- **`StorageType`** — the storage provider: `"s3"` or `"gcs"`.
+- **`BucketName`** — the logical bucket name (the config key, not necessarily the physical cloud bucket name), matching the keys in the `Placer`'s registry.
 
 ## Key Construction
 
@@ -84,7 +91,9 @@ The following keys are derived:
 | Full key | Parsed from `zs://` URL | `data/photos/photo.jpg` |
 | Prefix (PK) | `filepath.Dir(key)` | `data/photos` |
 | FileName (SK) | `filepath.Base(key)` | `photo.jpg` |
-| Shard object key | `<key>/<crc64-hash>` | `data/photos/photo.jpg/00a1b2c3d4e5f678` |
+| Shard object key | `domain.ShardKey(prefix, fileName, uploadID, shard)` | `data/photos/photo.jpg/<upload_id>/shard_0` |
+
+Shard keys are never stored - every caller (upload, download, delete) derives them the same way from the metadata fields that are stored.
 
 ## Example DynamoDB Item
 
@@ -94,27 +103,22 @@ For a file uploaded with 4 data shards and 2 parity shards across 2 buckets:
 {
   "prefix": {"S": "data/photos"},
   "file_name": {"S": "photo.jpg"},
+  "format_version": {"N": "2"},
+  "upload_id": {"S": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"},
   "original_size": {"N": "1048576"},
-  "shard_size": {"N": "262144"},
+  "file_sha256": {"S": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b85"},
+  "data_shards": {"N": "4"},
   "parity_shards": {"N": "2"},
-  "shard_hashes": {"L": [
-    {"M": {
-      "hash": {"S": "00a1b2c3d4e5f678"},
-      "storage_type": {"S": "s3"},
-      "bucket_name": {"S": "primary"},
-      "key": {"S": "data/photos/photo.jpg/00a1b2c3d4e5f678"}
-    }},
-    {"M": {
-      "hash": {"S": "11b2c3d4e5f67890"},
-      "storage_type": {"S": "gcs"},
-      "bucket_name": {"S": "secondary"},
-      "key": {"S": "data/photos/photo.jpg/11b2c3d4e5f67890"}
-    }}
+  "block_size": {"N": "1048576"},
+  "placement_strategy": {"S": "round_robin"},
+  "buckets": {"L": [
+    {"M": {"storage_type": {"S": "s3"}, "bucket_name": {"S": "primary"}}},
+    {"M": {"storage_type": {"S": "gcs"}, "bucket_name": {"S": "secondary"}}}
   ]}
 }
 ```
 
-(6 entries total in `shard_hashes` — shown truncated)
+A test (`TestObjectMetadata_ItemSizeIndependentOfObjectSize` in `internal/service`) asserts that this item's marshalled size stays essentially constant regardless of object size: synthetic 1 MiB and 100 GiB objects differ only by the few extra decimal digits in `OriginalSize`, not by anything proportional to the 100,000x size difference.
 
 ## Access Patterns
 
@@ -150,19 +154,19 @@ Migrations are tracked using AWS Resource Groups Tagging API tags on DynamoDB ta
 
 Migrations run in the order they appear in the `migrations` slice.
 
-## Shard object format (version 2)
+## Shard object format
 
-Defined in `internal/shardobjectformat/`. This is the byte layout of one shard object as stored by `objectstore`, independent of the DynamoDB schema above: a 40-byte header followed by one checksummed frame per block.
+Defined in `internal/shardobjectformat/`. This is the byte layout of one shard object as stored by `objectstore`, independent of the DynamoDB schema above: a 36-byte header followed by one checksummed frame per block.
 
 ```
-offset 0                 header, 40 bytes
-40                       [crc32c 4 B][block 0, block_size bytes]
-40 + 1*(4+block_size)    [crc32c 4 B][block 1]
+offset 0                 header, 36 bytes
+36                       [crc32c 4 B][block 0, block_size bytes]
+36 + 1*(4+block_size)    [crc32c 4 B][block 1]
 ...
-40 + j*(4+block_size)    [crc32c 4 B][block j]   (last block zero-padded to block_size)
+36 + j*(4+block_size)    [crc32c 4 B][block j]   (last block zero-padded to block_size)
 
-stripes = ceil(segment_length / (data_shards * block_size))
-object size = 40 + stripes * (4 + block_size)
+stripes = ceil(object_length / (data_shards * block_size))
+object size = 36 + stripes * (4 + block_size)
 ```
 
 ### Header
@@ -177,14 +181,13 @@ All integers are big-endian.
 | 6 | parity shards | uint8 |
 | 7 | shard index | uint8 |
 | 8-11 | block size | uint32 |
-| 12-15 | segment index | uint32 |
-| 16-27 | first 12 bytes of SHA-256(upload_id) | 12 bytes |
-| 28-35 | segment length in bytes | uint64 |
-| 36-39 | CRC-32C of bytes 0-35 | uint32 |
+| 12-23 | first 12 bytes of SHA-256(upload_id) | 12 bytes |
+| 24-31 | object length in bytes | uint64 |
+| 32-35 | CRC-32C of bytes 0-31 | uint32 |
 
-The header binds a shard object to its position: a shard stored under the wrong key, segment, shard index, segment length or upload fails validation against the header expected at that position, instead of being read as if it were correct.
+The header binds a shard object to its position: a shard stored under the wrong key, shard index, object length or upload fails validation against the header expected at that position, instead of being read as if it were correct.
 
-The segment length is a decoding fact, not a placement fact: it is the only way to know, from a shard object alone, how many stripes it holds and where the real data ends on the last (zero-padded) stripe, without consulting the metadata store. `ParseHeader` rejects a segment length of zero, since an empty file has no segments and so no shard objects.
+The object length is a decoding fact, not a placement fact: it is the only way to know, from a shard object alone, how many stripes it holds and where the real data ends on the last (zero-padded) stripe, without consulting the metadata store. `ParseHeader` rejects an object length of zero, since an empty file has no stripes and so no shard objects.
 
 ### Block checksum
 
@@ -196,26 +199,26 @@ CRC-32C (Castagnoli, polynomial `0x1EDC6F41`), stored big-endian, 4 bytes, immed
 
 ### Offsets
 
-- `BlockOffset(header, j)` = `40 + j*(4+block_size)`, the byte offset of block `j`.
-- `StripeCount(header)` = `ceil(segment_length / (data_shards*block_size))`, the number of stripes in the segment, and so the number of blocks held by any one of its shards.
-- `ObjectSize(header)` = `40 + StripeCount(header)*(4+block_size)`, the total size of a shard object with this header.
+- `BlockOffset(header, j)` = `36 + j*(4+block_size)`, the byte offset of block `j`.
+- `StripeCount(header)` = `ceil(object_length / (data_shards*block_size))`, the number of stripes in the object, and so the number of blocks held by any one of its shards.
+- `ObjectSize(header)` = `36 + StripeCount(header)*(4+block_size)`, the total size of a shard object with this header.
 
 ### Worked example
 
-4+2 erasure coding, `block_size` = 4 bytes, input `"The quick brown fox jumps over"` (30 bytes, segment length 30, 2 stripes, zero-padded to 32 bytes), upload id `demo-upload`, segment 0. `shard_1` as stored (56 bytes):
+4+2 erasure coding, `block_size` = 4 bytes, input `"The quick brown fox jumps over"` (30 bytes, object length 30, 2 stripes, zero-padded to 32 bytes), upload id `demo-upload`. `shard_1` as stored (52 bytes):
 
 ```
-@0   5a 53 48 31 02 04 02 01 00 00 00 04 00 00 00 00   "ZSH1" v2 k=4 m=2 idx=1 bs=4 seg=0
-@16  d3 eb 49 72 3c 3d 3f 5e c2 e2 29 be 00 00 00 00   upload hash | segment length, high 4 bytes (=0)
-@32  00 00 00 1e a7 16 69 bb                          segment length, low 4 bytes (=30) | header CRC
-@40  72 62 cb c8  71 75 69 63                          CRC | "quic"   (block 0)
-@48  7a f5 aa c1  6a 75 6d 70                          CRC | "jump"   (block 1)
+@0   5a 53 48 31 02 04 02 01 00 00 00 04 d3 eb 49 72   "ZSH1" v2 k=4 m=2 idx=1 bs=4 | upload hash, first 4 bytes
+@16  3c 3d 3f 5e c2 e2 29 be 00 00 00 00 00 00 00 1e   upload hash, remaining 8 bytes | object length (=30)
+@32  60 bb 46 64                                       header CRC
+@36  72 62 cb c8  71 75 69 63                          CRC | "quic"   (block 0)
+@44  7a f5 aa c1  6a 75 6d 70                          CRC | "jump"   (block 1)
 ```
 
 The exact bytes of all 6 shards (4 data, 2 parity) for this example are checked in `internal/shardobjectformat` against hex fixtures in `internal/shardobjectformat/testdata/`; the parity shards double as a golden `klauspost/reedsolomon` vector.
 
 ### Reading a shard
 
-1. Validate the header (magic, version, header CRC, then shard index/segment/upload/shard-and-parity-count/segment-length against the header expected for this shard's position). Any mismatch marks the whole shard invalid.
+1. Validate the header (magic, version, header CRC, then shard index/upload/shard-and-parity-count/object-length against the header expected for this shard's position). Any mismatch marks the whole shard invalid. The caller also compares the object's actual size (as reported by the storage backend) against `ObjectSize(header)`; a shorter object (truncated) or a longer one (extra trailing bytes) is rejected the same way, before any block is read.
 2. Read `4 + block_size` bytes per frame, recompute the CRC and compare against the stored value.
-3. A checksum mismatch or a truncated read marks that block missing; a decoder can fetch the same frame from a spare shard with a ranged read at `40 + j*(4+block_size)` to reconstruct the stripe.
+3. A checksum mismatch marks only that one block missing - an erasure in that stripe only. `internal/service` fetches the same frame from a spare shard with a ranged read at `36 + j*(4+block_size)` to reconstruct the stripe, and tries the original shard again at the next stripe: a shard with one bad block elsewhere is still fully used. A bad header or wrong object size, by contrast, makes every read of that shard fail, so the decoder treats the whole shard as missing for the rest of the download - see [FLOWS.md](FLOWS.md) for how this plays out across a file's stripes.

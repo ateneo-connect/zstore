@@ -101,7 +101,10 @@ Note: use `source .env` to ensure that your shell is using the correct environme
 
 #### Upload Commands
 
-**Upload with Erasure Coding (default: 4 data + 2 parity shards, concurrency 3)**
+**Upload with Erasure Coding (default: 4 data + 2 parity shards)**
+
+`upload` streams the file one small stripe at a time straight into per-shard uploads (block size fixed at 1 MiB), so peak memory stays bounded regardless of file size - see [docs/FLOWS.md](docs/FLOWS.md#upload) for how this works.
+
 ```bash
 # Upload a file with erasure coding
 ./zstore upload /path/to/file.txt zs://my-bucket/path/file.txt
@@ -116,33 +119,6 @@ Note: use `source .env` to ensure that your shell is using the correct environme
 ./zstore upload /path/to/file.txt zs://my-bucket/path/file.txt --quiet
 ```
 
-**Chunked Uploads (for large files)**
-
-Chunking reduces memory usage by splitting files into smaller pieces that are uploaded independently.
-
-**Fixed Chunking (default for large files)**
-
-Upload with fixed-size chunks where the last chunk may be smaller:
-
-```bash
-./zstore upload /path/to/largefile.zip zs://my-bucket/largefile.zip --chunk-size=16MB
-./zstore upload /path/to/largefile.zip zs://my-bucket/largefile.zip --chunk-size=32MB
-```
-
-**Equal-Split Chunking (balanced chunks)**
-
-Upload with equally-sized chunks (max 1 byte difference between them):
-
-```bash
-./zstore upload /path/to/largefile.zip zs://my-bucket/largefile.zip --chunk-size=16MB --chunk-method=equal-split
-./zstore upload /path/to/largefile.zip zs://my-bucket/largefile.zip --chunk-size=32MB --chunk-method=equal-split
-```
-
-**Chunking Options:**
-
-- `--chunk-size`: Target chunk size (supports `16MB`, `1GB`, `512KB`, `2.5GB`). Default: `16MB`. Enables `fixed` chunking method automatically.
-- `--chunk-method`: Chunking strategy: `fixed`, `equal-split`, `none`. Note: reduces memory but may increase API calls.
-
 **Memory Limit Options:**
 - `--memory-limit`: Soft memory target for the operation (e.g., `512MB`, `1GB`, `1TB`). Implemented using Go's `runtime/debug.SetMemoryLimit()` (Go 1.21+).
 
@@ -153,15 +129,12 @@ Upload with equally-sized chunks (max 1 byte difference between them):
 
  # Set a soft memory target of 1GB during reconstruction
  ./zstore download zs://bucket/huge_file.zip /output/huge_file.zip --memory-limit 1GB
-
-# Combine with chunking, which is what actually bounds peak memory usage
-./zstore upload huge_file.zip zs://bucket/huge_file.zip --chunk-size 32MB --memory-limit 512MB
  ```
 
  #### How It Works
  - `--memory-limit` sets a soft target for the Go heap via `runtime/debug.SetMemoryLimit()`. As the heap approaches this target, the garbage collector runs more often to try to stay under it.
  - It does **not** cap allocations and cannot prevent an out-of-memory crash on its own — a program that allocates faster than the GC can reclaim memory will still OOM. Use it as a GC tuning hint, not a memory ceiling.
- - **Chunking is what bounds memory**: `--chunk-size` / `--chunk-method` limit how much of a file is held in memory at once (roughly one chunk at a time). Use `--memory-limit` alongside chunking to encourage more frequent GC, not as a substitute for it.
+ - The streaming upload/download path already bounds peak memory on its own (one stripe per shard at a time); `--memory-limit` is an additional GC tuning hint, not a substitute for it.
 
  #### Supported Formats
  Sizes use binary units (`MB` = 1024×1024 bytes, etc.), not decimal (SI) units:
@@ -184,33 +157,16 @@ Upload with equally-sized chunks (max 1 byte difference between them):
 
 #### Download Commands
 
-**Download with Erasure Coding (default concurrency: 3)**
+**Download with Erasure Coding**
 ```bash
 # Download a file with erasure coding reconstruction
 ./zstore download zs://my-bucket/path/file.txt /path/to/output.txt
-
-# Download with custom concurrency
-./zstore download zs://my-bucket/path/file.txt /path/to/output.txt --concurrency 5
 
 # Download in quiet mode
 ./zstore download zs://my-bucket/path/file.txt /path/to/output.txt --quiet
 ```
 
-**Chunked Downloads**
-
-For large files that were uploaded with chunking, you can enable chunked download for memory-efficient operations:
-
-```bash
-# Download with chunked download enabled (default)
-./zstore download zs://my-bucket/large-file.zip /path/to/output.zip
-
-# Force legacy download (may fail for chunked files)
-./zstore download zs://my-bucket/large-file.zip /path/to/output.zip --chunked=false
-```
-
-**Chunked Download Options:**
-- `--chunked`: Enable chunked download for memory-efficient large file downloads (default: true)
-- `--verify-integrity`: Verify shard integrity using CRC64 hashes (default: false)
+Download writes to `<output-path>.partial` and renames it into place only after the whole object's SHA-256 checks out; on any failure the partial file is removed and the process exits non-zero. The output path must be a regular file - a pipe, a character device such as `/dev/stdout`, or a symlink to one fails clearly before anything is written.
 
 **Memory Limit Options:**
 - `--memory-limit`: Memory limit for download operations (e.g., `512MB`, `1GB`). Prevents OOM errors using Go's `runtime/debug.SetMemoryLimit()` (Go 1.21+).
@@ -258,20 +214,19 @@ For large files that were uploaded with chunking, you can enable chunked downloa
 - `--config`: Config file path (default: ./config.yaml)
 - `--log-level`: Log level - debug, info, warn, error (default: info)
 - `--dynamodb-table`: DynamoDB table name (default: default-table)
+- `--placement-strategy`: Placement strategy new uploads use (default: `round_robin`; run `zstore upload --help` for the full list of valid strategies). Fails at startup, listing the valid strategies, if set to an unknown name. Download and delete always use the strategy an object was actually written with, not this setting - see [docs/DATA_MODEL.md](docs/DATA_MODEL.md).
 
 ### Upload Options
 - `--data-shards`: Number of data shards for erasure coding (default: 4)
 - `--parity-shards`: Number of parity shards for erasure coding (default: 2)
-- `--concurrency`: Number of concurrent shard uploads (default: 3)
-- `--chunk-size`: Target chunk size (supports `16MB`, `1GB`, `512KB`). Default: `16MB`. Enables chunking automatically when set.
-- `--chunk-method`: Chunking strategy: `fixed`, `equal-split`, or `none`. Default: `none`. Note: reduces memory but may increase API calls.
- - `--memory-limit`: Soft memory target for the operation (e.g., `512MB`, `1GB`). Sets a soft Go heap limit via `runtime/debug.SetMemoryLimit()`; does not cap allocations. Use with `--chunk-size` to actually bound memory.
+- `--memory-limit`: Soft memory target for the operation (e.g., `512MB`, `1GB`). Sets a soft Go heap limit via `runtime/debug.SetMemoryLimit()`; does not cap allocations.
+
+A handful of things that used to be flags are now fixed defaults: the stripe block size (1 MiB), the shard upload retry limit (3 attempts), and the failed-upload cleanup timeout (60s). An upload that still fails after exhausting its retries on some shard reports the error (naming the shard and bucket) and writes no metadata; shards already written for that upload are deleted best-effort in the background.
 
 ### Download Options
-- `--concurrency`: Number of concurrent shard downloads (default: 3)
-- `--verify-integrity`: Enable CRC64 hash verification of downloaded shards (default: false)
-- `--chunked`: Download as chunked if available (default: true)
- - `--memory-limit`: Soft memory target for the operation (e.g., `512MB`, `1GB`). Sets a soft Go heap limit via `runtime/debug.SetMemoryLimit()`; does not cap allocations.
+- `--memory-limit`: Soft memory target for the operation (e.g., `512MB`, `1GB`). Sets a soft Go heap limit via `runtime/debug.SetMemoryLimit()`; does not cap allocations.
+
+The per-read stall timeout (60s) is a fixed default, not a flag.
 
 ### Raw Operations
 - `upload-raw`: Upload files directly to S3/GCS without erasure coding (uses s3:// or gs:// URLs, --region required for S3)
@@ -305,6 +260,11 @@ buckets:
     bucket_name: another-bucket
     platform: gcs
     # region not needed for GCS
+
+# Placement strategy new uploads use; see `zstore upload --help` for the
+# full list of valid strategies. The matching CLI flag (--placement-strategy)
+# takes priority over this.
+placement_strategy: round_robin
 ```
 
 ### Supported Platforms
@@ -327,8 +287,8 @@ Zstore automatically distributes shards across all configured buckets using roun
 ### Erasure Coding
 - **Reed-Solomon encoding** for fault tolerance
 - **Configurable shards**: Choose data and parity shard counts
-- **Automatic reconstruction** from available shards
-- **Integrity verification** using CRC64 hashes
+- **Automatic reconstruction** from available shards, tolerating up to `parity_shards` lost or corrupted shards
+- **Integrity verification** at the block level (CRC-32C, every block) and the whole-object level (SHA-256, every download)
 
 ### Multi-Provider Storage
 - **Cross-cloud distribution** (mix S3 and GCS)
@@ -337,20 +297,9 @@ Zstore automatically distributes shards across all configured buckets using roun
 - **Cost optimization** through provider diversity
 
 ### Performance
-- **Concurrent uploads/downloads** with configurable concurrency
-- **Dynamic concurrency control** for optimal performance
-- **Early termination** when sufficient shards are available
-- **Progress indicators** for large file operations
-- **Chunked uploads/downloads** via `--chunk-size`/`--chunk-method` to bound peak memory to roughly one chunk at a time
+- **Streaming upload/download**: one stripe per shard at a time, so peak memory stays bounded regardless of object size - no whole-object buffering
+- **Fixed-size metadata**: shard keys and placement are derived from the upload ID, not stored, so the DynamoDB item size doesn't grow with object size
 - **Soft GC tuning** via `--memory-limit` (makes the garbage collector run more often near the limit; does not cap allocations)
-
-## Known Limitations
-
-Chunked objects (`--chunk-method fixed`/`equal-split`) have a few known gaps, tracked upstream:
-
-- Chunked downloads fetch all shards of every chunk instead of stopping once enough data shards are in ([#11](https://github.com/ateneo-connect/zstore/issues/11)).
-- Each chunk's shards are stored as a single DynamoDB item, so very large files (many chunks) can run into DynamoDB's 400 KB item size ceiling ([#13](https://github.com/ateneo-connect/zstore/issues/13)).
-- Passing `--chunked=false` against an object that was uploaded chunked does not work ([#14](https://github.com/ateneo-connect/zstore/issues/14)).
 
 ## Testing
 
@@ -395,7 +344,6 @@ go test -bench=BenchmarkRawFileService_CrossProvider_Comparison "-run=^$" ./test
 - **Erasure-Coded Operations**: Tests file operations with Reed-Solomon encoding across multiple buckets
   - `BenchmarkFileService_ErasureCoded_UploadFile`: Upload performance across file sizes (1KB to 10MB)
   - `BenchmarkFileService_ErasureCoded_DownloadFile`: Download performance with shard reconstruction
-  - `BenchmarkFileService_ErasureCoded_ConcurrencyComparison`: Impact of concurrency levels (1-5)
 - **Raw Operations**: Direct storage operations without erasure coding
   - `BenchmarkRawFileService_UploadFile`: Direct uploads to S3/GCS buckets by provider
   - `BenchmarkRawFileService_DownloadFile`: Direct downloads from S3/GCS buckets by provider
@@ -411,7 +359,6 @@ go test -bench=BenchmarkRawFileService_CrossProvider_Comparison "-run=^$" ./test
 - **Throughput**: MB/s for upload/download operations
 - **Latency**: Time per operation (GET, PUT, DELETE)
 - **Memory Usage**: Allocation patterns and peak memory consumption
-- **Concurrency Scaling**: Performance gains from parallel operations
 
 ## Architecture
 
@@ -437,8 +384,8 @@ See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for development setup, running 
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md): System architecture, package structure, key interfaces, and initialization flow
-- [Data Model](docs/DATA_MODEL.md): DynamoDB schema, ObjectMetadata/ShardStorage structs, key construction, migration system
-- [Operation Flows](docs/FLOWS.md): Step-by-step upload, download, delete, and list flows with concurrency model
+- [Data Model](docs/DATA_MODEL.md): DynamoDB schema, ObjectMetadata/BucketRef structs, key construction, migration system
+- [Operation Flows](docs/FLOWS.md): Step-by-step upload, download, delete, and list flows
 - [Contributing](docs/CONTRIBUTING.md): Developer setup, build/test/lint, adding providers and migrations
 - [IAM Permissions](docs/IAM_PERMISSIONS.md): Minimum AWS and GCP permissions with example policies
 - [Performance Improvements](docs/PERFORMANCE_IMPROVEMENTS.md): Optimization roadmap

@@ -1,0 +1,213 @@
+package striping
+
+import (
+	"errors"
+	"fmt"
+	"io"
+
+	"github.com/klauspost/reedsolomon"
+	zerrors "github.com/zzenonn/zstore/internal/errors"
+)
+
+// Decoder reconstructs an object's bytes from its shard streams, stripe by
+// stripe. Like Encoder, a Decoder holds no mutable per-call state, so it may
+// be reused and called concurrently.
+type Decoder struct {
+	rs                       reedsolomon.Encoder
+	dataShards, parityShards int
+	blockSize                int
+}
+
+// NewDecoder builds a Decoder for the given shard counts and block size,
+// using the Reed-Solomon library's default options (must match the Encoder
+// that produced the shards).
+func NewDecoder(dataShards, parityShards, blockSize int) (*Decoder, error) {
+	if blockSize <= 0 {
+		return nil, fmt.Errorf("striping: block size must be positive, got %d", blockSize)
+	}
+	rs, err := reedsolomon.New(dataShards, parityShards)
+	if err != nil {
+		return nil, fmt.Errorf("striping: new decoder: %w", err)
+	}
+	return &Decoder{rs: rs, dataShards: dataShards, parityShards: parityShards, blockSize: blockSize}, nil
+}
+
+// Decode reconstructs length bytes into dst from srcs, one block per
+// shard per stripe. srcs must have data_shards+parity_shards entries in
+// shard-index order.
+//
+// For each stripe, Decode reads from the data_shards sources
+// currently assigned to that stripe's data slots (initially sources
+// 0..data_shards-1). A source error is treated one of two ways:
+//
+//   - zerrors.ErrBlockChecksum (a shard that is readable but whose block at
+//     this stripe is corrupt) is an erasure in this stripe only: Decode
+//     tries spares from the unused pool, in order, until one succeeds or
+//     the pool is exhausted, and the next stripe tries the original source
+//     again at its own slot - a shard with one bad block elsewhere is
+//     otherwise still fully used. A spare that itself fails with a
+//     non-checksum error during this is retired (see below); one that
+//     fails with its own checksum error is simply skipped in favor of the
+//     next spare, and may be tried again on a later stripe.
+//   - Any other error (the shard itself is unreachable, or its header or
+//     size is wrong) retires that source for the rest of the object and
+//     permanently hands its slot the next source from the unused pool (the
+//     parity shards and any further spares), trying each in turn until one
+//     succeeds or the pool is exhausted. A source retired this way, in
+//     either branch, is never tried again by any later stripe.
+//
+// If the unused pool is exhausted and a slot still has no data, the stripe -
+// and therefore the object - is unrecoverable: Decode returns an
+// error wrapping zerrors.ErrStripeUnrecoverable naming the stripe index.
+func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error {
+	total := d.dataShards + d.parityShards
+	if len(srcs) != total {
+		return fmt.Errorf("striping: expected %d block sources, got %d", total, len(srcs))
+	}
+	if length < 0 {
+		return fmt.Errorf("striping: negative length %d", length)
+	}
+	if length == 0 {
+		return nil
+	}
+
+	backing := make([][]byte, total)
+	for i := range backing {
+		backing[i] = make([]byte, d.blockSize)
+	}
+	shards := make([][]byte, total)
+	used := make([]bool, total)
+	// retired marks a source that has failed with a non-checksum error,
+	// whether while borrowed transiently for a checksum miss or while
+	// permanently replacing a dead data source. It is never read again.
+	retired := make([]bool, total)
+	// permAssigned marks a pool entry that has permanently replaced some
+	// data slot (assigned below). It is no longer a spare: it is read as
+	// that slot's primary source on every later stripe, and is never
+	// offered to another slot or borrowed transiently.
+	permAssigned := make([]bool, total)
+
+	// assigned[k] is the source index currently backing data slot k.
+	// Initially slot k reads from source k. A permanent failure (see
+	// above) hands the slot the first pool entry that is neither retired
+	// nor already permanently assigned.
+	assigned := make([]int, d.dataShards)
+	for k := range assigned {
+		assigned[k] = k
+	}
+	pool := make([]int, d.parityShards)
+	for i := range pool {
+		pool[i] = d.dataShards + i
+	}
+
+	stripeDataBytes := int64(d.blockSize) * int64(d.dataShards)
+	remaining := length
+	var idx uint64
+	for remaining > 0 {
+		thisStripe := stripeDataBytes
+		if thisStripe > remaining {
+			thisStripe = remaining
+		}
+
+		for i := range shards {
+			shards[i] = nil
+		}
+		for i := range used {
+			used[i] = false
+		}
+		present := 0
+
+		for k := 0; k < d.dataShards; k++ {
+			srcIdx := assigned[k]
+			used[srcIdx] = true
+			buf := backing[srcIdx]
+			err := srcs[srcIdx].ReadBlock(idx, buf)
+			if err == nil {
+				shards[srcIdx] = buf
+				present++
+				continue
+			}
+
+			if errors.Is(err, zerrors.ErrBlockChecksum) {
+				for _, spareIdx := range pool {
+					if retired[spareIdx] || permAssigned[spareIdx] || used[spareIdx] {
+						continue
+					}
+					used[spareIdx] = true
+					spareBuf := backing[spareIdx]
+					err2 := srcs[spareIdx].ReadBlock(idx, spareBuf)
+					if err2 == nil {
+						shards[spareIdx] = spareBuf
+						present++
+						break
+					}
+					if !errors.Is(err2, zerrors.ErrBlockChecksum) {
+						retired[spareIdx] = true
+					}
+				}
+				continue
+			}
+
+			retired[srcIdx] = true
+			for _, spareIdx := range pool {
+				// A spare already touched this stripe - whether borrowed
+				// transiently for another slot's checksum miss or already
+				// tried and found checksum-bad here - cannot be read again
+				// without desyncing its stream; skip to the next one.
+				if retired[spareIdx] || permAssigned[spareIdx] || used[spareIdx] {
+					continue
+				}
+				used[spareIdx] = true
+				spareBuf := backing[spareIdx]
+				err2 := srcs[spareIdx].ReadBlock(idx, spareBuf)
+				if err2 == nil {
+					shards[spareIdx] = spareBuf
+					present++
+					permAssigned[spareIdx] = true
+					assigned[k] = spareIdx
+					break
+				}
+				if !errors.Is(err2, zerrors.ErrBlockChecksum) {
+					retired[spareIdx] = true
+				}
+			}
+		}
+
+		if present < d.dataShards {
+			return fmt.Errorf("stripe %d: only %d of %d data blocks available: %w", idx, present, d.dataShards, zerrors.ErrStripeUnrecoverable)
+		}
+
+		if err := d.rs.ReconstructData(shards); err != nil {
+			return fmt.Errorf("striping: reconstruct stripe %d: %w", idx, err)
+		}
+
+		if err := writeStripe(dst, shards[:d.dataShards], thisStripe); err != nil {
+			return fmt.Errorf("striping: write stripe %d: %w", idx, err)
+		}
+
+		remaining -= thisStripe
+		idx++
+	}
+	return nil
+}
+
+// writeStripe writes at most limit bytes from the concatenation of a
+// stripe's data blocks.
+func writeStripe(w io.Writer, blocks [][]byte, limit int64) error {
+	for _, block := range blocks {
+		if limit <= 0 {
+			break
+		}
+		n := int64(len(block))
+		if n > limit {
+			n = limit
+		}
+		if n > 0 {
+			if _, err := w.Write(block[:n]); err != nil {
+				return err
+			}
+		}
+		limit -= n
+	}
+	return nil
+}

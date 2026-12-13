@@ -30,7 +30,10 @@ func NewS3ObjectStore(awsConfig aws.Config) *S3Store {
 	}
 }
 
-// NewS3ObjectRepository creates a new S3 object repository
+// NewS3ObjectRepository creates a new S3 object repository. Its
+// multipart upload part size and concurrency are fixed (see
+// uploadPartSize, uploadConcurrency in s3_object_repository.go), not
+// configured by the caller.
 func NewS3ObjectRepository(client *s3.Client, bucketName string) S3ObjectRepository {
 	return S3ObjectRepository{
 		client:     client,

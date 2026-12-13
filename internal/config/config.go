@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"github.com/zzenonn/zstore/internal/errors"
+	"github.com/zzenonn/zstore/internal/placement"
 )
 
 // BucketConfig represents a storage bucket configuration
@@ -29,13 +30,16 @@ type Config struct {
 	// AwsConfig: AWS SDK configuration for DynamoDB
 	AwsConfig aws.Config
 	// DynamoDBRegion: AWS region for DynamoDB table
-	DynamoDBRegion  string `yaml:"dynamodb_region"`
+	DynamoDBRegion string `yaml:"dynamodb_region"`
 	// GcsClient: Google Cloud SDK uses individual service clients that
 	// handle their own configuration internally via environment variables,
 	// service account files, or metadata service. No shared config needed.
-	GcsClient       *storage.Client
-	DynamoDBTable   string                  `yaml:"dynamodb_table"`
-	Buckets         map[string]BucketConfig `yaml:"buckets"`
+	GcsClient     *storage.Client
+	DynamoDBTable string                  `yaml:"dynamodb_table"`
+	Buckets       map[string]BucketConfig `yaml:"buckets"`
+	// PlacementStrategy selects the placement algorithm (see
+	// internal/placement.Strategies) new uploads use.
+	PlacementStrategy string `yaml:"placement_strategy"`
 }
 
 // LoadConfig loads configuration from config.yaml, environment variables, or CLI flags
@@ -43,14 +47,14 @@ type Config struct {
 func LoadConfig(configPath string, rootCmd *cobra.Command) (*Config, error) {
 	// Enable automatic environment variable reading first
 	viper.AutomaticEnv()
-	
+
 	// Check for ZSTORE_CONFIG_PATH environment variable if no config path provided
 	if configPath == "" {
 		if envPath := viper.GetString("ZSTORE_CONFIG_PATH"); envPath != "" {
 			configPath = envPath
 		}
 	}
-	
+
 	if err := setupViper(configPath, rootCmd); err != nil {
 		return nil, err
 	}
@@ -68,12 +72,13 @@ func LoadConfig(configPath string, rootCmd *cobra.Command) (*Config, error) {
 	buckets := parseBuckets()
 
 	return &Config{
-		LogLevel:       viper.GetString("log_level"),
-		AwsConfig:      awsConfig,
-		DynamoDBRegion: dynamoDBRegion,
-		GcsClient:      gcsClient,
-		DynamoDBTable:  viper.GetString("dynamodb_table"),
-		Buckets:        buckets,
+		LogLevel:          viper.GetString("log_level"),
+		AwsConfig:         awsConfig,
+		DynamoDBRegion:    dynamoDBRegion,
+		GcsClient:         gcsClient,
+		DynamoDBTable:     viper.GetString("dynamodb_table"),
+		Buckets:           buckets,
+		PlacementStrategy: viper.GetString("placement_strategy"),
 	}, nil
 }
 
@@ -91,8 +96,26 @@ func setupViper(configPath string, rootCmd *cobra.Command) error {
 	setDefaults()
 	viper.AutomaticEnv()
 
-	if err := viper.BindPFlags(rootCmd.PersistentFlags()); err != nil {
-		return fmt.Errorf("failed to bind flags: %w", err)
+	// Bind each flag to the exact underscored key the config reads above,
+	// rather than viper.BindPFlags, which would key it by the flag's own
+	// hyphenated name - a key config.go never looks up, so the flag would
+	// be silently ignored. A caller that doesn't register one of these
+	// flags on rootCmd (as some tests don't) just doesn't get that
+	// binding, the same way viper.BindPFlags would have skipped it.
+	flags := rootCmd.PersistentFlags()
+	flagBindings := map[string]string{
+		"log_level":          "log-level",
+		"dynamodb_table":     "dynamodb-table",
+		"placement_strategy": "placement-strategy",
+	}
+	for configKey, flagName := range flagBindings {
+		flag := flags.Lookup(flagName)
+		if flag == nil {
+			continue
+		}
+		if err := viper.BindPFlag(configKey, flag); err != nil {
+			return fmt.Errorf("failed to bind flag %q: %w", flagName, err)
+		}
 	}
 
 	if err := viper.ReadInConfig(); err != nil {
@@ -114,6 +137,7 @@ func setDefaults() {
 			"platform":    "s3",
 		},
 	})
+	viper.SetDefault("placement_strategy", placement.RoundRobinStrategy)
 }
 
 // loadAWSConfig loads AWS SDK configuration for DynamoDB with explicit region handling
@@ -123,7 +147,7 @@ func loadAWSConfig() (aws.Config, string, error) {
 	// 2. Environment: AWS_REGION
 	// 3. Environment: AWS_DEFAULT_REGION
 	// 4. Error if none found
-	
+
 	region := viper.GetString("dynamodb_region")
 	if region == "" {
 		region = os.Getenv("AWS_REGION")
@@ -134,7 +158,7 @@ func loadAWSConfig() (aws.Config, string, error) {
 	if region == "" {
 		return aws.Config{}, "", errors.ErrAWSRegionNotConfigured
 	}
-	
+
 	cfg, err := awsconfig.LoadDefaultConfig(
 		context.Background(),
 		awsconfig.WithRegion(region),

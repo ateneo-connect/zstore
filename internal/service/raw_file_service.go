@@ -37,8 +37,10 @@ func NewRawFileService(factory *objectstore.ObjectRepositoryFactory) *RawFileSer
 	}
 }
 
-// UploadToRepository uploads a file directly to a repository without erasure coding
-func (r *RawFileService) UploadToRepository(ctx context.Context, bucketName, key string, reader io.Reader, quiet bool, providerType objectstore.RepositoryType, region string) error {
+// UploadToRepository uploads a file directly to a repository without
+// erasure coding. reader may already be wrapped with a progress bar by
+// the caller (see cmd's upload-raw, the only caller that shows one).
+func (r *RawFileService) UploadToRepository(ctx context.Context, bucketName, key string, reader io.Reader, providerType objectstore.RepositoryType, region string) error {
 	log.Debugf("Uploading raw file %s to bucket %s", key, bucketName)
 
 	// Create repository for this bucket with specified provider type and region
@@ -47,12 +49,15 @@ func (r *RawFileService) UploadToRepository(ctx context.Context, bucketName, key
 		return err
 	}
 
-	_, err = repo.Upload(ctx, key, reader, quiet)
+	_, err = repo.Upload(ctx, key, reader)
 	return err
 }
 
-// DownloadFromRepository downloads a file directly from a repository without erasure coding
-func (r *RawFileService) DownloadFromRepository(ctx context.Context, bucketName, key string, dest io.WriterAt, quiet bool, providerType objectstore.RepositoryType, region string) error {
+// DownloadFromRepository downloads a file directly from a repository
+// without erasure coding. dest may already be wrapped with a progress
+// bar by the caller (see cmd's download-raw, the only caller that shows
+// one).
+func (r *RawFileService) DownloadFromRepository(ctx context.Context, bucketName, key string, dest io.WriterAt, providerType objectstore.RepositoryType, region string) error {
 	log.Debugf("Downloading raw file %s from bucket %s", key, bucketName)
 
 	// Create repository for this bucket with specified provider type and region
@@ -61,7 +66,7 @@ func (r *RawFileService) DownloadFromRepository(ctx context.Context, bucketName,
 		return err
 	}
 
-	return repo.Download(ctx, key, dest, quiet)
+	return repo.Download(ctx, key, dest)
 }
 
 // DeleteFromRepository deletes a file directly from a repository without erasure coding

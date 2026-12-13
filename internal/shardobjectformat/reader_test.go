@@ -35,9 +35,6 @@ func TestReaderRoundTrip(t *testing.T) {
 						t.Fatalf("block %d mismatch", i)
 					}
 				}
-				if err := r.CheckSize(int64(len(data))); err != nil {
-					t.Fatalf("CheckSize: %v", err)
-				}
 			})
 		}
 	}
@@ -97,6 +94,47 @@ func TestReaderSpareShardAccess(t *testing.T) {
 	}
 	if len(co.calls) != 2 {
 		t.Fatalf("total Opener calls = %d, want 2 (header check + frame); calls: %+v", len(co.calls), co.calls)
+	}
+}
+
+// TestReaderChecksumMiss_KeepsSequentialStreamOpen checks that a block
+// checksum failure mid-sequential-read does not force the next block to
+// reopen a fresh ranged read: the frame's bytes are fully consumed
+// regardless of whether the checksum matched, so the stream stays
+// correctly positioned for the following block.
+func TestReaderChecksumMiss_KeepsSequentialStreamOpen(t *testing.T) {
+	bs, n := 4, 5
+	h := testHeader(uint32(bs), 2, uint64(n)*4*uint64(bs))
+	blocks := randomBlocks(n, bs, 99)
+	data := buildObject(t, h, blocks)
+
+	// Corrupt one byte inside block 1's frame (past its CRC prefix), so
+	// only that block's checksum fails.
+	block1Off := BlockOffset(h, 1) + 4
+	data[block1Off] ^= 0xFF
+
+	co := &countingOpener{data: data}
+	r := NewReader(co.Open, h)
+	buf := make([]byte, bs)
+
+	for idx := uint64(0); idx < uint64(n); idx++ {
+		err := r.ReadBlock(idx, buf)
+		if idx == 1 {
+			if !errors.Is(err, zerrors.ErrBlockChecksum) {
+				t.Fatalf("ReadBlock(1): expected ErrBlockChecksum, got %v", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("ReadBlock(%d): %v", idx, err)
+		}
+		if !bytes.Equal(buf, blocks[idx]) {
+			t.Fatalf("block %d mismatch", idx)
+		}
+	}
+
+	if len(co.calls) != 1 {
+		t.Fatalf("Opener calls = %d, want 1 (one sequential stream covering the whole object, including past the checksum miss): %+v", len(co.calls), co.calls)
 	}
 }
 
@@ -186,9 +224,8 @@ func TestReaderTruncation(t *testing.T) {
 }
 
 // TestReaderRejectsWrongHeader checks that a shard stored under the
-// wrong shard index, segment, shard/parity count, segment length or
-// upload is rejected, end to end through Reader (not just
-// Header.Validate).
+// wrong shard index, shard/parity count, object length or upload is
+// rejected, end to end through Reader (not just Header.Validate).
 func TestReaderRejectsWrongHeader(t *testing.T) {
 	bs, n := 4, 2
 	want := testHeader(uint32(bs), 1, uint64(n)*4*uint64(bs))
@@ -199,10 +236,9 @@ func TestReaderRejectsWrongHeader(t *testing.T) {
 		mutate func(h *Header)
 	}{
 		{"shard index", func(h *Header) { h.ShardIndex = 9 }},
-		{"segment index", func(h *Header) { h.SegmentIndex++ }},
 		{"data shards", func(h *Header) { h.DataShards++ }},
 		{"parity shards", func(h *Header) { h.ParityShards++ }},
-		{"segment length", func(h *Header) { h.SegmentLength++ }},
+		{"object length", func(h *Header) { h.ObjectLength++ }},
 		{"upload hash", func(h *Header) { h.UploadHash[0] ^= 0xFF }},
 	}
 
@@ -245,44 +281,56 @@ func TestReaderBufferSizeMismatch(t *testing.T) {
 	}
 }
 
-func TestReaderCheckSize(t *testing.T) {
-	bs, n := 4, 3
-	h := testHeader(uint32(bs), 0, uint64(n)*4*uint64(bs))
-	data := buildObject(t, h, randomBlocks(n, bs, 3))
-	r := NewReader(bytesOpener(data), h)
-
-	if err := r.CheckSize(int64(len(data))); err != nil {
-		t.Fatalf("CheckSize(correct): %v", err)
-	}
-	if err := r.CheckSize(int64(len(data) - 1)); !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("CheckSize(short): err = %v, want wrapping io.ErrUnexpectedEOF", err)
-	}
-	if err := r.CheckSize(int64(len(data) + 1)); err == nil {
-		t.Fatal("CheckSize(long): want error, got nil")
-	}
+// closeTrackingReadCloser wraps an io.ReadCloser, recording whether Close
+// was called.
+type closeTrackingReadCloser struct {
+	io.ReadCloser
+	closed *bool
 }
 
-// TestReaderCheckSizeFromSegmentLength checks that the expected object
-// size Reader compares against comes entirely from the header's segment
-// length: a header whose segment length implies more stripes than the
-// object actually holds looks truncated, and one implying fewer stripes
-// looks like it has trailing extra bytes, even though the raw object
-// bytes never change.
-func TestReaderCheckSizeFromSegmentLength(t *testing.T) {
-	bs, n := 4, 3
-	h := testHeader(uint32(bs), 0, uint64(n)*4*uint64(bs))
-	data := buildObject(t, h, randomBlocks(n, bs, 11))
+func (c closeTrackingReadCloser) Close() error {
+	*c.closed = true
+	return c.ReadCloser.Close()
+}
 
-	moreStripes := h
-	moreStripes.SegmentLength = uint64(n+1) * 4 * uint64(bs)
-	if err := NewReader(bytesOpener(data), moreStripes).CheckSize(int64(len(data))); !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("CheckSize with segment length implying %d stripes: err = %v, want wrapping io.ErrUnexpectedEOF", n+1, err)
+// TestReaderClose checks that Close releases a stream left open by
+// sequential access, is a no-op when nothing is open, and is safe to call
+// more than once.
+func TestReaderClose(t *testing.T) {
+	bs, n := 4, 5
+	h := testHeader(uint32(bs), 6, uint64(n)*4*uint64(bs))
+	blocks := randomBlocks(n, bs, 17)
+	data := buildObject(t, h, blocks)
+
+	var closed bool
+	open := func(off, n int64) (io.ReadCloser, error) {
+		rc, err := bytesOpener(data)(off, n)
+		if err != nil {
+			return nil, err
+		}
+		return closeTrackingReadCloser{ReadCloser: rc, closed: &closed}, nil
 	}
 
-	fewerStripes := h
-	fewerStripes.SegmentLength = uint64(n-1) * 4 * uint64(bs)
-	if err := NewReader(bytesOpener(data), fewerStripes).CheckSize(int64(len(data))); err == nil {
-		t.Fatalf("CheckSize with segment length implying %d stripes: want error, got nil", n-1)
+	r := NewReader(open, h)
+	if err := r.Close(); err != nil {
+		t.Fatalf("Close on a Reader with nothing open: %v", err)
+	}
+
+	buf := make([]byte, bs)
+	if err := r.ReadBlock(0, buf); err != nil {
+		t.Fatalf("ReadBlock(0): %v", err)
+	}
+	if closed {
+		t.Fatal("the sequential stream was closed before Close was called")
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if !closed {
+		t.Fatal("Close did not close the open stream")
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
 	}
 }
 

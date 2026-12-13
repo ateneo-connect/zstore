@@ -3,17 +3,61 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"syscall"
+	"time"
 
+	"github.com/schollz/progressbar/v3"
 	"github.com/spf13/cobra"
 	"github.com/zzenonn/zstore/internal/config"
+	"github.com/zzenonn/zstore/internal/domain"
 	"github.com/zzenonn/zstore/internal/repository/objectstore"
+	"github.com/zzenonn/zstore/internal/service"
 )
 
+// defaultBlockSize is the fixed stripe block size for every upload (1
+// MiB): the unit of encoding and memory. Recorded in each object's
+// metadata and read from there on download, so it is never a download
+// flag either.
+const defaultBlockSize = 1 << 20
+
+// cleanupWaitTimeout bounds how long the CLI waits for a failed upload's
+// best-effort shard cleanup to finish before giving up on it (the cleanup
+// itself keeps running in the background with its own, matching time
+// budget - see service.cleanupTimeout).
+const cleanupWaitTimeout = 60 * time.Second
+
 var quiet bool
+
+// progressCloser is the subset of *progressbar.ProgressBar's API this
+// file needs: it satisfies io.Writer (so it can be passed straight as
+// UploadParams.Progress / DownloadFile's progress parameter), Finish to
+// print the bar's final line on success, and Exit to stop it in place -
+// without filling it to 100% - on failure.
+type progressCloser interface {
+	io.Writer
+	Finish() error
+	Exit() error
+}
+
+// newProgressBar returns a single whole-file progress bar for size bytes
+// (-1 if unknown), writing to stderr, or a true nil interface if quiet -
+// in which case the caller's Progress/progress hook is a no-op. Callers
+// must call Finish() on success or Exit() on failure themselves when the
+// result is non-nil - never deferred, since the outcome isn't known yet
+// at creation time and a deferred call would not run across an
+// os.Exit anyway.
+func newProgressBar(size int64, quiet bool, description string) progressCloser {
+	if quiet {
+		return nil
+	}
+	return progressbar.DefaultBytes(size, description)
+}
 
 // parseZsURL parses a zs:// URL and returns the key
 func parseZsURL(zsURL string) (string, error) {
@@ -21,6 +65,17 @@ func parseZsURL(zsURL string) (string, error) {
 		return "", fmt.Errorf("URL must start with zs://")
 	}
 	return strings.TrimPrefix(zsURL, "zs://"), nil
+}
+
+// listingPrefix maps a prefix parsed from a zs:// URL to what ListFiles
+// must actually be queried with: a request for the bucket root ("")
+// becomes domain.RootPrefix, the prefix a root-level object is actually
+// stored under - DynamoDB's prefix hash key can never be stored as "".
+func listingPrefix(parsed string) string {
+	if parsed == "" {
+		return domain.RootPrefix
+	}
+	return parsed
 }
 
 // parseS3URL parses an s3:// URL and returns the bucket and key
@@ -70,6 +125,7 @@ var uploadCmd = &cobra.Command{
 	Short: "Upload a file with erasure coding (destination optional - uses filename if not specified)",
 	Args:  cobra.RangeArgs(1, 2),
 	Run: func(cmd *cobra.Command, args []string) {
+		requireBuckets()
 		filePath := args[0]
 
 		// Auto-detect destination if not provided or if destination ends with /
@@ -79,8 +135,8 @@ var uploadCmd = &cobra.Command{
 			var err error
 			key, err = parseZsURL(args[1])
 			if err != nil {
-				fmt.Printf("Error: %v\n", err)
-				return
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				os.Exit(1)
 			}
 			// If key ends with /, append filename
 			if strings.HasSuffix(key, "/") {
@@ -93,40 +149,63 @@ var uploadCmd = &cobra.Command{
 
 		file, err := os.Open(filePath)
 		if err != nil {
-			fmt.Printf("Error opening file: %v\n", err)
-			return
+			fmt.Fprintf(os.Stderr, "Error opening file: %v\n", err)
+			os.Exit(1)
 		}
 		defer file.Close()
 
-		quiet, _ := cmd.Flags().GetBool("quiet")
 		dataShards, _ := cmd.Flags().GetInt("data-shards")
 		parityShards, _ := cmd.Flags().GetInt("parity-shards")
-		concurrency, _ := cmd.Flags().GetInt("concurrency")
-		chunkSizeStr, _ := cmd.Flags().GetString("chunk-size")
-		chunkSize, err := config.ParseSize(chunkSizeStr)
-		if err != nil {
-			fmt.Printf("Error parsing chunk size: %v\n", err)
-			return
-		}
-		if chunkSize <= 0 {
-			chunkSize = 16 * 1024 * 1024 // Default to 16MB
-		}
-		chunkMethod, _ := cmd.Flags().GetString("chunk-method")
 		memoryLimit, _ := cmd.Flags().GetString("memory-limit")
+		quiet, _ := cmd.Flags().GetBool("quiet")
 
-		// Apply memory limit if set
 		if err := applyMemoryLimit(memoryLimit); err != nil {
-			fmt.Printf("Error setting memory limit: %v\n", err)
-			return
+			fmt.Fprintf(os.Stderr, "Error setting memory limit: %v\n", err)
+			os.Exit(1)
 		}
 
-		err = fileService.UploadFile(context.Background(), key, file, quiet, dataShards, parityShards, concurrency, chunkSize, chunkMethod)
+		stat, err := file.Stat()
 		if err != nil {
-			fmt.Printf("Error uploading file: %v\n", err)
-			return
+			fmt.Fprintf(os.Stderr, "Error stating file: %v\n", err)
+			os.Exit(1)
+		}
+
+		if err := uploadFile(context.Background(), key, file, stat.Size(), service.UploadParams{
+			DataShards:   dataShards,
+			ParityShards: parityShards,
+			BlockSize:    defaultBlockSize,
+		}, quiet); err != nil {
+			fmt.Fprintf(os.Stderr, "Error uploading file: %v\n", err)
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupWaitTimeout)
+			defer cancel()
+			if waitErr := fileService.WaitForCleanup(cleanupCtx); waitErr != nil {
+				fmt.Fprintf(os.Stderr, "Cleanup of partially-uploaded shards did not finish within %s: %v\n", cleanupWaitTimeout, waitErr)
+			}
+			os.Exit(1)
 		}
 		fmt.Printf("File uploaded successfully: %s -> %s\n", filePath, key)
 	},
+}
+
+// uploadFile runs UploadFile for key against src, driving a single
+// whole-file progress bar (unless quiet): it finishes (fills to 100%)
+// only if the upload actually succeeds, and exits in place - never
+// reaching 100% - on any failure, including one left by an exhausted
+// retry limit.
+func uploadFile(ctx context.Context, key string, src *os.File, size int64, p service.UploadParams, quiet bool) error {
+	bar := newProgressBar(size, quiet, "uploading")
+	p.Progress = bar
+
+	if err := fileService.UploadFile(ctx, key, src, p); err != nil {
+		if bar != nil {
+			bar.Exit()
+		}
+		return err
+	}
+	if bar != nil {
+		bar.Finish()
+	}
+	return nil
 }
 
 var uploadRawCmd = &cobra.Command{
@@ -137,8 +216,8 @@ var uploadRawCmd = &cobra.Command{
 		filePath := args[0]
 
 		if len(args) < 2 {
-			fmt.Printf("Error: destination URL is required (s3://bucket/key or gs://bucket/key)\n")
-			return
+			fmt.Fprintf(os.Stderr, "Error: destination URL is required (s3://bucket/key or gs://bucket/key)\n")
+			os.Exit(1)
 		}
 
 		url := args[1]
@@ -151,13 +230,13 @@ var uploadRawCmd = &cobra.Command{
 		} else if strings.HasPrefix(url, "gs://") {
 			bucket, key, err = parseGCSURL(url)
 		} else {
-			fmt.Printf("Error: URL must start with s3:// or gs://\n")
-			return
+			fmt.Fprintf(os.Stderr, "Error: URL must start with s3:// or gs://\n")
+			os.Exit(1)
 		}
 
 		if err != nil {
-			fmt.Printf("Error: %v\n", err)
-			return
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
 		}
 
 		// If key ends with / or is empty, append filename
@@ -167,35 +246,157 @@ var uploadRawCmd = &cobra.Command{
 
 		file, err := os.Open(filePath)
 		if err != nil {
-			fmt.Printf("Error opening file: %v\n", err)
-			return
+			fmt.Fprintf(os.Stderr, "Error opening file: %v\n", err)
+			os.Exit(1)
 		}
 		defer file.Close()
 
 		quiet, _ := cmd.Flags().GetBool("quiet")
 		region, _ := cmd.Flags().GetString("region")
 
+		stat, err := file.Stat()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error stating file: %v\n", err)
+			os.Exit(1)
+		}
+		bar := newProgressBar(stat.Size(), quiet, "uploading")
+		var src io.Reader = file
+		if bar != nil {
+			src = io.TeeReader(file, bar)
+		}
+
 		// Route to appropriate repository
 		if strings.HasPrefix(url, "s3://") {
 			if region == "" {
-				fmt.Printf("Error: --region flag is required for S3 operations\n")
-				return
+				fmt.Fprintf(os.Stderr, "Error: --region flag is required for S3 operations\n")
+				os.Exit(1)
 			}
-			err = rawFileService.UploadToRepository(context.Background(), bucket, key, file, quiet, objectstore.S3Type, region)
+			err = rawFileService.UploadToRepository(context.Background(), bucket, key, src, objectstore.S3Type, region)
 			if err != nil {
-				fmt.Printf("Error uploading to S3: %v\n", err)
-				return
+				if bar != nil {
+					bar.Exit()
+				}
+				fmt.Fprintf(os.Stderr, "Error uploading to S3: %v\n", err)
+				os.Exit(1)
+			}
+			if bar != nil {
+				bar.Finish()
 			}
 			fmt.Printf("File uploaded successfully: %s -> s3://%s/%s\n", filePath, bucket, key)
 		} else {
-			err = rawFileService.UploadToRepository(context.Background(), bucket, key, file, quiet, objectstore.GCSType, "")
+			err = rawFileService.UploadToRepository(context.Background(), bucket, key, src, objectstore.GCSType, "")
 			if err != nil {
-				fmt.Printf("Error uploading to GCS: %v\n", err)
-				return
+				if bar != nil {
+					bar.Exit()
+				}
+				fmt.Fprintf(os.Stderr, "Error uploading to GCS: %v\n", err)
+				os.Exit(1)
+			}
+			if bar != nil {
+				bar.Finish()
 			}
 			fmt.Printf("File uploaded successfully: %s -> gs://%s/%s\n", filePath, bucket, key)
 		}
 	},
+}
+
+// defaultFileMode returns the mode a newly created regular file gets by
+// default on this system: 0666 reduced by the process umask, the same
+// mode os.Create gives a file (unlike os.CreateTemp, which always uses
+// 0600 regardless of umask).
+func defaultFileMode() os.FileMode {
+	mask := syscall.Umask(0)
+	syscall.Umask(mask)
+	return os.FileMode(0666) &^ os.FileMode(mask)
+}
+
+// downloadToFile downloads key to outputPath: it writes to a fresh
+// temporary file next to outputPath (named "<base>.<random>.partial" via
+// os.CreateTemp, so two concurrent downloads to the same outputPath never
+// collide or clobber each other's partial file), fsyncs it, and renames
+// it to outputPath only after DownloadFile's SHA-256 check passes. On any
+// failure, including a sync or close error, the partial file is removed,
+// so a failed download never leaves one behind - except if the process is
+// killed outright, which no rename-on-success scheme can prevent.
+// outputPath, if it already exists, must be a regular file; anything else
+// - a pipe, a character device such as /dev/stdout, a symlink to one -
+// fails clearly before anything is written. Unless quiet, a single
+// whole-file progress bar tracks bytes written to the output; it starts
+// as a byte-count spinner (its total isn't known here, without a second
+// metadata lookup) and becomes a percentage once DownloadFile reads the
+// object's metadata and sets it via ProgressTotal. The bar finishes (fills
+// to 100%) only if the download actually succeeds; any failure exits it
+// in place instead, so a stripe-unrecoverable or hash-mismatch error is
+// never followed by a bar reading 100%. Before the rename, the partial
+// file (os.CreateTemp always creates it 0600) is chmod'd to the mode a
+// new file would normally get (0666 &^ umask), or to outputPath's
+// existing mode when overwriting - a rename can't carry a mode over from
+// a different inode on its own.
+func downloadToFile(ctx context.Context, key, outputPath string, quiet bool) error {
+	// The mode the renamed file should end up with: the existing file's
+	// mode when overwriting (os.Rename would otherwise lose it, since
+	// the partial file is a different inode), or the normal
+	// umask-reduced default for a new file.
+	mode := defaultFileMode()
+	if info, err := os.Stat(outputPath); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("output must be a regular file")
+		}
+		mode = info.Mode().Perm()
+	}
+
+	dir := filepath.Dir(outputPath)
+	base := filepath.Base(outputPath)
+	outFile, err := os.CreateTemp(dir, base+".*.partial")
+	if err != nil {
+		return fmt.Errorf("create partial file next to %s: %w", outputPath, err)
+	}
+	partialPath := outFile.Name()
+
+	bar := newProgressBar(-1, quiet, "downloading")
+
+	if err := fileService.DownloadFile(ctx, key, outFile, bar); err != nil {
+		if bar != nil {
+			bar.Exit()
+		}
+		outFile.Close()
+		os.Remove(partialPath)
+		return err
+	}
+	if err := outFile.Chmod(mode); err != nil {
+		if bar != nil {
+			bar.Exit()
+		}
+		outFile.Close()
+		os.Remove(partialPath)
+		return fmt.Errorf("chmod %s: %w", partialPath, err)
+	}
+	if err := outFile.Sync(); err != nil {
+		if bar != nil {
+			bar.Exit()
+		}
+		outFile.Close()
+		os.Remove(partialPath)
+		return fmt.Errorf("sync %s: %w", partialPath, err)
+	}
+	if err := outFile.Close(); err != nil {
+		if bar != nil {
+			bar.Exit()
+		}
+		os.Remove(partialPath)
+		return fmt.Errorf("close %s: %w", partialPath, err)
+	}
+	if err := os.Rename(partialPath, outputPath); err != nil {
+		if bar != nil {
+			bar.Exit()
+		}
+		os.Remove(partialPath)
+		return fmt.Errorf("rename %s to %s: %w", partialPath, outputPath, err)
+	}
+	if bar != nil {
+		bar.Finish()
+	}
+	return nil
 }
 
 var downloadCmd = &cobra.Command{
@@ -203,51 +404,38 @@ var downloadCmd = &cobra.Command{
 	Short: "Download a file with erasure coding reconstruction",
 	Args:  cobra.ExactArgs(2),
 	Run: func(cmd *cobra.Command, args []string) {
+		requireBuckets()
 		zsURL, outputPath := args[0], args[1]
 
 		// Parse zs:// URL to extract key
 		key, err := parseZsURL(zsURL)
 		if err != nil {
-			fmt.Printf("Error: %v\n", err)
-			return
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
 		}
 
-		quiet, _ := cmd.Flags().GetBool("quiet")
-		concurrency, _ := cmd.Flags().GetInt("concurrency")
-		verifyIntegrity, _ := cmd.Flags().GetBool("verify-integrity")
-		chunked, _ := cmd.Flags().GetBool("chunked")
 		memoryLimit, _ := cmd.Flags().GetString("memory-limit")
-
-		// Apply memory limit if set
+		quiet, _ := cmd.Flags().GetBool("quiet")
 		if err := applyMemoryLimit(memoryLimit); err != nil {
-			fmt.Printf("Error setting memory limit: %v\n", err)
-			return
+			fmt.Fprintf(os.Stderr, "Error setting memory limit: %v\n", err)
+			os.Exit(1)
 		}
 
 		// If output path is a directory, use the filename from the key
 		if stat, err := os.Stat(outputPath); err == nil && stat.IsDir() {
-			fileName := filepath.Base(key)
+			fileName := path.Base(key)
 			outputPath = filepath.Join(outputPath, fileName)
 		}
 
 		// Create output directory if it doesn't exist
 		if err := os.MkdirAll(filepath.Dir(outputPath), 0755); err != nil {
-			fmt.Printf("Error creating output directory: %v\n", err)
-			return
+			fmt.Fprintf(os.Stderr, "Error creating output directory: %v\n", err)
+			os.Exit(1)
 		}
 
-		outFile, err := os.Create(outputPath)
-		if err != nil {
-			fmt.Printf("Error creating output file: %v\n", err)
-			return
-		}
-		defer outFile.Close()
-
-		fileService.SetConcurrency(concurrency)
-		err = fileService.DownloadFile(context.Background(), key, outFile, quiet, verifyIntegrity, chunked)
-		if err != nil {
-			fmt.Printf("Error downloading file: %v\n", err)
-			return
+		if err := downloadToFile(context.Background(), key, outputPath, quiet); err != nil {
+			fmt.Fprintf(os.Stderr, "Error downloading file: %v\n", err)
+			os.Exit(1)
 		}
 
 		fmt.Printf("File downloaded successfully: %s -> %s\n", key, outputPath)
@@ -270,13 +458,13 @@ var downloadRawCmd = &cobra.Command{
 		} else if strings.HasPrefix(url, "gs://") {
 			bucket, key, err = parseGCSURL(url)
 		} else {
-			fmt.Printf("Error: URL must start with s3:// or gs://\n")
-			return
+			fmt.Fprintf(os.Stderr, "Error: URL must start with s3:// or gs://\n")
+			os.Exit(1)
 		}
 
 		if err != nil {
-			fmt.Printf("Error: %v\n", err)
-			return
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
 		}
 
 		quiet, _ := cmd.Flags().GetBool("quiet")
@@ -284,41 +472,73 @@ var downloadRawCmd = &cobra.Command{
 
 		// If output path is a directory, use the filename from the key
 		if stat, err := os.Stat(outputPath); err == nil && stat.IsDir() {
-			fileName := filepath.Base(key)
+			fileName := path.Base(key)
 			outputPath = filepath.Join(outputPath, fileName)
 		}
 
 		// Create output directory if it doesn't exist
 		if err := os.MkdirAll(filepath.Dir(outputPath), 0755); err != nil {
-			fmt.Printf("Error creating output directory: %v\n", err)
-			return
+			fmt.Fprintf(os.Stderr, "Error creating output directory: %v\n", err)
+			os.Exit(1)
 		}
 
 		outFile, err := os.Create(outputPath)
 		if err != nil {
-			fmt.Printf("Error creating output file: %v\n", err)
-			return
+			fmt.Fprintf(os.Stderr, "Error creating output file: %v\n", err)
+			os.Exit(1)
 		}
 		defer outFile.Close()
+
+		// The object's size isn't known here without an extra backend
+		// call, so this is a byte-count spinner, same as the erasure-
+		// coded download's bar before DownloadFile learns the size.
+		bar := newProgressBar(-1, quiet, "downloading")
+		var dest io.WriterAt = outFile
+		if bar != nil {
+			dest = &progressWriterAt{w: outFile, bar: bar}
+		}
 
 		// Route to appropriate repository
 		if strings.HasPrefix(url, "s3://") {
 			if region == "" {
-				fmt.Printf("Error: --region flag is required for S3 operations\n")
-				return
+				fmt.Fprintf(os.Stderr, "Error: --region flag is required for S3 operations\n")
+				os.Exit(1)
 			}
-			err = rawFileService.DownloadFromRepository(context.Background(), bucket, key, outFile, quiet, objectstore.S3Type, region)
+			err = rawFileService.DownloadFromRepository(context.Background(), bucket, key, dest, objectstore.S3Type, region)
 		} else {
-			err = rawFileService.DownloadFromRepository(context.Background(), bucket, key, outFile, quiet, objectstore.GCSType, "")
+			err = rawFileService.DownloadFromRepository(context.Background(), bucket, key, dest, objectstore.GCSType, "")
 		}
 
 		if err != nil {
-			fmt.Printf("Error downloading file: %v\n", err)
-			return
+			if bar != nil {
+				bar.Exit()
+			}
+			fmt.Fprintf(os.Stderr, "Error downloading file: %v\n", err)
+			os.Exit(1)
+		}
+		if bar != nil {
+			bar.Finish()
 		}
 
 		fmt.Printf("File downloaded successfully: %s -> %s\n", url, outputPath)
 	},
+}
+
+// progressWriterAt wraps a WriterAt with a progress bar, tracking bytes
+// written - used by download-raw, the only remaining caller that shows
+// progress for a WriterAt-based download (the erasure-coded path writes
+// sequentially and uses an io.Writer instead; see downloadToFile).
+type progressWriterAt struct {
+	w   io.WriterAt
+	bar progressCloser
+}
+
+func (pw *progressWriterAt) WriteAt(p []byte, off int64) (int, error) {
+	n, err := pw.w.WriteAt(p, off)
+	if n > 0 {
+		pw.bar.Write(p[:n])
+	}
+	return n, err
 }
 
 var deleteCmd = &cobra.Command{
@@ -326,19 +546,20 @@ var deleteCmd = &cobra.Command{
 	Short: "Delete a file from cloud storage",
 	Args:  cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
+		requireBuckets()
 		zsURL := args[0]
 
 		// Parse zs:// URL to extract key
 		key, err := parseZsURL(zsURL)
 		if err != nil {
-			fmt.Printf("Error: %v\n", err)
-			return
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
 		}
 
 		err = fileService.DeleteFile(context.Background(), key)
 		if err != nil {
-			fmt.Printf("Error deleting file: %v\n", err)
-			return
+			fmt.Fprintf(os.Stderr, "Error deleting file: %v\n", err)
+			os.Exit(1)
 		}
 		fmt.Printf("File deleted successfully: %s\n", key)
 	},
@@ -360,13 +581,13 @@ var deleteRawCmd = &cobra.Command{
 		} else if strings.HasPrefix(url, "gs://") {
 			bucket, key, err = parseGCSURL(url)
 		} else {
-			fmt.Printf("Error: URL must start with s3:// or gs://\n")
-			return
+			fmt.Fprintf(os.Stderr, "Error: URL must start with s3:// or gs://\n")
+			os.Exit(1)
 		}
 
 		if err != nil {
-			fmt.Printf("Error: %v\n", err)
-			return
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
 		}
 
 		region, _ := cmd.Flags().GetString("region")
@@ -374,8 +595,8 @@ var deleteRawCmd = &cobra.Command{
 		// Route to appropriate repository
 		if strings.HasPrefix(url, "s3://") {
 			if region == "" {
-				fmt.Printf("Error: --region flag is required for S3 operations\n")
-				return
+				fmt.Fprintf(os.Stderr, "Error: --region flag is required for S3 operations\n")
+				os.Exit(1)
 			}
 			err = rawFileService.DeleteFromRepository(context.Background(), bucket, key, objectstore.S3Type, region)
 		} else {
@@ -383,8 +604,8 @@ var deleteRawCmd = &cobra.Command{
 		}
 
 		if err != nil {
-			fmt.Printf("Error deleting file: %v\n", err)
-			return
+			fmt.Fprintf(os.Stderr, "Error deleting file: %v\n", err)
+			os.Exit(1)
 		}
 		fmt.Printf("File deleted successfully: %s\n", url)
 	},
@@ -395,22 +616,23 @@ var listCmd = &cobra.Command{
 	Short: "List files in cloud storage",
 	Args:  cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
+		requireBuckets()
 		zsURL := args[0]
 
 		// Parse zs:// URL to extract prefix
 		prefix, err := parseZsURL(zsURL)
 		if err != nil {
-			fmt.Printf("Error: %v\n", err)
-			return
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
 		}
 
 		// Remove trailing slash for consistent prefix matching
-		prefix = strings.TrimSuffix(prefix, "/")
+		prefix = listingPrefix(strings.TrimSuffix(prefix, "/"))
 
 		files, err := fileService.ListFiles(context.Background(), prefix)
 		if err != nil {
-			fmt.Printf("Error listing files: %v\n", err)
-			return
+			fmt.Fprintf(os.Stderr, "Error listing files: %v\n", err)
+			os.Exit(1)
 		}
 
 		if len(files) == 0 {
@@ -429,16 +651,10 @@ func init() {
 	uploadCmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "Suppress progress bars")
 	uploadCmd.Flags().Int("data-shards", 4, "Number of data shards for erasure coding")
 	uploadCmd.Flags().Int("parity-shards", 2, "Number of parity shards for erasure coding")
-	uploadCmd.Flags().Int("concurrency", 3, "Number of concurrent shard uploads")
-	uploadCmd.Flags().String("chunk-size", "16MB", "Target chunk size for chunked uploads (e.g., '16MB', '1GB', '512KB')")
-	uploadCmd.Flags().String("chunk-method", "none", "Chunking method: none, fixed, equal-split")
 	uploadCmd.Flags().String("memory-limit", "", "Memory limit for operation (e.g., '512MB', '1GB')")
 	uploadRawCmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "Suppress progress bars")
 	uploadRawCmd.Flags().String("region", "", "AWS region for S3 bucket (required for S3)")
 	downloadCmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "Suppress progress bars")
-	downloadCmd.Flags().Int("concurrency", 3, "Number of concurrent shard downloads")
-	downloadCmd.Flags().Bool("verify-integrity", false, "Verify shard integrity using CRC64 hashes")
-	downloadCmd.Flags().Bool("chunked", true, "Download as chunked if available")
 	downloadCmd.Flags().String("memory-limit", "", "Memory limit for operation (e.g., '512MB', '1GB')")
 	downloadRawCmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "Suppress progress bars")
 	downloadRawCmd.Flags().String("region", "", "AWS region for S3 bucket (required for S3)")

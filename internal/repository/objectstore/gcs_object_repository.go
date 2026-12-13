@@ -6,7 +6,6 @@ import (
 	"io"
 
 	"cloud.google.com/go/storage"
-	"github.com/schollz/progressbar/v3"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -16,92 +15,62 @@ type GCSObjectRepository struct {
 	bucketName string
 }
 
+// gcsWriter is the part of *storage.Writer that uploadViaWriter needs. The
+// GCS SDK may report Write success for data it has not actually sent yet
+// (anything within one ChunkSize of the end): the real result of the
+// upload only arrives from Close.
+type gcsWriter interface {
+	io.Writer
+	Close() error
+}
+
 // Upload uploads an object to GCS
-func (r *GCSObjectRepository) Upload(ctx context.Context, key string, reader io.Reader, quiet bool) (string, error) {
+func (r *GCSObjectRepository) Upload(ctx context.Context, key string, reader io.Reader) (string, error) {
+	log.Debugf("Uploading to GCS: gs://%s/%s", r.bucketName, key)
+
 	bucket := r.client.Bucket(r.bucketName)
 	obj := bucket.Object(key)
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	writer := obj.NewWriter(ctx)
-	defer writer.Close()
 
-	// Determine size for progress bar
-	seeker, ok := reader.(io.Seeker)
-	var size int64 = -1
-	if ok {
-		if current, err := seeker.Seek(0, io.SeekCurrent); err == nil {
-			if end, err := seeker.Seek(0, io.SeekEnd); err == nil {
-				size = end - current
-				seeker.Seek(current, io.SeekStart)
-			}
-		}
-	}
-
-	var proxyReader io.Reader = reader
-	if !quiet {
-		log.Debugf("Uploading to GCS: gs://%s/%s", r.bucketName, key)
-		bar := progressbar.DefaultBytes(size, "uploading")
-		pbReader := progressbar.NewReader(reader, bar)
-		proxyReader = &pbReader
-	}
-
-	_, err := io.Copy(writer, proxyReader)
-	if err != nil {
-		return "", fmt.Errorf("failed to upload to GCS: %w", err)
+	if err := uploadViaWriter(writer, reader, cancel); err != nil {
+		return "", err
 	}
 
 	return fmt.Sprintf("%s/%s", r.bucketName, key), nil
 }
 
-// progressReader wraps a ReadCloser with a progress bar
-type progressReader struct {
-	r   io.ReadCloser
-	bar *progressbar.ProgressBar
-}
-
-func (pr *progressReader) Read(p []byte) (n int, err error) {
-	n, err = pr.r.Read(p)
-	if pr.bar != nil {
-		pr.bar.Add(n)
+// uploadViaWriter copies reader into writer and finalizes the upload,
+// returning writer.Close's error - the SDK's real result for the write -
+// instead of discarding it. On a copy error it cancels rather than closing,
+// so no partial object is committed.
+func uploadViaWriter(writer gcsWriter, reader io.Reader, cancel context.CancelFunc) error {
+	if _, err := io.Copy(writer, reader); err != nil {
+		cancel()
+		return fmt.Errorf("failed to upload to GCS: %w", err)
 	}
-	return n, err
-}
-
-func (pr *progressReader) Close() error {
-	return pr.r.Close()
+	if err := writer.Close(); err != nil {
+		return fmt.Errorf("finalize GCS upload: %w", err)
+	}
+	return nil
 }
 
 // Download downloads an object from GCS
-func (r *GCSObjectRepository) Download(ctx context.Context, key string, dest io.WriterAt, quiet bool) error {
-	if !quiet {
-		log.Debugf("Downloading from GCS: gs://%s/%s", r.bucketName, key)
-	}
+func (r *GCSObjectRepository) Download(ctx context.Context, key string, dest io.WriterAt) error {
+	log.Debugf("Downloading from GCS: gs://%s/%s", r.bucketName, key)
 
-	// Get object attributes first to check size
 	bucket := r.client.Bucket(r.bucketName)
 	obj := bucket.Object(key)
-	attrs, err := obj.Attrs(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to get GCS object attributes: %w", err)
-	}
-	log.Debugf("GCS object %s size: %d bytes", key, attrs.Size)
 
-	// Create reader for the object
 	reader, err := obj.NewReader(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to create GCS reader: %w", err)
 	}
 	defer reader.Close()
 
-	// Setup progress bar if not quiet
-	var proxyReader io.Reader = reader
-	if !quiet {
-		bar := progressbar.DefaultBytes(attrs.Size, "downloading")
-		pbReader := progressbar.NewReader(reader, bar)
-		proxyReader = &pbReader
-	}
-
-	// Read all data with progress tracking
-	data, err := io.ReadAll(proxyReader)
+	data, err := io.ReadAll(reader)
 	if err != nil {
 		return fmt.Errorf("failed to read from GCS: %w", err)
 	}
@@ -114,6 +83,20 @@ func (r *GCSObjectRepository) Download(ctx context.Context, key string, dest io.
 
 	log.Debugf("Completed GCS download for %s, wrote %d bytes", key, len(data))
 	return nil
+}
+
+// OpenReader opens a ranged read of length bytes starting at offset in the
+// GCS object at key. The object's full size comes from the returned
+// reader's Size method, which GCS reports regardless of the requested
+// range, so no separate attribute lookup is needed.
+func (r *GCSObjectRepository) OpenReader(ctx context.Context, key string, offset, length int64) (io.ReadCloser, int64, error) {
+	bucket := r.client.Bucket(r.bucketName)
+	obj := bucket.Object(key)
+	reader, err := obj.NewRangeReader(ctx, offset, length)
+	if err != nil {
+		return nil, -1, fmt.Errorf("failed to open GCS range reader: %w", err)
+	}
+	return reader, reader.Size(), nil
 }
 
 // Delete deletes an object from GCS
@@ -129,8 +112,13 @@ func (r *GCSObjectRepository) Delete(ctx context.Context, key string) error {
 	return nil
 }
 
-// DeletePrefix deletes all objects with the given prefix from GCS
+// DeletePrefix deletes all objects with the given prefix from GCS. prefix
+// must end in "/"; see RequireTrailingSlash.
 func (r *GCSObjectRepository) DeletePrefix(ctx context.Context, prefix string) error {
+	if err := RequireTrailingSlash(prefix); err != nil {
+		return err
+	}
+
 	bucket := r.client.Bucket(r.bucketName)
 
 	// List objects with prefix

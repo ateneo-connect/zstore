@@ -89,11 +89,10 @@ func TestHeaderValidateMismatches(t *testing.T) {
 		mutate func(h *Header)
 	}{
 		{"shard index", func(h *Header) { h.ShardIndex = 2 }},
-		{"segment index", func(h *Header) { h.SegmentIndex = 1 }},
 		{"data shards", func(h *Header) { h.DataShards = 5 }},
 		{"parity shards", func(h *Header) { h.ParityShards = 3 }},
 		{"block size", func(h *Header) { h.BlockSize = 8 }},
-		{"segment length", func(h *Header) { h.SegmentLength++ }},
+		{"object length", func(h *Header) { h.ObjectLength++ }},
 		{"upload hash", func(h *Header) { h.UploadHash[0] ^= 0xFF }},
 	}
 
@@ -140,8 +139,8 @@ func TestParseHeaderBadFields(t *testing.T) {
 		buf := append([]byte{}, validBuf...)
 		buf[4] = FormatVersion + 1
 		// Recompute the header CRC so only the version field is wrong.
-		crc := crc32.Checksum(buf[0:36], castagnoliTable)
-		binary.BigEndian.PutUint32(buf[36:40], crc)
+		crc := crc32.Checksum(buf[0:32], castagnoliTable)
+		binary.BigEndian.PutUint32(buf[32:36], crc)
 		if _, err := ParseHeader(buf); !errors.Is(err, zerrors.ErrBadShardHeader) {
 			t.Fatalf("ParseHeader bad version: err = %v, want ErrBadShardHeader", err)
 		}
@@ -155,15 +154,15 @@ func TestParseHeaderBadFields(t *testing.T) {
 		}
 	})
 
-	t.Run("zero segment length", func(t *testing.T) {
+	t.Run("zero object length", func(t *testing.T) {
 		zero := base
-		zero.SegmentLength = 0
+		zero.ObjectLength = 0
 		buf, err := zero.MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
 		if _, err := ParseHeader(buf); !errors.Is(err, zerrors.ErrBadShardHeader) {
-			t.Fatalf("ParseHeader zero segment length: err = %v, want ErrBadShardHeader", err)
+			t.Fatalf("ParseHeader zero object length: err = %v, want ErrBadShardHeader", err)
 		}
 	})
 }

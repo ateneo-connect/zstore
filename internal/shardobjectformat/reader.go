@@ -35,19 +35,18 @@ type Reader struct {
 	haveLast bool
 	lastIdx  uint64
 
-	frameBuf []byte
+	crcBuf [4]byte
 }
 
 // NewReader creates a Reader over open, serving the blocks of a shard
 // object expected to have header want. The block count is derived from
-// want's segment length and block size via StripeCount, so the reader
+// want's object length and block size via StripeCount, so the reader
 // needs nothing beyond the header to know the shard object's shape.
 func NewReader(open Opener, want Header) *Reader {
 	return &Reader{
-		open:     open,
-		want:     want,
-		blocks:   StripeCount(want),
-		frameBuf: make([]byte, frameSize(want.BlockSize)),
+		open:   open,
+		want:   want,
+		blocks: StripeCount(want),
 	}
 }
 
@@ -70,28 +69,18 @@ func (r *Reader) ReadBlock(idx uint64, buf []byte) error {
 		r.closeStream()
 		err = r.readRanged(idx, buf)
 	}
-	if err != nil {
-		return err
-	}
+	// readFrame always consumes a full frame's bytes before reporting a
+	// checksum mismatch, so this source is correctly positioned for
+	// idx+1 whether this read succeeded or only failed its checksum -
+	// only a genuine stream error (handled by closing the stream, see
+	// readSequential) leaves the position unknown, and this source is
+	// retired by the caller in that case regardless.
 	r.haveLast = true
 	r.lastIdx = idx
-	return nil
+	return err
 }
 
-// CheckSize returns an error if actual does not match the object size
-// implied by the reader's header and block count.
-func (r *Reader) CheckSize(actual int64) error {
-	want := ObjectSize(r.want)
-	if actual == want {
-		return nil
-	}
-	if actual < want {
-		return fmt.Errorf("shardobjectformat: shard %d: size %d, want %d: %w", r.want.ShardIndex, actual, want, io.ErrUnexpectedEOF)
-	}
-	return fmt.Errorf("shardobjectformat: shard %d: size %d, want %d", r.want.ShardIndex, actual, want)
-}
-
-// checkHeader parses and validates a freshly-read 40-byte header,
+// checkHeader parses and validates a freshly-read 36-byte header,
 // caching success so later reads skip the check.
 func (r *Reader) checkHeader(buf []byte) error {
 	h, err := ParseHeader(buf)
@@ -128,12 +117,16 @@ func (r *Reader) readSequential(idx uint64, buf []byte) error {
 			return err
 		}
 	}
-	if err := r.readFrame(r.stream, idx, buf); err != nil {
+	err := r.readFrame(r.stream, idx, buf)
+	if err != nil && !errors.Is(err, zerrors.ErrBlockChecksum) {
+		// Unlike a checksum mismatch, a genuine stream error may not
+		// have consumed a full frame's bytes, so the stream's position
+		// is no longer known to be correct for the next block.
 		r.closeStream()
 		return err
 	}
 	r.streamNext = idx + 1
-	return nil
+	return err
 }
 
 // openSequentialStream lazily opens the stream used for sequential
@@ -186,19 +179,36 @@ func (r *Reader) readRanged(idx uint64, buf []byte) error {
 	return r.readFrame(rc, idx, buf)
 }
 
-// readFrame reads one [crc32c][block] frame from src into buf, verifying
-// the checksum.
+// readFrame reads one [crc32c][block] frame from src directly into buf
+// (the CRC prefix into a fixed 4-byte scratch, the block itself straight
+// into the caller's buffer - no block_size-sized buffer of our own),
+// verifying the checksum.
 func (r *Reader) readFrame(src io.Reader, idx uint64, buf []byte) error {
-	if _, err := io.ReadFull(src, r.frameBuf); err != nil {
+	if _, err := io.ReadFull(src, r.crcBuf[:]); err != nil {
 		return fmt.Errorf("shardobjectformat: shard %d: block %d: %w", r.want.ShardIndex, idx, normalizeShortRead(err))
 	}
-	stored := binary.BigEndian.Uint32(r.frameBuf[:4])
-	copy(buf, r.frameBuf[4:])
+	stored := binary.BigEndian.Uint32(r.crcBuf[:])
+	if _, err := io.ReadFull(src, buf); err != nil {
+		return fmt.Errorf("shardobjectformat: shard %d: block %d: %w", r.want.ShardIndex, idx, normalizeShortRead(err))
+	}
 	computed := BlockChecksum(idx, buf)
 	if computed != stored {
 		return fmt.Errorf("shardobjectformat: shard %d: block %d: %w: stored %08x computed %08x", r.want.ShardIndex, idx, zerrors.ErrBlockChecksum, stored, computed)
 	}
 	return nil
+}
+
+// Close releases any ranged read this Reader currently has open. Safe to
+// call on a Reader with no open stream - for example one whose most
+// recent read used readRanged, which always closes its own stream before
+// returning - or on one already closed.
+func (r *Reader) Close() error {
+	if r.stream == nil {
+		return nil
+	}
+	err := r.stream.Close()
+	r.stream = nil
+	return err
 }
 
 func (r *Reader) closeStream() {
