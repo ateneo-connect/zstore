@@ -29,13 +29,25 @@ import (
 // failureNotes.list).
 const maxNotesPerBucket = 5
 
+// ProgressTotal is optionally implemented by a DownloadFile progress
+// sink to learn the total byte count once it's known, from the stored
+// metadata's original size - letting a caller build its progress bar
+// before the size is known (as cmd does, to avoid a separate metadata
+// lookup) and still show a percentage rather than a bare byte count.
+// *progressbar.ProgressBar satisfies this via ChangeMax64.
+type ProgressTotal interface {
+	ChangeMax64(total int64)
+}
+
 // DownloadFile downloads key, reconstructing it from its shards and
 // writing the result to dest in order, exactly once, while hashing it;
 // the whole object's SHA-256 is verified against the stored value before
 // DownloadFile returns successfully. progress, if non-nil, receives every
 // byte written to dest - one Write call per stripe, in order - so a
 // caller can drive a single whole-file progress bar without this package
-// depending on any particular progress-bar library.
+// depending on any particular progress-bar library; if progress also
+// implements ProgressTotal, its total is set from the metadata this
+// call just read (see ProgressTotal).
 func (s *FileService) DownloadFile(ctx context.Context, key string, dest io.Writer, progress io.Writer) error {
 	prefix := filepath.Dir(key)
 	fileName := filepath.Base(key)
@@ -52,6 +64,9 @@ func (s *FileService) DownloadFile(ctx context.Context, key string, dest io.Writ
 	}
 	if _, err := s.resolveStrategy(meta.PlacementStrategy); err != nil {
 		return err
+	}
+	if pt, ok := progress.(ProgressTotal); ok {
+		pt.ChangeMax64(meta.OriginalSize)
 	}
 
 	total := meta.DataShards + meta.ParityShards

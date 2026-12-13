@@ -257,8 +257,10 @@ var uploadRawCmd = &cobra.Command{
 // outputPath, if it already exists, must be a regular file; anything else
 // - a pipe, a character device such as /dev/stdout, a symlink to one -
 // fails clearly before anything is written. Unless quiet, a single
-// whole-file progress bar (byte count only - the object's total size
-// isn't known up front) tracks bytes written to the output.
+// whole-file progress bar tracks bytes written to the output; it starts
+// as a byte-count spinner (its total isn't known here, without a second
+// metadata lookup) and becomes a percentage once DownloadFile reads the
+// object's metadata and sets it via ProgressTotal.
 func downloadToFile(ctx context.Context, key, outputPath string, quiet bool) error {
 	if info, err := os.Stat(outputPath); err == nil && !info.Mode().IsRegular() {
 		return fmt.Errorf("output must be a regular file")

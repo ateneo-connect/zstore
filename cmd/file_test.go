@@ -246,6 +246,9 @@ func TestDownloadToFile_ProgressBarWritesToStderrUnlessQuiet(t *testing.T) {
 	if loud == "" {
 		t.Error("expected progress bar output on stderr when not quiet, got none")
 	}
+	if !strings.Contains(loud, "%") {
+		t.Errorf("expected the download bar to show a percentage (its total set from metadata), got: %q", loud)
+	}
 
 	quietOut := captureStderr(t, func() {
 		outputPath := filepath.Join(outDir, "quiet.bin")

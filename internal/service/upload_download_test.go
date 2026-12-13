@@ -143,6 +143,60 @@ func TestDownloadFile_ProgressReceivesBytesWritten(t *testing.T) {
 	}
 }
 
+// countingProgressWithTotal is a countingWriter that also implements
+// service.ProgressTotal, for checking that DownloadFile sets the total
+// from the stored metadata's original size (the follow-up to item 9: a
+// percentage bar, no extra metadata lookup in the caller).
+type countingProgressWithTotal struct {
+	countingWriter
+	mu    sync.Mutex
+	total int64
+	calls int
+}
+
+func (w *countingProgressWithTotal) ChangeMax64(total int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.total = total
+	w.calls++
+}
+
+func (w *countingProgressWithTotal) Total() (int64, int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.total, w.calls
+}
+
+// TestDownloadFile_ProgressTotalSetFromMetadata checks that DownloadFile
+// sets a ProgressTotal-implementing progress sink's total from the
+// stored metadata's original_size exactly once, so a caller (cmd) can
+// build its bar before knowing the object's size and still get a
+// percentage, without a separate metadata lookup.
+func TestDownloadFile_ProgressTotalSetFromMetadata(t *testing.T) {
+	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
+	ctx := context.Background()
+
+	data := makeTestData(1000)
+	src := tempFileWithData(t, data)
+	key := "unittest/progress-total.bin"
+	if err := fileService.UploadFile(ctx, key, src, testParams()); err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+
+	var out bytes.Buffer
+	progress := &countingProgressWithTotal{}
+	if err := fileService.DownloadFile(ctx, key, &out, progress); err != nil {
+		t.Fatalf("DownloadFile: %v", err)
+	}
+	total, calls := progress.Total()
+	if calls != 1 {
+		t.Errorf("ChangeMax64 called %d times, want exactly 1", calls)
+	}
+	if total != int64(len(data)) {
+		t.Errorf("ChangeMax64 total = %d, want %d (the object's original size)", total, len(data))
+	}
+}
+
 func TestUploadFile_DownloadRoundTrip(t *testing.T) {
 	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
