@@ -123,7 +123,7 @@ var uploadCmd = &cobra.Command{
 			var err error
 			key, err = parseZsURL(args[1])
 			if err != nil {
-				fmt.Printf("Error: %v\n", err)
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 				os.Exit(1)
 			}
 			// If key ends with /, append filename
@@ -137,7 +137,7 @@ var uploadCmd = &cobra.Command{
 
 		file, err := os.Open(filePath)
 		if err != nil {
-			fmt.Printf("Error opening file: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error opening file: %v\n", err)
 			os.Exit(1)
 		}
 		defer file.Close()
@@ -148,13 +148,13 @@ var uploadCmd = &cobra.Command{
 		quiet, _ := cmd.Flags().GetBool("quiet")
 
 		if err := applyMemoryLimit(memoryLimit); err != nil {
-			fmt.Printf("Error setting memory limit: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error setting memory limit: %v\n", err)
 			os.Exit(1)
 		}
 
 		stat, err := file.Stat()
 		if err != nil {
-			fmt.Printf("Error stating file: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error stating file: %v\n", err)
 			os.Exit(1)
 		}
 
@@ -163,11 +163,11 @@ var uploadCmd = &cobra.Command{
 			ParityShards: parityShards,
 			BlockSize:    defaultBlockSize,
 		}, quiet); err != nil {
-			fmt.Printf("Error uploading file: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error uploading file: %v\n", err)
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupWaitTimeout)
 			defer cancel()
 			if waitErr := fileService.WaitForCleanup(cleanupCtx); waitErr != nil {
-				fmt.Printf("Cleanup of partially-uploaded shards did not finish within %s: %v\n", cleanupWaitTimeout, waitErr)
+				fmt.Fprintf(os.Stderr, "Cleanup of partially-uploaded shards did not finish within %s: %v\n", cleanupWaitTimeout, waitErr)
 			}
 			os.Exit(1)
 		}
@@ -204,7 +204,7 @@ var uploadRawCmd = &cobra.Command{
 		filePath := args[0]
 
 		if len(args) < 2 {
-			fmt.Printf("Error: destination URL is required (s3://bucket/key or gs://bucket/key)\n")
+			fmt.Fprintf(os.Stderr, "Error: destination URL is required (s3://bucket/key or gs://bucket/key)\n")
 			os.Exit(1)
 		}
 
@@ -218,12 +218,12 @@ var uploadRawCmd = &cobra.Command{
 		} else if strings.HasPrefix(url, "gs://") {
 			bucket, key, err = parseGCSURL(url)
 		} else {
-			fmt.Printf("Error: URL must start with s3:// or gs://\n")
+			fmt.Fprintf(os.Stderr, "Error: URL must start with s3:// or gs://\n")
 			os.Exit(1)
 		}
 
 		if err != nil {
-			fmt.Printf("Error: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
 
@@ -234,7 +234,7 @@ var uploadRawCmd = &cobra.Command{
 
 		file, err := os.Open(filePath)
 		if err != nil {
-			fmt.Printf("Error opening file: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error opening file: %v\n", err)
 			os.Exit(1)
 		}
 		defer file.Close()
@@ -245,19 +245,19 @@ var uploadRawCmd = &cobra.Command{
 		// Route to appropriate repository
 		if strings.HasPrefix(url, "s3://") {
 			if region == "" {
-				fmt.Printf("Error: --region flag is required for S3 operations\n")
+				fmt.Fprintf(os.Stderr, "Error: --region flag is required for S3 operations\n")
 				os.Exit(1)
 			}
 			err = rawFileService.UploadToRepository(context.Background(), bucket, key, file, quiet, objectstore.S3Type, region)
 			if err != nil {
-				fmt.Printf("Error uploading to S3: %v\n", err)
+				fmt.Fprintf(os.Stderr, "Error uploading to S3: %v\n", err)
 				os.Exit(1)
 			}
 			fmt.Printf("File uploaded successfully: %s -> s3://%s/%s\n", filePath, bucket, key)
 		} else {
 			err = rawFileService.UploadToRepository(context.Background(), bucket, key, file, quiet, objectstore.GCSType, "")
 			if err != nil {
-				fmt.Printf("Error uploading to GCS: %v\n", err)
+				fmt.Fprintf(os.Stderr, "Error uploading to GCS: %v\n", err)
 				os.Exit(1)
 			}
 			fmt.Printf("File uploaded successfully: %s -> gs://%s/%s\n", filePath, bucket, key)
@@ -375,14 +375,14 @@ var downloadCmd = &cobra.Command{
 		// Parse zs:// URL to extract key
 		key, err := parseZsURL(zsURL)
 		if err != nil {
-			fmt.Printf("Error: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
 
 		memoryLimit, _ := cmd.Flags().GetString("memory-limit")
 		quiet, _ := cmd.Flags().GetBool("quiet")
 		if err := applyMemoryLimit(memoryLimit); err != nil {
-			fmt.Printf("Error setting memory limit: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error setting memory limit: %v\n", err)
 			os.Exit(1)
 		}
 
@@ -394,12 +394,12 @@ var downloadCmd = &cobra.Command{
 
 		// Create output directory if it doesn't exist
 		if err := os.MkdirAll(filepath.Dir(outputPath), 0755); err != nil {
-			fmt.Printf("Error creating output directory: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error creating output directory: %v\n", err)
 			os.Exit(1)
 		}
 
 		if err := downloadToFile(context.Background(), key, outputPath, quiet); err != nil {
-			fmt.Printf("Error downloading file: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error downloading file: %v\n", err)
 			os.Exit(1)
 		}
 
@@ -423,12 +423,12 @@ var downloadRawCmd = &cobra.Command{
 		} else if strings.HasPrefix(url, "gs://") {
 			bucket, key, err = parseGCSURL(url)
 		} else {
-			fmt.Printf("Error: URL must start with s3:// or gs://\n")
+			fmt.Fprintf(os.Stderr, "Error: URL must start with s3:// or gs://\n")
 			os.Exit(1)
 		}
 
 		if err != nil {
-			fmt.Printf("Error: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
 
@@ -443,13 +443,13 @@ var downloadRawCmd = &cobra.Command{
 
 		// Create output directory if it doesn't exist
 		if err := os.MkdirAll(filepath.Dir(outputPath), 0755); err != nil {
-			fmt.Printf("Error creating output directory: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error creating output directory: %v\n", err)
 			os.Exit(1)
 		}
 
 		outFile, err := os.Create(outputPath)
 		if err != nil {
-			fmt.Printf("Error creating output file: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error creating output file: %v\n", err)
 			os.Exit(1)
 		}
 		defer outFile.Close()
@@ -457,7 +457,7 @@ var downloadRawCmd = &cobra.Command{
 		// Route to appropriate repository
 		if strings.HasPrefix(url, "s3://") {
 			if region == "" {
-				fmt.Printf("Error: --region flag is required for S3 operations\n")
+				fmt.Fprintf(os.Stderr, "Error: --region flag is required for S3 operations\n")
 				os.Exit(1)
 			}
 			err = rawFileService.DownloadFromRepository(context.Background(), bucket, key, outFile, quiet, objectstore.S3Type, region)
@@ -466,7 +466,7 @@ var downloadRawCmd = &cobra.Command{
 		}
 
 		if err != nil {
-			fmt.Printf("Error downloading file: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error downloading file: %v\n", err)
 			os.Exit(1)
 		}
 
@@ -485,13 +485,13 @@ var deleteCmd = &cobra.Command{
 		// Parse zs:// URL to extract key
 		key, err := parseZsURL(zsURL)
 		if err != nil {
-			fmt.Printf("Error: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
 
 		err = fileService.DeleteFile(context.Background(), key)
 		if err != nil {
-			fmt.Printf("Error deleting file: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error deleting file: %v\n", err)
 			os.Exit(1)
 		}
 		fmt.Printf("File deleted successfully: %s\n", key)
@@ -514,12 +514,12 @@ var deleteRawCmd = &cobra.Command{
 		} else if strings.HasPrefix(url, "gs://") {
 			bucket, key, err = parseGCSURL(url)
 		} else {
-			fmt.Printf("Error: URL must start with s3:// or gs://\n")
+			fmt.Fprintf(os.Stderr, "Error: URL must start with s3:// or gs://\n")
 			os.Exit(1)
 		}
 
 		if err != nil {
-			fmt.Printf("Error: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
 
@@ -528,7 +528,7 @@ var deleteRawCmd = &cobra.Command{
 		// Route to appropriate repository
 		if strings.HasPrefix(url, "s3://") {
 			if region == "" {
-				fmt.Printf("Error: --region flag is required for S3 operations\n")
+				fmt.Fprintf(os.Stderr, "Error: --region flag is required for S3 operations\n")
 				os.Exit(1)
 			}
 			err = rawFileService.DeleteFromRepository(context.Background(), bucket, key, objectstore.S3Type, region)
@@ -537,7 +537,7 @@ var deleteRawCmd = &cobra.Command{
 		}
 
 		if err != nil {
-			fmt.Printf("Error deleting file: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error deleting file: %v\n", err)
 			os.Exit(1)
 		}
 		fmt.Printf("File deleted successfully: %s\n", url)
@@ -555,7 +555,7 @@ var listCmd = &cobra.Command{
 		// Parse zs:// URL to extract prefix
 		prefix, err := parseZsURL(zsURL)
 		if err != nil {
-			fmt.Printf("Error: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
 
@@ -564,7 +564,7 @@ var listCmd = &cobra.Command{
 
 		files, err := fileService.ListFiles(context.Background(), prefix)
 		if err != nil {
-			fmt.Printf("Error listing files: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error listing files: %v\n", err)
 			os.Exit(1)
 		}
 

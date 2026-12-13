@@ -1,10 +1,13 @@
 package main
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/zzenonn/zstore/internal/config"
+	zerrors "github.com/zzenonn/zstore/internal/errors"
+	"github.com/zzenonn/zstore/internal/placement"
 )
 
 // TestInitRepositories_NamesBucketsThatFailedToBuild covers S5: a bucket
@@ -50,5 +53,68 @@ func TestInitRepositories_AllBucketsFail(t *testing.T) {
 	}
 	if len(placer.ListBuckets()) != 0 {
 		t.Errorf("expected no registered buckets, got %v", placer.ListBuckets())
+	}
+}
+
+// TestInitRepositories_UnknownStrategyReturnsError covers S9: an unknown
+// --placement-strategy must come back as an ordinary error, not a
+// log.Fatalf call - initConfig stores it in placementErr instead of
+// dying, so init, down and debug (which don't call requireBuckets)
+// still run.
+func TestInitRepositories_UnknownStrategyReturnsError(t *testing.T) {
+	_, _, err := initRepositories("not-a-real-strategy", aws.Config{}, nil, nil)
+	if !errors.Is(err, zerrors.ErrUnknownPlacementStrategy) {
+		t.Fatalf("initRepositories with an unknown strategy: got %v, want ErrUnknownPlacementStrategy", err)
+	}
+}
+
+// withPlacementState saves and restores the package-level placer and
+// placementErr vars around a test that needs to set them directly.
+func withPlacementState(t *testing.T) {
+	t.Helper()
+	prevPlacer, prevErr := placer, placementErr
+	t.Cleanup(func() { placer, placementErr = prevPlacer, prevErr })
+}
+
+// TestBucketsError covers S9/requireBuckets: a deferred placement-
+// strategy error takes priority over "no buckets configured", and
+// having at least one registered bucket means no error at all.
+func TestBucketsError(t *testing.T) {
+	withPlacementState(t)
+
+	placer, placementErr = nil, errors.New("unknown placement strategy: bogus")
+	if err := bucketsError(); err != placementErr {
+		t.Errorf("bucketsError() = %v, want the placement error", err)
+	}
+
+	placementErr = nil
+	placer = placement.NewRoundRobinPlacer()
+	if err := bucketsError(); !errors.Is(err, zerrors.ErrNoBucketsConfigured) {
+		t.Errorf("bucketsError() with zero registered buckets = %v, want ErrNoBucketsConfigured", err)
+	}
+
+	if err := placer.RegisterBucket("bucket-a", nil); err != nil {
+		t.Fatalf("RegisterBucket: %v", err)
+	}
+	if err := bucketsError(); err != nil {
+		t.Errorf("bucketsError() with a registered bucket = %v, want nil", err)
+	}
+}
+
+// TestDebugExitCode covers S9: debug must exit non-zero when any
+// configured bucket - not only when every one of them - is unavailable.
+func TestDebugExitCode(t *testing.T) {
+	cases := []struct {
+		available, total, want int
+	}{
+		{0, 0, 0},
+		{3, 3, 0},
+		{2, 3, 1},
+		{0, 3, 1},
+	}
+	for _, c := range cases {
+		if got := debugExitCode(c.available, c.total); got != c.want {
+			t.Errorf("debugExitCode(%d, %d) = %d, want %d", c.available, c.total, got, c.want)
+		}
 	}
 }

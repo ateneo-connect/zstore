@@ -37,6 +37,12 @@ var (
 	fileService    *service.FileService
 	rawFileService *service.RawFileService
 	configPath     string
+
+	// placementErr holds an unknown --placement-strategy error from
+	// initConfig, deferred rather than fatal there: init, down and
+	// debug don't need a working placer and must still run. requireBuckets
+	// reports it for the commands that do.
+	placementErr error
 )
 
 var rootCmd = &cobra.Command{
@@ -76,7 +82,7 @@ var debugCmd = &cobra.Command{
 		fmt.Printf("\nBuckets:\n")
 
 		factory := objectstore.NewObjectRepositoryFactory(cfg.AwsConfig, cfg.GcsClient)
-		available := 0
+		available, total := 0, len(cfg.Buckets)
 		for key, bucket := range cfg.Buckets {
 			fmt.Printf("  %s:\n", key)
 			fmt.Printf("    Name: %s\n", bucket.BucketName)
@@ -89,11 +95,25 @@ var debugCmd = &cobra.Command{
 			fmt.Printf("    Status: ok\n")
 			available++
 		}
-		fmt.Printf("\n%d of %d configured bucket(s) available.\n", available, len(cfg.Buckets))
+		fmt.Printf("\n%d of %d configured bucket(s) available.\n", available, total)
 		if available == 0 {
 			fmt.Printf("%v\n", zerrors.ErrNoBucketsConfigured)
 		}
+		if debugExitCode(available, total) != 0 {
+			os.Exit(debugExitCode(available, total))
+		}
 	},
+}
+
+// debugExitCode reports the exit code debug should use: non-zero when
+// any configured bucket - not just all of them - is unavailable, so a
+// partially broken config fails a scripted check instead of silently
+// exiting 0.
+func debugExitCode(available, total int) int {
+	if available < total {
+		return 1
+	}
+	return 0
 }
 
 var downCmd = &cobra.Command{
@@ -106,12 +126,12 @@ var downCmd = &cobra.Command{
 func runInitCommand(cmd *cobra.Command, args []string) {
 	dynamoDb, err := db.NewDatabase(cfg.AwsConfig)
 	if err != nil {
-		fmt.Printf("Failed to connect to the database: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Failed to connect to the database: %v\n", err)
 		os.Exit(1)
 	}
 
 	if err := dynamoDb.MigrateDb(context.Background()); err != nil {
-		fmt.Printf("Failed to migrate the database: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Failed to migrate the database: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -122,12 +142,12 @@ func runInitCommand(cmd *cobra.Command, args []string) {
 func runDownCommand(cmd *cobra.Command, args []string) {
 	dynamoDb, err := db.NewDatabase(cfg.AwsConfig)
 	if err != nil {
-		fmt.Printf("Failed to connect to the database: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Failed to connect to the database: %v\n", err)
 		os.Exit(1)
 	}
 
 	if err := dynamoDb.MigrateDown(context.Background()); err != nil {
-		fmt.Printf("Failed to roll back migrations: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Failed to roll back migrations: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -147,25 +167,25 @@ func initConfig() {
 	if err != nil {
 		log.Fatalf("Failed to connect to the database: %v", err)
 	}
+
+	// An unknown --placement-strategy is deferred, not fatal here: init,
+	// down and debug don't need a working placer and must still run.
+	// requireBuckets reports placementErr for the commands that do.
 	var unavailableBuckets []string
-	placer, unavailableBuckets, err = initRepositories(cfg.PlacementStrategy, cfg.AwsConfig, cfg.GcsClient, cfg.Buckets)
-	if err != nil {
-		log.Fatalf("Error configuring placement strategy: %v", err)
-	}
-	// Zero registered buckets is not fatal here: init, down and debug must
-	// still work with a broken bucket config. upload, download, delete and
-	// list check this themselves (see requireBuckets) before using
-	// fileService, which needs at least one working bucket.
+	placer, unavailableBuckets, placementErr = initRepositories(cfg.PlacementStrategy, cfg.AwsConfig, cfg.GcsClient, cfg.Buckets)
+
 	metadataRepository := db.NewMetadataRepository(dynamoDb.Client, cfg.DynamoDBTable)
 
 	// Create repository factory for raw file service
 	factory := objectstore.NewObjectRepositoryFactory(cfg.AwsConfig, cfg.GcsClient)
 
-	fileService = service.NewFileService(placer, &metadataRepository, cfg.PlacementStrategy)
-	// A bucket that failed to build still reduces upload durability even
-	// though download and delete only need the buckets a given object's
-	// shards actually live on - see UploadFile's own check.
-	fileService.SetUnavailableBuckets(unavailableBuckets)
+	if placementErr == nil {
+		fileService = service.NewFileService(placer, &metadataRepository, cfg.PlacementStrategy)
+		// A bucket that failed to build still reduces upload durability
+		// even though download and delete only need the buckets a given
+		// object's shards actually live on - see UploadFile's own check.
+		fileService.SetUnavailableBuckets(unavailableBuckets)
+	}
 	rawFileService = service.NewRawFileService(factory)
 }
 
@@ -226,10 +246,26 @@ func createRepository(factory *objectstore.ObjectRepositoryFactory, bucketKey st
 // fileService to actually place or find shards. init, down and debug do
 // not call this and work regardless.
 func requireBuckets() {
-	if placer == nil || len(placer.ListBuckets()) == 0 {
-		fmt.Printf("Error: %v\n", zerrors.ErrNoBucketsConfigured)
+	if err := bucketsError(); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// bucketsError returns the error upload, download, delete and list
+// should fail with before using fileService, or nil if at least one
+// bucket is usable. A deferred placement-strategy error (placementErr,
+// set by initConfig instead of calling log.Fatalf there, so init, down
+// and debug still run) takes priority: it explains why no buckets could
+// even be attempted.
+func bucketsError() error {
+	if placementErr != nil {
+		return placementErr
+	}
+	if placer == nil || len(placer.ListBuckets()) == 0 {
+		return zerrors.ErrNoBucketsConfigured
+	}
+	return nil
 }
 
 func init() {
@@ -245,7 +281,7 @@ func addCommands() {
 
 func main() {
 	if err := rootCmd.Execute(); err != nil {
-		fmt.Println(err)
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
