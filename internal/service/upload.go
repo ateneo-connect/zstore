@@ -212,6 +212,7 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 	var uploadID string
 	var seed uint64
 	var attemptErr error
+	attemptsMade := 0
 	for attempt := 1; attempt <= uploadRetryLimit; attempt++ {
 		if attempt > 1 {
 			select {
@@ -243,25 +244,36 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 			writeStallTimeout: readStallTimeout,
 		}
 		attemptErr = s.upload(ctx, m)
+		attemptsMade = attempt
 		if attemptErr == nil {
 			break
 		}
 		log.Debugf("upload attempt %d/%d failed: %v", attempt, uploadRetryLimit, attemptErr)
-		if attempt < uploadRetryLimit {
+
+		// A non-transient error (access denied, no such bucket, an
+		// invalid request, too many parts, or the caller's own
+		// cancellation) can never succeed on retry, so this is the
+		// final attempt regardless of how many are left.
+		final := attempt == uploadRetryLimit || !isRetryableUploadError(attemptErr)
+		if !final {
 			// This attempt will be retried: clean up its shards
 			// synchronously, within the backoff wait, so a success on a
 			// later attempt never leaves them behind under an upload_id
 			// nothing references.
 			s.cleanupFailedUploadNow(ctx, prefix, fileName, uploadID, seed, bucketNames, total)
-		} else {
-			// The final attempt: report the error now and clean up in
-			// the background, as before - the caller waits for it via
-			// WaitForCleanup.
-			s.cleanupFailedUpload(prefix, fileName, uploadID, seed, bucketNames, total)
+			continue
 		}
+		// The final attempt: report the error now and clean up in the
+		// background, as before - the caller waits for it via
+		// WaitForCleanup.
+		s.cleanupFailedUpload(prefix, fileName, uploadID, seed, bucketNames, total)
+		break
 	}
 	if attemptErr != nil {
-		return fmt.Errorf("upload failed after %d attempts: %w", uploadRetryLimit, attemptErr)
+		if !isRetryableUploadError(attemptErr) {
+			return fmt.Errorf("upload failed (non-transient error, not retried): %w", attemptErr)
+		}
+		return fmt.Errorf("upload failed after %d attempt(s): %w", attemptsMade, attemptErr)
 	}
 
 	<-hashDone

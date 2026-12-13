@@ -17,6 +17,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/smithy-go"
 	log "github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/zzenonn/zstore/internal/domain"
@@ -378,6 +379,73 @@ func TestUploadFile_FailingBucketFailsAndCleansUp(t *testing.T) {
 	}
 	if _, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key)); err == nil {
 		t.Error("expected no metadata item to be written for a failed upload")
+	}
+}
+
+// accessDeniedUploadRepo wraps a *memstore.Store but always fails
+// Upload with a non-retryable S3 error code, for the item 12 test
+// below.
+type accessDeniedUploadRepo struct {
+	*memstore.Store
+}
+
+func (r *accessDeniedUploadRepo) Upload(ctx context.Context, key string, _ io.Reader, quiet bool) (string, error) {
+	return "", &smithy.GenericAPIError{Code: "AccessDenied", Message: "simulated access denied"}
+}
+
+// TestUploadFile_NonRetryableErrorFailsAfterOneAttempt covers item 12: a
+// non-transient error (access denied) must fail the upload at once,
+// without waiting out the retry backoff or trying a second attempt -
+// unlike a retryable (plain, transient-looking) error, which the
+// sibling TestUploadFile_FailingBucketFailsAndCleansUp already covers
+// going through every attempt.
+func TestUploadFile_NonRetryableErrorFailsAfterOneAttempt(t *testing.T) {
+	// Long enough that the test would time out if the upload actually
+	// waited through even one backoff to retry.
+	withUploadRetryBackoff(t, func(int) time.Duration { return 10 * time.Second })
+
+	placer := placement.NewRoundRobinPlacer()
+	stores := map[string]*memstore.Store{
+		"bucket-a": memstore.New("bucket-a", "s3"),
+		"bucket-c": memstore.New("bucket-c", "s3"),
+	}
+	deniedStore := memstore.New("bucket-b", "s3")
+	if err := placer.RegisterBucket("bucket-a", stores["bucket-a"]); err != nil {
+		t.Fatalf("register bucket-a: %v", err)
+	}
+	if err := placer.RegisterBucket("bucket-b", &accessDeniedUploadRepo{Store: deniedStore}); err != nil {
+		t.Fatalf("register bucket-b: %v", err)
+	}
+	if err := placer.RegisterBucket("bucket-c", stores["bucket-c"]); err != nil {
+		t.Fatalf("register bucket-c: %v", err)
+	}
+	fileService := NewFileService(placer, newMemMetadataRepo(), placement.RoundRobinStrategy)
+	ctx := context.Background()
+
+	src := tempFileWithData(t, makeTestData(700))
+	key := "unittest/access-denied.bin"
+
+	start := time.Now()
+	err := fileService.UploadFile(ctx, key, src, testParams())
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("expected an error with a non-retryable (access denied) bucket failure")
+	}
+	if !strings.Contains(err.Error(), "AccessDenied") {
+		t.Errorf("expected the error to mention AccessDenied, got: %v", err)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("UploadFile took %s, want close to immediate (no retry backoff for a non-retryable error)", elapsed)
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := fileService.WaitForCleanup(waitCtx); err != nil {
+		t.Fatalf("WaitForCleanup: %v", err)
+	}
+	if deniedStore.Len() != 0 || stores["bucket-a"].Len() != 0 || stores["bucket-c"].Len() != 0 {
+		t.Error("expected no shards left behind after a non-retryable failure")
 	}
 }
 
