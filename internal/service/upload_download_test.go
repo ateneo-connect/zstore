@@ -1439,6 +1439,53 @@ func TestUploadFile_NoBucketsConfigured(t *testing.T) {
 	}
 }
 
+// TestUploadFile_UnavailableBucketFailsNamingIt covers S5: a configured
+// bucket that failed to build a repository must stop uploads outright -
+// spreading shards over fewer buckets than configured silently reduces
+// durability - with an error naming it.
+func TestUploadFile_UnavailableBucketFailsNamingIt(t *testing.T) {
+	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
+	fileService.SetUnavailableBuckets([]string{"bucket-broken"})
+	ctx := context.Background()
+
+	src := tempFileWithData(t, makeTestData(500))
+	err := fileService.UploadFile(ctx, "unittest/unavailable-bucket.bin", src, testParams())
+	if !errors.Is(err, zerrors.ErrBucketUnavailable) {
+		t.Fatalf("expected ErrBucketUnavailable, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "bucket-broken") {
+		t.Errorf("expected the error to name bucket-broken, got: %v", err)
+	}
+}
+
+// TestDownloadDeleteFile_UnaffectedByUnavailableBuckets checks the other
+// half of S5: download and delete only need the buckets a given
+// object's shards actually live on, so a configured-but-unavailable
+// bucket recorded after upload must not block them.
+func TestDownloadDeleteFile_UnaffectedByUnavailableBuckets(t *testing.T) {
+	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
+	ctx := context.Background()
+
+	data := makeTestData(500)
+	key := "unittest/unavailable-after-upload.bin"
+	if err := fileService.UploadFile(ctx, key, tempFileWithData(t, data), testParams()); err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+
+	fileService.SetUnavailableBuckets([]string{"bucket-broken"})
+
+	var out bytes.Buffer
+	if err := fileService.DownloadFile(ctx, key, &out, nil); err != nil {
+		t.Fatalf("DownloadFile after a configured bucket became unavailable: %v", err)
+	}
+	if !bytes.Equal(out.Bytes(), data) {
+		t.Fatal("round trip mismatch")
+	}
+	if err := fileService.DeleteFile(ctx, key); err != nil {
+		t.Fatalf("DeleteFile after a configured bucket became unavailable: %v", err)
+	}
+}
+
 // TestUploadDownload_StrategyStoredAndMismatchRejected checks that
 // round_robin is stored on upload, and that an empty or unknown stored
 // strategy name is rejected by both download and delete with a clear

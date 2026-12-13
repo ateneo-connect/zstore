@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 
 	"cloud.google.com/go/storage"
@@ -146,7 +147,8 @@ func initConfig() {
 	if err != nil {
 		log.Fatalf("Failed to connect to the database: %v", err)
 	}
-	placer, err = initRepositories(cfg.PlacementStrategy, cfg.AwsConfig, cfg.GcsClient, cfg.Buckets)
+	var unavailableBuckets []string
+	placer, unavailableBuckets, err = initRepositories(cfg.PlacementStrategy, cfg.AwsConfig, cfg.GcsClient, cfg.Buckets)
 	if err != nil {
 		log.Fatalf("Error configuring placement strategy: %v", err)
 	}
@@ -160,33 +162,41 @@ func initConfig() {
 	factory := objectstore.NewObjectRepositoryFactory(cfg.AwsConfig, cfg.GcsClient)
 
 	fileService = service.NewFileService(placer, &metadataRepository, cfg.PlacementStrategy)
+	// A bucket that failed to build still reduces upload durability even
+	// though download and delete only need the buckets a given object's
+	// shards actually live on - see UploadFile's own check.
+	fileService.SetUnavailableBuckets(unavailableBuckets)
 	rawFileService = service.NewRawFileService(factory)
 }
 
 // initRepositories builds the configured placement strategy (failing fast
-// on an unknown name, listing the valid ones) and registers it with every
-// configured bucket.
-func initRepositories(strategyName string, awsConfig aws.Config, gcsClient *storage.Client, buckets map[string]config.BucketConfig) (placement.Placer, error) {
+// on an unknown name, listing the valid ones), registers it with every
+// configured bucket that built successfully, and names every one that
+// didn't.
+func initRepositories(strategyName string, awsConfig aws.Config, gcsClient *storage.Client, buckets map[string]config.BucketConfig) (placement.Placer, []string, error) {
 	placer, err := placement.New(strategyName)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Create factory that can build S3 and GCS repositories
 	factory := objectstore.NewObjectRepositoryFactory(awsConfig, gcsClient)
 
 	// Register each configured bucket with the placer
+	var unavailable []string
 	for bucketKey, bucketConfig := range buckets {
 		repo, err := createRepository(factory, bucketKey, bucketConfig)
 		if err != nil {
 			// Log a warning but continue with other buckets.
 			log.Warnf("Failed to create repository for bucket %s: %v", bucketKey, err)
+			unavailable = append(unavailable, bucketKey)
 			continue
 		}
 		placer.RegisterBucket(bucketKey, repo)
 	}
+	sort.Strings(unavailable)
 
-	return placer, nil
+	return placer, unavailable, nil
 }
 
 // createRepository creates a single repository from bucket configuration.

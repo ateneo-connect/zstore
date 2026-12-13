@@ -134,6 +134,9 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 	if err := validateShardBounds(p.DataShards, p.ParityShards, p.BlockSize); err != nil {
 		return fmt.Errorf("invalid shard configuration: %w", err)
 	}
+	if len(s.unavailableBuckets) > 0 {
+		return fmt.Errorf("%w: %s", zerrors.ErrBucketUnavailable, strings.Join(s.unavailableBuckets, ", "))
+	}
 
 	prefix := filepath.Dir(key)
 	fileName := filepath.Base(key)

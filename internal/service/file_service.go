@@ -69,6 +69,22 @@ type FileService struct {
 	// started by a failed UploadFile call (see cleanupFailedUpload), so
 	// WaitForCleanup can wait for them to finish.
 	cleanupWG sync.WaitGroup
+
+	// unavailableBuckets names every configured bucket that failed to
+	// build a repository (see cmd's initRepositories), set once via
+	// SetUnavailableBuckets. UploadFile refuses outright when this is
+	// non-empty: spreading an upload's shards over fewer buckets than
+	// configured silently reduces durability. Download and delete are
+	// unaffected - they only need the buckets a given object's shards
+	// actually live on.
+	unavailableBuckets []string
+}
+
+// SetUnavailableBuckets records the names of configured buckets that
+// failed to build a repository, so UploadFile can refuse rather than
+// silently uploading over fewer buckets than configured.
+func (s *FileService) SetUnavailableBuckets(names []string) {
+	s.unavailableBuckets = append([]string(nil), names...)
 }
 
 // NewFileService creates a new FileService instance. strategyName is the

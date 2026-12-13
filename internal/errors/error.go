@@ -19,6 +19,7 @@ var (
 	ErrMetadataNotFound         = errors.New("metadata not found")
 	ErrUnsupportedFormatVersion = errors.New("unsupported object format version")
 	ErrNoBucketsConfigured      = errors.New("no buckets configured")
+	ErrBucketUnavailable        = errors.New("configured bucket unavailable")
 	ErrAWSRegionNotConfigured   = errors.New(`DynamoDB region not configured. Please set region using one of:
 1. config.yaml: dynamodb_region: us-east-1
 2. Environment: export AWS_REGION=us-east-1
