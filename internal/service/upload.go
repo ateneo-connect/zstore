@@ -470,6 +470,13 @@ func (s *FileService) upload(ctx context.Context, m uploadMeta) error {
 		if firstErr == nil {
 			firstErr = err
 			cancel()
+			return
+		}
+		// A closed-pipe error only ever means some other shard's failure
+		// already unblocked a Write on this one - never let it displace a
+		// real cause that is still in flight from another goroutine.
+		if errors.Is(firstErr, io.ErrClosedPipe) && !errors.Is(err, io.ErrClosedPipe) {
+			firstErr = err
 		}
 	}
 	getErr := func() error {
@@ -519,10 +526,17 @@ func (s *FileService) upload(ctx context.Context, m uploadMeta) error {
 		go func(i int, key string, repo objectstore.ObjectRepository, pr *io.PipeReader) {
 			defer wg.Done()
 			_, err := repo.Upload(uploadCtx, key, pr)
-			pr.Close()
 			if err != nil {
-				fail(fmt.Errorf("shard %d: bucket %q: %w", i, bucketNames[i], err))
+				// Record the cause before closing the pipe: closing first
+				// would let the encoder's blocked Write see io.ErrClosedPipe
+				// and report that instead of the real failure (see fail's
+				// own io.ErrClosedPipe guard for the reverse race).
+				werr := fmt.Errorf("shard %d: bucket %q: %w", i, bucketNames[i], err)
+				fail(werr)
+				pr.CloseWithError(werr)
+				return
 			}
+			pr.Close()
 		}(i, key, repo, pr)
 
 		guarded := newStallGuardWriter(pw, func() {

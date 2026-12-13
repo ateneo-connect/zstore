@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -384,16 +385,15 @@ func TestUploadFile_FailingBucketFailsAndCleansUp(t *testing.T) {
 
 // accessDeniedUploadRepo wraps a *memstore.Store but always fails
 // Upload with a non-retryable S3 error code, for the item 12 test
-// below. It drains r first, like a real backend consuming the request
-// body before responding with an error, so the shard's pipe writer
-// (still writing its header/blocks) never sees a premature closed-pipe
-// error race ahead of this one.
+// below. It does not drain r: a real backend (S3's multipart uploader,
+// say) can fail after reading only part of the body, while the shard's
+// pipe writer is still blocked writing - the case C1 fixed, so this
+// fake exercises it instead of hiding it behind a full drain.
 type accessDeniedUploadRepo struct {
 	*memstore.Store
 }
 
 func (r *accessDeniedUploadRepo) Upload(ctx context.Context, key string, rd io.Reader) (string, error) {
-	io.Copy(io.Discard, rd)
 	return "", &smithy.GenericAPIError{Code: "AccessDenied", Message: "simulated access denied"}
 }
 
@@ -450,6 +450,55 @@ func TestUploadFile_NonRetryableErrorFailsAfterOneAttempt(t *testing.T) {
 	}
 	if deniedStore.Len() != 0 || stores["bucket-a"].Len() != 0 || stores["bucket-c"].Len() != 0 {
 		t.Error("expected no shards left behind after a non-retryable failure")
+	}
+}
+
+// earlyDenyRepo models a backend that rejects the request after reading
+// only the start of the body (S3's uploader reads one part, then
+// CreateMultipartUpload/UploadPart is denied), i.e. it does NOT drain
+// the body the way a fully-draining fake would - the encoder is left
+// blocked mid-Write on this shard's pipe when Upload returns.
+type earlyDenyRepo struct {
+	*memstore.Store
+	calls *int32
+	mu    sync.Mutex
+	ids   map[string]bool
+}
+
+func (r *earlyDenyRepo) Upload(ctx context.Context, key string, rd io.Reader) (string, error) {
+	atomic.AddInt32(r.calls, 1)
+	r.mu.Lock()
+	r.ids[strings.Split(key, "/")[2]] = true // <prefix>/<file>/<upload_id>/shard_i
+	r.mu.Unlock()
+	buf := make([]byte, 36+4+8) // header + CRC + half a block: the encoder is now blocked mid-Write on this pipe
+	io.ReadFull(rd, buf)
+	return "", &smithy.GenericAPIError{Code: "AccessDenied", Message: "simulated access denied"}
+}
+
+// TestGoldfish_AccessDeniedWithoutDrainIsNotRetried covers C1 directly: a
+// non-retryable error raced against the encoder's blocked pipe Write must
+// still be reported as AccessDenied, and must not be retried.
+func TestGoldfish_AccessDeniedWithoutDrainIsNotRetried(t *testing.T) {
+	withUploadRetryBackoff(t, func(int) time.Duration { return 0 })
+	var calls int32
+	registry := placement.NewBucketRegistry()
+	registry.RegisterBucket("bucket-a", memstore.New("bucket-a", "s3"))
+	deny := &earlyDenyRepo{Store: memstore.New("bucket-b", "s3"), calls: &calls, ids: map[string]bool{}}
+	registry.RegisterBucket("bucket-b", deny)
+	registry.RegisterBucket("bucket-c", memstore.New("bucket-c", "s3"))
+	fs := NewFileService(registry, newMemMetadataRepo(), placement.RoundRobinStrategy)
+
+	src := tempFileWithData(t, makeTestData(64*1024))
+	err := fs.UploadFile(context.Background(), "unittest/deny.bin", src, testParams())
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	fs.WaitForCleanup(context.Background())
+	deny.mu.Lock()
+	attempts := len(deny.ids) // one upload_id per attempt
+	deny.mu.Unlock()
+	if !strings.Contains(err.Error(), "AccessDenied") || attempts != 1 {
+		t.Fatalf("attempts=%d err=%v", attempts, err)
 	}
 }
 
