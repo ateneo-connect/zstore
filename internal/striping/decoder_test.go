@@ -306,6 +306,233 @@ func TestDecode_MoreDamageThanParityAllows_StillFailsUnrecoverable(t *testing.T)
 	}
 }
 
+// TestGoldfish_TransientSpareLostWhenPermanentFailureSameStripe reproduces
+// review case (a): a checksum miss borrows a spare transiently in the same
+// stripe that a different slot's source fails permanently. The permanent
+// reassignment claims that very spare (it already succeeded this stripe,
+// so it is not read again) rather than skipping past it for good, leaving
+// it available - as a spare's final destination - and it must still work
+// as a fresh transient borrow on a later stripe.
+func TestGoldfish_TransientSpareLostWhenPermanentFailureSameStripe(t *testing.T) {
+	data := make([]byte, testBlock*testData*2) // 2 stripes
+	rand.New(rand.NewSource(31)).Read(data)
+	blocks := encodeToMemory(t, data, testBlock)
+
+	dec, err := NewDecoder(testData, testParity, testBlock)
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+
+	srcs := newMemSources(blocks)
+	srcs[0] = newScriptedChecksumSource(blocks[0], 0) // stripe 0: checksum miss, borrows spare 4
+	srcs[1] = &scriptedSource{unavailable: true}      // dead throughout: permanent reassignment at stripe 0
+	srcs[2] = newScriptedChecksumSource(blocks[2], 1) // stripe 1: checksum miss, needs a spare too
+
+	var out bytes.Buffer
+	if err := dec.Decode(srcs, &out, int64(len(data))); err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if !bytes.Equal(out.Bytes(), data) {
+		t.Fatal("round trip mismatch: a healthy spare was lost to a same-stripe permanent reassignment")
+	}
+}
+
+// TestGoldfish_SpareWithOneBadBlockLostDuringPermanentReplacement
+// reproduces review case (b): the first spare tried for a permanent
+// replacement fails its checksum for that one stripe only. It must remain
+// available on a later stripe instead of being treated as consumed.
+func TestGoldfish_SpareWithOneBadBlockLostDuringPermanentReplacement(t *testing.T) {
+	data := make([]byte, testBlock*testData*2) // 2 stripes
+	rand.New(rand.NewSource(32)).Read(data)
+	blocks := encodeToMemory(t, data, testBlock)
+
+	dec, err := NewDecoder(testData, testParity, testBlock)
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+
+	srcs := newMemSources(blocks)
+	srcs[1] = &scriptedSource{unavailable: true}      // dead throughout
+	srcs[4] = newScriptedChecksumSource(blocks[4], 0) // pool[0]: bad only at stripe 0, during the permanent search
+	srcs[2] = newScriptedChecksumSource(blocks[2], 1) // stripe 1: checksum miss needs pool[0] again
+
+	var out bytes.Buffer
+	if err := dec.Decode(srcs, &out, int64(len(data))); err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if !bytes.Equal(out.Bytes(), data) {
+		t.Fatal("round trip mismatch: a spare that failed its checksum once was treated as consumed")
+	}
+}
+
+// TestDecode_RandomErasurePatternsWithinParity_Succeed generates, for each
+// stripe of several fixed seeds, a random mix of permanent failures and
+// one-off checksum misses affecting at most parity_shards slots that are
+// not already permanently dead - the invariant the set-based spare
+// selection must uphold across the whole decode, not just within one
+// stripe.
+func TestDecode_RandomErasurePatternsWithinParity_Succeed(t *testing.T) {
+	const stripes = 20
+	seeds := []int64{101, 102, 103, 104, 105}
+
+	for _, seed := range seeds {
+		seed := seed
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			data := make([]byte, testBlock*testData*stripes)
+			rand.New(rand.NewSource(seed)).Read(data)
+			blocks := encodeToMemory(t, data, testBlock)
+
+			srcs := make([]BlockSource, testTotal)
+			planSrcs := make([]*planSource, testData)
+			for k := 0; k < testData; k++ {
+				ps := newPlanSource(blocks[k])
+				planSrcs[k] = ps
+				srcs[k] = ps
+			}
+			for i := testData; i < testTotal; i++ {
+				srcs[i] = &memSource{blocks: blocks[i]}
+			}
+
+			rng := rand.New(rand.NewSource(seed * 7919))
+			dead := make([]bool, testData)
+			remainingBudget := testParity
+			for s := uint64(0); s < uint64(stripes); s++ {
+				var alive []int
+				for k := 0; k < testData; k++ {
+					if !dead[k] {
+						alive = append(alive, k)
+					}
+				}
+				maxErasures := remainingBudget
+				if maxErasures > len(alive) {
+					maxErasures = len(alive)
+				}
+				n := 0
+				if maxErasures > 0 {
+					n = rng.Intn(maxErasures + 1)
+				}
+				rng.Shuffle(len(alive), func(i, j int) { alive[i], alive[j] = alive[j], alive[i] })
+				for _, k := range alive[:n] {
+					if rng.Intn(2) == 0 {
+						planSrcs[k].deadFromStripe = s
+						dead[k] = true
+						remainingBudget--
+					} else {
+						planSrcs[k].checksumBad[s] = true
+					}
+				}
+			}
+
+			dec, err := NewDecoder(testData, testParity, testBlock)
+			if err != nil {
+				t.Fatalf("NewDecoder: %v", err)
+			}
+			var out bytes.Buffer
+			if err := dec.Decode(srcs, &out, int64(len(data))); err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+			if !bytes.Equal(out.Bytes(), data) {
+				t.Fatal("round trip mismatch under a random erasure pattern within parity")
+			}
+		})
+	}
+}
+
+// TestDecode_RandomErasurePatternsBeyondParity_Fail mirrors the generator
+// above, but forces one more simultaneous erasure than the remaining spare
+// budget allows on the final stripe, and checks Decode fails that stripe
+// as unrecoverable rather than succeeding or hanging.
+func TestDecode_RandomErasurePatternsBeyondParity_Fail(t *testing.T) {
+	seeds := []int64{201, 202, 203, 204, 205}
+
+	for _, seed := range seeds {
+		seed := seed
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			rng := rand.New(rand.NewSource(seed))
+			stripes := 1 + rng.Intn(4) // the last stripe is the one that overflows
+
+			data := make([]byte, testBlock*testData*stripes)
+			rand.New(rand.NewSource(seed * 7919)).Read(data)
+			blocks := encodeToMemory(t, data, testBlock)
+
+			srcs := make([]BlockSource, testTotal)
+			planSrcs := make([]*planSource, testData)
+			for k := 0; k < testData; k++ {
+				ps := newPlanSource(blocks[k])
+				planSrcs[k] = ps
+				srcs[k] = ps
+			}
+			for i := testData; i < testTotal; i++ {
+				srcs[i] = &memSource{blocks: blocks[i]}
+			}
+
+			dead := make([]bool, testData)
+			remainingBudget := testParity
+			for s := uint64(0); s < uint64(stripes-1); s++ {
+				var alive []int
+				for k := 0; k < testData; k++ {
+					if !dead[k] {
+						alive = append(alive, k)
+					}
+				}
+				maxErasures := remainingBudget
+				if maxErasures > len(alive) {
+					maxErasures = len(alive)
+				}
+				n := 0
+				if maxErasures > 0 {
+					n = rng.Intn(maxErasures + 1)
+				}
+				rng.Shuffle(len(alive), func(i, j int) { alive[i], alive[j] = alive[j], alive[i] })
+				for _, k := range alive[:n] {
+					if rng.Intn(2) == 0 {
+						planSrcs[k].deadFromStripe = s
+						dead[k] = true
+						remainingBudget--
+					} else {
+						planSrcs[k].checksumBad[s] = true
+					}
+				}
+			}
+
+			// Overflow the last stripe: one more erasure than the
+			// remaining spare budget, among whatever slots are still
+			// alive.
+			last := uint64(stripes - 1)
+			var alive []int
+			for k := 0; k < testData; k++ {
+				if !dead[k] {
+					alive = append(alive, k)
+				}
+			}
+			need := remainingBudget + 1
+			if need > len(alive) {
+				need = len(alive)
+			}
+			if need == 0 {
+				t.Fatal("test setup left no alive slots to overflow")
+			}
+			rng.Shuffle(len(alive), func(i, j int) { alive[i], alive[j] = alive[j], alive[i] })
+			for _, k := range alive[:need] {
+				planSrcs[k].checksumBad[last] = true
+			}
+
+			dec, err := NewDecoder(testData, testParity, testBlock)
+			if err != nil {
+				t.Fatalf("NewDecoder: %v", err)
+			}
+			var out bytes.Buffer
+			err = dec.Decode(srcs, &out, int64(len(data)))
+			if err == nil {
+				t.Fatal("expected an error when erasures exceed the remaining spare budget, got nil")
+			}
+			if !errors.Is(err, zerrors.ErrStripeUnrecoverable) {
+				t.Fatalf("expected ErrStripeUnrecoverable, got: %v", err)
+			}
+		})
+	}
+}
+
 // TestDecode_PermanentFailureStaysRetired checks that a
 // non-checksum failure (the shard itself unreachable) is never retried:
 // after it fails once, every later stripe goes straight to its

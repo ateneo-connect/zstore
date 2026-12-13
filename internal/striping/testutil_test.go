@@ -1,7 +1,10 @@
 package striping
 
 import (
+	"errors"
 	"fmt"
+
+	zerrors "github.com/zzenonn/zstore/internal/errors"
 )
 
 // captureWriter is a BlockWriter that copies every block it receives (the
@@ -57,6 +60,35 @@ func newMemSources(blocks [][][]byte) []BlockSource {
 func (s *memSource) ReadBlock(idx uint64, buf []byte) error {
 	if s.fail {
 		return fmt.Errorf("simulated source failure")
+	}
+	if idx >= uint64(len(s.blocks)) || s.blocks[idx] == nil {
+		return fmt.Errorf("no block %d", idx)
+	}
+	copy(buf, s.blocks[idx])
+	return nil
+}
+
+// planSource is a BlockSource for randomized tests: it starts healthy, can
+// be told to fail with a non-checksum error from a given stripe onward
+// (deadFromStripe), and separately to fail specific stripes with
+// zerrors.ErrBlockChecksum. Both are set by the test after construction,
+// before Decode runs.
+type planSource struct {
+	blocks         [][]byte
+	deadFromStripe uint64 // ^uint64(0): never permanently dead
+	checksumBad    map[uint64]bool
+}
+
+func newPlanSource(blocks [][]byte) *planSource {
+	return &planSource{blocks: blocks, deadFromStripe: ^uint64(0), checksumBad: make(map[uint64]bool)}
+}
+
+func (s *planSource) ReadBlock(idx uint64, buf []byte) error {
+	if idx >= s.deadFromStripe {
+		return errors.New("planSource: permanently dead")
+	}
+	if s.checksumBad[idx] {
+		return fmt.Errorf("corrupt block %d: %w", idx, zerrors.ErrBlockChecksum)
 	}
 	if idx >= uint64(len(s.blocks)) || s.blocks[idx] == nil {
 		return fmt.Errorf("no block %d", idx)

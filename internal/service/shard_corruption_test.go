@@ -249,6 +249,56 @@ func TestDownloadFile_ShardRetiresAfterMaxChecksumMisses(t *testing.T) {
 	}
 }
 
+// TestGoldfish_FlippedBlockPlusDeletedShardPlusFlippedBlock_Succeeds is the
+// end-to-end form of the decoder's goldfish review case (a): a checksum
+// miss in shard 0 at stripe 0 borrows a spare the same stripe that shard
+// 1's permanent loss needs a spare of its own, and a later checksum miss
+// in shard 2 at stripe 1 must still find a spare available. Before the
+// fix, the stripe-1 miss failed with ErrStripeUnrecoverable even though
+// only two shards were ever bad in the same stripe (parity_shards).
+func TestGoldfish_FlippedBlockPlusDeletedShardPlusFlippedBlock_Succeeds(t *testing.T) {
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
+	ctx := context.Background()
+	p := testParams() // DataShards=4, ParityShards=2
+
+	data := makeTestData(900) // several stripes
+	key := "unittest/goldfish-flip-delete-flip.bin"
+	if err := fileService.UploadFile(ctx, key, tempFileWithData(t, data), p); err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+	meta, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))
+	if err != nil {
+		t.Fatalf("GetMetadata: %v", err)
+	}
+
+	store0, key0 := shardStoreAndKey(t, fileService, stores, meta, 0)
+	raw0, ok := store0.Get(key0)
+	if !ok {
+		t.Fatalf("shard 0 object missing before corruption")
+	}
+	store0.Put(key0, flipByte(raw0, blockDataOffset(int(meta.BlockSize), 0))) // stripe 0
+
+	store1, key1 := shardStoreAndKey(t, fileService, stores, meta, 1)
+	if err := store1.Delete(ctx, key1); err != nil {
+		t.Fatalf("delete shard 1: %v", err)
+	}
+
+	store2, key2 := shardStoreAndKey(t, fileService, stores, meta, 2)
+	raw2, ok := store2.Get(key2)
+	if !ok {
+		t.Fatalf("shard 2 object missing before corruption")
+	}
+	store2.Put(key2, flipByte(raw2, blockDataOffset(int(meta.BlockSize), 1))) // stripe 1
+
+	var out bytes.Buffer
+	if err := fileService.DownloadFile(ctx, key, &out, nil); err != nil {
+		t.Fatalf("DownloadFile with a flipped block, a deleted shard and another flipped block: %v", err)
+	}
+	if !bytes.Equal(out.Bytes(), data) {
+		t.Fatal("round trip mismatch: a healthy spare was lost to a same-stripe permanent reassignment")
+	}
+}
+
 func TestDownloadFile_BadBlocksAcrossDifferentShards_WithinParity_Succeeds(t *testing.T) {
 	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()

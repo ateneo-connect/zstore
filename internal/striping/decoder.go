@@ -77,17 +77,20 @@ func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error 
 	}
 	shards := make([][]byte, total)
 	used := make([]bool, total)
-	// retired marks a spare (pool entry) that has already failed with a
-	// non-checksum error, whether while borrowed transiently for a
-	// checksum miss or while permanently replacing a dead data source.
-	// Neither loop below tries a retired spare again.
+	// retired marks a source that has failed with a non-checksum error,
+	// whether while borrowed transiently for a checksum miss or while
+	// permanently replacing a dead data source. It is never read again.
 	retired := make([]bool, total)
+	// permAssigned marks a pool entry that has permanently replaced some
+	// data slot (assigned below). It is no longer a spare: it is read as
+	// that slot's primary source on every later stripe, and is never
+	// offered to another slot or borrowed transiently.
+	permAssigned := make([]bool, total)
 
 	// assigned[k] is the source index currently backing data slot k.
 	// Initially slot k reads from source k. A permanent failure (see
-	// above) hands the slot the next source from the unused pool (the
-	// sources beyond data_shards), never retrying a source that has
-	// already failed that way.
+	// above) hands the slot the first pool entry that is neither retired
+	// nor already permanently assigned.
 	assigned := make([]int, d.dataShards)
 	for k := range assigned {
 		assigned[k] = k
@@ -96,7 +99,6 @@ func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error 
 	for i := range pool {
 		pool[i] = d.dataShards + i
 	}
-	poolNext := 0
 
 	stripeDataBytes := int64(d.blockSize) * int64(d.dataShards)
 	remaining := length
@@ -114,11 +116,6 @@ func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error 
 			used[i] = false
 		}
 		present := 0
-		// transientNext is a stripe-local cursor into pool, for one-off
-		// checksum-only misses: unlike poolNext, it never advances the
-		// persistent pool state, so a spare borrowed for one stripe is
-		// available again on the next.
-		transientNext := poolNext
 
 		for k := 0; k < d.dataShards; k++ {
 			srcIdx := assigned[k]
@@ -132,10 +129,8 @@ func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error 
 			}
 
 			if errors.Is(err, zerrors.ErrBlockChecksum) {
-				for transientNext < len(pool) {
-					spareIdx := pool[transientNext]
-					transientNext++
-					if used[spareIdx] || retired[spareIdx] {
+				for _, spareIdx := range pool {
+					if retired[spareIdx] || permAssigned[spareIdx] || used[spareIdx] {
 						continue
 					}
 					used[spareIdx] = true
@@ -153,22 +148,23 @@ func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error 
 				continue
 			}
 
-			for poolNext < len(pool) {
-				spareIdx := pool[poolNext]
-				poolNext++
-				if transientNext < poolNext {
-					transientNext = poolNext
-				}
-				if used[spareIdx] || retired[spareIdx] {
+			retired[srcIdx] = true
+			for _, spareIdx := range pool {
+				// A spare already touched this stripe - whether borrowed
+				// transiently for another slot's checksum miss or already
+				// tried and found checksum-bad here - cannot be read again
+				// without desyncing its stream; skip to the next one.
+				if retired[spareIdx] || permAssigned[spareIdx] || used[spareIdx] {
 					continue
 				}
-				assigned[k] = spareIdx
 				used[spareIdx] = true
 				spareBuf := backing[spareIdx]
 				err2 := srcs[spareIdx].ReadBlock(idx, spareBuf)
 				if err2 == nil {
 					shards[spareIdx] = spareBuf
 					present++
+					permAssigned[spareIdx] = true
+					assigned[k] = spareIdx
 					break
 				}
 				if !errors.Is(err2, zerrors.ErrBlockChecksum) {
