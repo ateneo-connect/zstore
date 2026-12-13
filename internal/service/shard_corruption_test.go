@@ -44,8 +44,8 @@ func blockDataOffset(blockSize int, idx int) int {
 	return shardobjectformat.HeaderSize + idx*(4+blockSize) + 4
 }
 
-func TestUploadFileV2_FramedRoundTrip_VariousSizes(t *testing.T) {
-	p := testV2Params()                            // DataShards=4, ParityShards=2, BlockSize=16
+func TestUploadFile_FramedRoundTrip_VariousSizes(t *testing.T) {
+	p := testParams()                              // DataShards=4, ParityShards=2, BlockSize=16
 	stripeBytes := p.DataShards * int(p.BlockSize) // 64
 
 	sizes := []int{1, stripeBytes - 1, stripeBytes, stripeBytes + 1, stripeBytes*3 - 1, stripeBytes * 3, stripeBytes*3 + 7}
@@ -53,13 +53,13 @@ func TestUploadFileV2_FramedRoundTrip_VariousSizes(t *testing.T) {
 	for _, size := range sizes {
 		size := size
 		t.Run(fmt.Sprintf("size=%d", size), func(t *testing.T) {
-			fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
+			fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 			ctx := context.Background()
 
 			data := makeTestData(size)
-			key := fmt.Sprintf("unittest/v2-framed-%d.bin", size)
-			if err := fileService.UploadFileV2(ctx, key, tempFileWithData(t, data), p); err != nil {
-				t.Fatalf("UploadFileV2: %v", err)
+			key := fmt.Sprintf("unittest/framed-%d.bin", size)
+			if err := fileService.UploadFile(ctx, key, tempFileWithData(t, data), p); err != nil {
+				t.Fatalf("UploadFile: %v", err)
 			}
 			meta, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))
 			if err != nil {
@@ -91,15 +91,15 @@ func TestUploadFileV2_FramedRoundTrip_VariousSizes(t *testing.T) {
 	}
 }
 
-func TestDownloadFileV2_OneFlippedBlockByte_RecoversAndLogsWarning(t *testing.T) {
-	fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
+func TestDownloadFile_OneFlippedBlockByte_RecoversAndLogsWarning(t *testing.T) {
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
-	p := testV2Params()
+	p := testParams()
 
 	data := makeTestData(900) // several stripes
-	key := "unittest/v2-one-flip.bin"
-	if err := fileService.UploadFileV2(ctx, key, tempFileWithData(t, data), p); err != nil {
-		t.Fatalf("UploadFileV2: %v", err)
+	key := "unittest/one-flip.bin"
+	if err := fileService.UploadFile(ctx, key, tempFileWithData(t, data), p); err != nil {
+		t.Fatalf("UploadFile: %v", err)
 	}
 	meta, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))
 	if err != nil {
@@ -140,20 +140,20 @@ func TestDownloadFileV2_OneFlippedBlockByte_RecoversAndLogsWarning(t *testing.T)
 	}
 }
 
-// TestDownloadFileV2_RepeatedChecksumMissesInOneShard_StillSucceeds covers
+// TestDownloadFile_RepeatedChecksumMissesInOneShard_StillSucceeds covers
 // the rule that a checksum mismatch is data damage, not a bucket failure:
 // three different stripes of the same shard are each given one bad block,
 // and the download must still succeed, substituting a spare for just
 // those three stripes while every other stripe keeps using the shard.
-func TestDownloadFileV2_RepeatedChecksumMissesInOneShard_StillSucceeds(t *testing.T) {
-	fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
+func TestDownloadFile_RepeatedChecksumMissesInOneShard_StillSucceeds(t *testing.T) {
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
-	p := testV2Params()
+	p := testParams()
 
 	data := makeTestData(900)
-	key := "unittest/v2-checksum-not-bucket-failure.bin"
-	if err := fileService.UploadFileV2(ctx, key, tempFileWithData(t, data), p); err != nil {
-		t.Fatalf("UploadFileV2: %v", err)
+	key := "unittest/checksum-not-bucket-failure.bin"
+	if err := fileService.UploadFile(ctx, key, tempFileWithData(t, data), p); err != nil {
+		t.Fatalf("UploadFile: %v", err)
 	}
 	meta, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))
 	if err != nil {
@@ -185,15 +185,15 @@ func TestDownloadFileV2_RepeatedChecksumMissesInOneShard_StillSucceeds(t *testin
 	}
 }
 
-func TestDownloadFileV2_BadBlocksAcrossDifferentShards_WithinParity_Succeeds(t *testing.T) {
-	fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
+func TestDownloadFile_BadBlocksAcrossDifferentShards_WithinParity_Succeeds(t *testing.T) {
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
-	p := testV2Params() // ParityShards = 2
+	p := testParams() // ParityShards = 2
 
 	data := makeTestData(900)
-	key := "unittest/v2-multi-shard-bad-blocks.bin"
-	if err := fileService.UploadFileV2(ctx, key, tempFileWithData(t, data), p); err != nil {
-		t.Fatalf("UploadFileV2: %v", err)
+	key := "unittest/multi-shard-bad-blocks.bin"
+	if err := fileService.UploadFile(ctx, key, tempFileWithData(t, data), p); err != nil {
+		t.Fatalf("UploadFile: %v", err)
 	}
 	meta, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))
 	if err != nil {
@@ -222,15 +222,15 @@ func TestDownloadFileV2_BadBlocksAcrossDifferentShards_WithinParity_Succeeds(t *
 	}
 }
 
-func TestDownloadFileV2_ParityManyBadBlocksInOneStripe_Succeeds(t *testing.T) {
-	fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
+func TestDownloadFile_ParityManyBadBlocksInOneStripe_Succeeds(t *testing.T) {
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
-	p := testV2Params() // ParityShards = 2
+	p := testParams() // ParityShards = 2
 
 	data := makeTestData(900)
-	key := "unittest/v2-one-stripe-parity-bad.bin"
-	if err := fileService.UploadFileV2(ctx, key, tempFileWithData(t, data), p); err != nil {
-		t.Fatalf("UploadFileV2: %v", err)
+	key := "unittest/one-stripe-parity-bad.bin"
+	if err := fileService.UploadFile(ctx, key, tempFileWithData(t, data), p); err != nil {
+		t.Fatalf("UploadFile: %v", err)
 	}
 	meta, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))
 	if err != nil {
@@ -256,15 +256,15 @@ func TestDownloadFileV2_ParityManyBadBlocksInOneStripe_Succeeds(t *testing.T) {
 	}
 }
 
-func TestDownloadFileV2_TooManyBadBlocksInOneStripe_FailsUnrecoverable(t *testing.T) {
-	fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
+func TestDownloadFile_TooManyBadBlocksInOneStripe_FailsUnrecoverable(t *testing.T) {
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
-	p := testV2Params() // ParityShards = 2
+	p := testParams() // ParityShards = 2
 
 	data := makeTestData(900)
-	key := "unittest/v2-one-stripe-too-many-bad.bin"
-	if err := fileService.UploadFileV2(ctx, key, tempFileWithData(t, data), p); err != nil {
-		t.Fatalf("UploadFileV2: %v", err)
+	key := "unittest/one-stripe-too-many-bad.bin"
+	if err := fileService.UploadFile(ctx, key, tempFileWithData(t, data), p); err != nil {
+		t.Fatalf("UploadFile: %v", err)
 	}
 	meta, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))
 	if err != nil {
@@ -307,20 +307,20 @@ func corruptWholeShard(kind string) func(raw []byte) []byte {
 	}
 }
 
-func TestDownloadFileV2_WholeShardCorruptionVariants_TreatedAsMissing(t *testing.T) {
+func TestDownloadFile_WholeShardCorruptionVariants_TreatedAsMissing(t *testing.T) {
 	kinds := []string{"bad_header_crc", "truncated", "extra_bytes"}
 
 	for _, kind := range kinds {
 		kind := kind
 		t.Run(kind, func(t *testing.T) {
-			fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
+			fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 			ctx := context.Background()
-			p := testV2Params()
+			p := testParams()
 
 			data := makeTestData(900)
-			key := fmt.Sprintf("unittest/v2-whole-shard-%s.bin", kind)
-			if err := fileService.UploadFileV2(ctx, key, tempFileWithData(t, data), p); err != nil {
-				t.Fatalf("UploadFileV2: %v", err)
+			key := fmt.Sprintf("unittest/whole-shard-%s.bin", kind)
+			if err := fileService.UploadFile(ctx, key, tempFileWithData(t, data), p); err != nil {
+				t.Fatalf("UploadFile: %v", err)
 			}
 			meta, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))
 			if err != nil {
@@ -345,20 +345,20 @@ func TestDownloadFileV2_WholeShardCorruptionVariants_TreatedAsMissing(t *testing
 	}
 }
 
-// TestDownloadFileV2_ShardFromAnotherUpload_TreatedAsMissing covers the
+// TestDownloadFile_ShardFromAnotherUpload_TreatedAsMissing covers the
 // specific case of a shard whose header is internally valid (correct
 // magic, version and header CRC - it really was written by this package)
 // but belongs to a different upload: copying another object's shard 0
 // into this object's key simulates a shard stored under the wrong key.
-func TestDownloadFileV2_ShardFromAnotherUpload_TreatedAsMissing(t *testing.T) {
-	fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
+func TestDownloadFile_ShardFromAnotherUpload_TreatedAsMissing(t *testing.T) {
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
-	p := testV2Params()
+	p := testParams()
 
 	dataA := makeTestData(900)
-	keyA := "unittest/v2-swap-a.bin"
-	if err := fileService.UploadFileV2(ctx, keyA, tempFileWithData(t, dataA), p); err != nil {
-		t.Fatalf("UploadFileV2 A: %v", err)
+	keyA := "unittest/swap-a.bin"
+	if err := fileService.UploadFile(ctx, keyA, tempFileWithData(t, dataA), p); err != nil {
+		t.Fatalf("UploadFile A: %v", err)
 	}
 	metaA, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(keyA), baseOf(keyA))
 	if err != nil {
@@ -366,9 +366,9 @@ func TestDownloadFileV2_ShardFromAnotherUpload_TreatedAsMissing(t *testing.T) {
 	}
 
 	dataB := makeTestData(901) // same shard layout, different upload_id
-	keyB := "unittest/v2-swap-b.bin"
-	if err := fileService.UploadFileV2(ctx, keyB, tempFileWithData(t, dataB), p); err != nil {
-		t.Fatalf("UploadFileV2 B: %v", err)
+	keyB := "unittest/swap-b.bin"
+	if err := fileService.UploadFile(ctx, keyB, tempFileWithData(t, dataB), p); err != nil {
+		t.Fatalf("UploadFile B: %v", err)
 	}
 	metaB, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(keyB), baseOf(keyB))
 	if err != nil {

@@ -56,8 +56,8 @@ func setupFileService(t *testing.T) *service.FileService {
 
 // uploadParams returns the fixed upload shape every test in this file
 // uses, varying only data/parity shard counts where a test case cares.
-func uploadParams(dataShards, parityShards int) service.UploadV2Params {
-	return service.UploadV2Params{
+func uploadParams(dataShards, parityShards int) service.UploadParams {
+	return service.UploadParams{
 		DataShards:   dataShards,
 		ParityShards: parityShards,
 		BlockSize:    1 << 20,
@@ -65,7 +65,7 @@ func uploadParams(dataShards, parityShards int) service.UploadV2Params {
 }
 
 // writeTempFile writes data to a fresh temp file and returns it open for
-// reading from the start, since UploadFileV2 takes a *os.File (it needs
+// reading from the start, since UploadFile takes a *os.File (it needs
 // Stat and SectionReader, not just an io.Reader).
 func writeTempFile(t *testing.T, data []byte) *os.File {
 	t.Helper()
@@ -106,9 +106,9 @@ func TestFileService_UploadDownloadDelete_Integration(t *testing.T) {
 			originalHash := sha256.Sum256(originalData)
 			key := "integration-test/test-file.bin"
 
-			err = fileService.UploadFileV2(context.Background(), key, writeTempFile(t, originalData), uploadParams(4, 2))
+			err = fileService.UploadFile(context.Background(), key, writeTempFile(t, originalData), uploadParams(4, 2))
 			if err != nil {
-				t.Fatalf("UploadFileV2 failed: %v", err)
+				t.Fatalf("UploadFile failed: %v", err)
 			}
 
 			var out bytes.Buffer
@@ -163,9 +163,9 @@ func TestFileService_UploadDownload_DifferentShardConfigurations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			key := "integration-test/shard-config-test.bin"
 
-			err = fileService.UploadFileV2(context.Background(), key, writeTempFile(t, originalData), uploadParams(tc.dataShards, tc.parityShards))
+			err = fileService.UploadFile(context.Background(), key, writeTempFile(t, originalData), uploadParams(tc.dataShards, tc.parityShards))
 			if err != nil {
-				t.Fatalf("UploadFileV2 failed: %v", err)
+				t.Fatalf("UploadFile failed: %v", err)
 			}
 
 			var out bytes.Buffer
@@ -199,9 +199,9 @@ func TestFileService_ConcurrentUploads(t *testing.T) {
 	for i := 0; i < numFiles; i++ {
 		keys[i] = fmt.Sprintf("integration-test/concurrent-test-%d.bin", i)
 
-		err = fileService.UploadFileV2(context.Background(), keys[i], writeTempFile(t, originalData), uploadParams(4, 2))
+		err = fileService.UploadFile(context.Background(), keys[i], writeTempFile(t, originalData), uploadParams(4, 2))
 		if err != nil {
-			t.Fatalf("UploadFileV2 %d failed: %v", i, err)
+			t.Fatalf("UploadFile %d failed: %v", i, err)
 		}
 	}
 
@@ -227,9 +227,9 @@ func TestFileService_EmptyFile(t *testing.T) {
 
 	key := "integration-test/empty-file.bin"
 
-	err := fileService.UploadFileV2(context.Background(), key, writeTempFile(t, nil), uploadParams(4, 2))
+	err := fileService.UploadFile(context.Background(), key, writeTempFile(t, nil), uploadParams(4, 2))
 	if err == nil {
-		t.Error("Expected UploadFileV2 to fail for empty file, but it succeeded")
+		t.Error("Expected UploadFile to fail for empty file, but it succeeded")
 	}
 }
 
@@ -249,9 +249,9 @@ func TestFileService_AutoDetectFilename(t *testing.T) {
 	expectedKey := filepath.Base(sourceFilename) // This simulates CLI auto-detection logic
 
 	// Upload with auto-detected filename (simulating CLI behavior)
-	err = fileService.UploadFileV2(context.Background(), expectedKey, writeTempFile(t, originalData), uploadParams(4, 2))
+	err = fileService.UploadFile(context.Background(), expectedKey, writeTempFile(t, originalData), uploadParams(4, 2))
 	if err != nil {
-		t.Fatalf("UploadFileV2 failed: %v", err)
+		t.Fatalf("UploadFile failed: %v", err)
 	}
 
 	// Download using the expected key

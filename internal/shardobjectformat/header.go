@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	// Magic identifies a version-2 shard object.
+	// Magic identifies a shard object.
 	Magic = "ZSH1"
 
 	// FormatVersion is the format version written and expected by this

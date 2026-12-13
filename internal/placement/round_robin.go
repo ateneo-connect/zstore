@@ -19,7 +19,7 @@ func SeedFromUploadID(uploadID string) uint64 {
 }
 
 // RoundRobinStrategy is the name RoundRobinPlacer is registered under (see
-// registry.go) and the name stored with every version-2 object it places.
+// registry.go) and the name stored with every object it places.
 const RoundRobinStrategy = "round_robin"
 
 // RoundRobinPlacer implements round-robin shard placement

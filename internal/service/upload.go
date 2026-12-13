@@ -48,16 +48,16 @@ func shardRetryBackoff(attempt int) time.Duration {
 	return time.Duration(attempt-1) * 50 * time.Millisecond
 }
 
-// UploadV2Params carries the knobs for the streaming upload path.
-type UploadV2Params struct {
+// UploadParams carries the knobs for the streaming upload path.
+type UploadParams struct {
 	DataShards   int
 	ParityShards int
 	BlockSize    int64
 }
 
-// UploadFileV2 uploads f as a version-2 object: f is Reed-Solomon striped
-// straight into per-shard upload streams, and the whole object's SHA-256 is
-// computed concurrently while reading. Metadata is written only after
+// UploadFile uploads f: f is Reed-Solomon striped straight into per-shard
+// upload streams, and the whole object's SHA-256 is computed concurrently
+// while reading. Metadata is written only after
 // every shard is stored. On overwrite (an existing item at key), a new
 // upload_id is used throughout; the old upload's shards are deleted only
 // after the new metadata item has replaced the old one, so a failed
@@ -66,9 +66,9 @@ type UploadV2Params struct {
 // If any shard cannot be written (after shardRetryLimit attempts), the
 // rest of the upload is cancelled, no metadata is written, and shards
 // already written for this upload are deleted in a best-effort, detached
-// background goroutine - UploadFileV2 returns the error without waiting
+// background goroutine - UploadFile returns the error without waiting
 // for that cleanup to finish; see WaitForCleanup.
-func (s *FileService) UploadFileV2(ctx context.Context, key string, f *os.File, p UploadV2Params) error {
+func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p UploadParams) error {
 	if p.DataShards <= 0 || p.ParityShards <= 0 {
 		return fmt.Errorf("invalid shard configuration: %d data, %d parity", p.DataShards, p.ParityShards)
 	}
@@ -149,7 +149,7 @@ func (s *FileService) UploadFileV2(ctx context.Context, key string, f *os.File, 
 		blockSize:    p.BlockSize,
 		encoder:      enc,
 	}
-	if err := s.uploadV2(uploadCtx, m); err != nil {
+	if err := s.upload(uploadCtx, m); err != nil {
 		s.cleanupFailedUpload(prefix, fileName, uploadID, seed, bucketNames, total)
 		return err
 	}
@@ -266,7 +266,7 @@ func (s *FileService) shardBucket(meta domain.ObjectMetadata, seed uint64, shard
 }
 
 // uploadMeta carries the parameters one upload's encode/upload pass needs,
-// gathered in one place so uploadV2 and its retry path don't take a long,
+// gathered in one place so upload and its retry path don't take a long,
 // error-prone positional argument list.
 type uploadMeta struct {
 	prefix, fileName, uploadID string
@@ -285,7 +285,7 @@ type shardUploadResult struct {
 	err        error
 }
 
-// uploadV2 encodes and uploads every shard of one object:
+// upload encodes and uploads every shard of one object:
 // data_shards+parity_shards pipes feed Encode's output straight into
 // Upload calls. A shard whose Upload fails does not abort the other
 // shards' encoding - its BlockWriter silently discards the rest of that
@@ -299,7 +299,7 @@ type shardUploadResult struct {
 // already-started shard upload goroutine is waited for, so an early
 // return (for example a bucket lookup failing partway through opening
 // shards) never leaks a goroutine blocked on an unclosed pipe.
-func (s *FileService) uploadV2(ctx context.Context, m uploadMeta) error {
+func (s *FileService) upload(ctx context.Context, m uploadMeta) error {
 	total := m.dataShards + m.parityShards
 
 	pws := make([]*io.PipeWriter, total)
@@ -427,7 +427,7 @@ func (discardBlockWriter) Close() error                        { return nil }
 
 // retryShardUpload retries one shard's upload to the same bucket, up to
 // shardRetryLimit attempts in total (the first attempt already made by
-// uploadV2 counts as attempt 1), with a short backoff between attempts.
+// upload counts as attempt 1), with a short backoff between attempts.
 // Each attempt re-encodes m's object from scratch, uploading only
 // shardIdx's output (every other shard's blocks are discarded): a framed
 // shard stream (see shard_stream.go) cannot be replayed from a
@@ -449,7 +449,7 @@ func (s *FileService) retryShardUpload(ctx context.Context, m uploadMeta, shardI
 		pr, pw := io.Pipe()
 
 		// Start the reading goroutine before constructing the shard's
-		// Writer below - see the matching comment in uploadV2.
+		// Writer below - see the matching comment in upload.
 		uploadErrCh := make(chan error, 1)
 		go func() {
 			_, err := repo.Upload(ctx, key, pr, true)
@@ -494,7 +494,7 @@ func (s *FileService) retryShardUpload(ctx context.Context, m uploadMeta, shardI
 
 // cleanupFailedUpload best-effort deletes every shard key a failed upload
 // may have written, in a detached goroutine with its own time-limited
-// context: UploadFileV2 has already returned the upload's error by the
+// context: UploadFile has already returned the upload's error by the
 // time this runs. It is tracked on s.cleanupWG so WaitForCleanup can wait
 // for it. Shard keys are deterministic from prefix, fileName, uploadID and
 // shard, so every shard the upload could have started is deleted; a shard
@@ -525,7 +525,7 @@ func (s *FileService) cleanupFailedUpload(prefix, fileName, uploadID string, see
 	}()
 }
 
-// deleteShardsV2 deletes every shard of an object (or, for
+// deleteShards deletes every shard of an object (or, for
 // deletePreviousShards's overwrite-cleanup use, of one superseded
 // upload's full shard set), computing placement the same way upload and
 // download do. A bucket that fails to delete from is recorded and named
@@ -533,7 +533,7 @@ func (s *FileService) cleanupFailedUpload(prefix, fileName, uploadID string, see
 // destined for the same failing bucket - is still attempted; a not-found
 // delete is not treated as a failure. An unknown stored placement
 // strategy fails before anything is deleted.
-func (s *FileService) deleteShardsV2(ctx context.Context, meta domain.ObjectMetadata) error {
+func (s *FileService) deleteShards(ctx context.Context, meta domain.ObjectMetadata) error {
 	if _, err := s.resolveStrategy(meta.PlacementStrategy); err != nil {
 		return err
 	}
@@ -572,7 +572,7 @@ func (s *FileService) deleteShardsV2(ctx context.Context, meta domain.ObjectMeta
 // succeeded by the time this runs, so any failure here is logged, not
 // surfaced to the caller.
 func (s *FileService) deletePreviousShards(ctx context.Context, meta domain.ObjectMetadata) {
-	if err := s.deleteShardsV2(ctx, meta); err != nil {
+	if err := s.deleteShards(ctx, meta); err != nil {
 		log.Debugf("cleanup of previous upload %s: %v", meta.UploadID, err)
 	}
 }

@@ -9,7 +9,7 @@
 // - Fixed-size metadata storage for reconstruction information
 //
 // Key Operations:
-//   - UploadFileV2: Shards a file, streams shards straight into per-bucket
+//   - UploadFile: Shards a file, streams shards straight into per-bucket
 //     uploads, stores metadata
 //   - DownloadFile: Retrieves shards, verifies integrity, reconstructs the file
 //   - DeleteFile: Removes shards from every bucket and the metadata
@@ -45,7 +45,7 @@ type FileService struct {
 	metadataRepo MetadataRepository
 
 	// strategyName is the configured placement strategy used for new
-	// uploads; see UploadFileV2. Download and delete use the strategy
+	// uploads; see UploadFile. Download and delete use the strategy
 	// recorded on the object itself instead - see resolveStrategy.
 	strategyName string
 
@@ -57,14 +57,14 @@ type FileService struct {
 	strategyCache sync.Map
 
 	// cleanupWG tracks outstanding asynchronous cleanup goroutines
-	// started by a failed UploadFileV2 call (see cleanupFailedUpload), so
+	// started by a failed UploadFile call (see cleanupFailedUpload), so
 	// WaitForCleanup can wait for them to finish.
 	cleanupWG sync.WaitGroup
 }
 
 // NewFileService creates a new FileService instance. strategyName is the
 // placement strategy (see internal/placement.Strategies) used for new
-// uploads; it is stored with every object UploadFileV2 writes, so later
+// uploads; it is stored with every object UploadFile writes, so later
 // downloads and deletes can keep using it even if the configured strategy
 // changes.
 func NewFileService(placer placement.Placer, metadataRepo MetadataRepository, strategyName string) *FileService {
@@ -76,7 +76,7 @@ func NewFileService(placer placement.Placer, metadataRepo MetadataRepository, st
 }
 
 // WaitForCleanup blocks until every outstanding asynchronous cleanup
-// goroutine started by a failed UploadFileV2 call has finished, or until
+// goroutine started by a failed UploadFile call has finished, or until
 // ctx is done, whichever comes first. Callers (the CLI) typically pass a
 // context with a time budget so a cleanup that is taking unusually long
 // doesn't block the process indefinitely.
@@ -100,7 +100,7 @@ func (s *FileService) ListFiles(ctx context.Context, prefix string) ([]domain.Ob
 }
 
 // DeleteFile deletes a file from cloud storage. Shard placement is
-// computed the same way upload and download do (see deleteShardsV2).
+// computed the same way upload and download do (see deleteShards).
 // Shards are deleted before the metadata item: if every shard deletion
 // succeeded or returned not-found, the metadata is removed too; otherwise
 // the metadata is left in place (so a re-run can finish) and the returned
@@ -118,7 +118,7 @@ func (s *FileService) DeleteFile(ctx context.Context, key string) error {
 		return fmt.Errorf("%w: %d", errors.ErrUnsupportedFormatVersion, meta.FormatVersion)
 	}
 
-	if err := s.deleteShardsV2(ctx, meta); err != nil {
+	if err := s.deleteShards(ctx, meta); err != nil {
 		return err
 	}
 	return s.metadataRepo.DeleteMetadata(ctx, prefix, fileName)

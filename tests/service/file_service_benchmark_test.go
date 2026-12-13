@@ -57,12 +57,12 @@ func setupTestServices(b *testing.B) (*service.FileService, *service.RawFileServ
 
 // benchmarkUploadParams is the fixed upload shape every erasure-coded
 // benchmark below uses.
-func benchmarkUploadParams() service.UploadV2Params {
-	return service.UploadV2Params{DataShards: 4, ParityShards: 2, BlockSize: 1 << 20}
+func benchmarkUploadParams() service.UploadParams {
+	return service.UploadParams{DataShards: 4, ParityShards: 2, BlockSize: 1 << 20}
 }
 
 // benchmarkSrcFile writes data to a fresh temp file and returns it open
-// for reading from the start, since UploadFileV2 takes a *os.File.
+// for reading from the start, since UploadFile takes a *os.File.
 func benchmarkSrcFile(b *testing.B, data []byte) *os.File {
 	b.Helper()
 	f, err := os.CreateTemp("", "benchmark-src-*.tmp")
@@ -105,11 +105,11 @@ func BenchmarkFileService_ErasureCoded_UploadFile(b *testing.B) {
 				key := "benchmark/test-file"
 				src := benchmarkSrcFile(b, data)
 
-				err := fileService.UploadFileV2(context.Background(), key, src, benchmarkUploadParams())
+				err := fileService.UploadFile(context.Background(), key, src, benchmarkUploadParams())
 				src.Close()
 				os.Remove(src.Name())
 				if err != nil {
-					b.Fatalf("UploadFileV2 failed: %v", err)
+					b.Fatalf("UploadFile failed: %v", err)
 				}
 
 				fileService.DeleteFile(context.Background(), key)
@@ -142,7 +142,7 @@ func BenchmarkFileService_ErasureCoded_DownloadFile(b *testing.B) {
 			key := "benchmark/download-test-file"
 
 			src := benchmarkSrcFile(b, data)
-			err := fileService.UploadFileV2(context.Background(), key, src, benchmarkUploadParams())
+			err := fileService.UploadFile(context.Background(), key, src, benchmarkUploadParams())
 			src.Close()
 			os.Remove(src.Name())
 			if err != nil {

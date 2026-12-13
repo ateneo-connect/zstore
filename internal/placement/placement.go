@@ -68,8 +68,8 @@ type Placer interface {
 	// Used for administrative operations like cleanup across all buckets.
 	ListBuckets() []string
 
-	// ComputePlacement returns the bucket for one shard of a version-2
-	// object, chosen from buckets - the bucket list recorded with that
+	// ComputePlacement returns the bucket for one shard of an object,
+	// chosen from buckets - the bucket list recorded with that
 	// object, in the exact order it was stored - using seed (derived from
 	// the object's upload ID, see SeedFromUploadID) and shard. Pure: it
 	// depends only on these arguments, never on whatever buckets happen to

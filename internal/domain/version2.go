@@ -2,7 +2,7 @@ package domain
 
 import "fmt"
 
-// ShardKey derives the storage key for one shard of a version-2 object.
+// ShardKey derives the storage key for one shard of an object.
 // Shard keys are never stored; every caller (upload, download, delete)
 // derives them the same way from the metadata fields that are stored.
 //

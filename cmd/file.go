@@ -121,7 +121,7 @@ var uploadCmd = &cobra.Command{
 			os.Exit(1)
 		}
 
-		err = fileService.UploadFileV2(context.Background(), key, file, service.UploadV2Params{
+		err = fileService.UploadFile(context.Background(), key, file, service.UploadParams{
 			DataShards:   dataShards,
 			ParityShards: parityShards,
 			BlockSize:    defaultBlockSize,

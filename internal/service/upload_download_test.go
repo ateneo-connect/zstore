@@ -20,10 +20,10 @@ import (
 	"github.com/zzenonn/zstore/internal/repository/objectstore/memstore"
 )
 
-// newTestFileServiceV2 builds a FileService backed by named in-memory
+// newTestFileService builds a FileService backed by named in-memory
 // stores, returning direct access to each store so tests can inject
 // failures (SetFailing, FailKey) or inspect which keys exist.
-func newTestFileServiceV2(t *testing.T, bucketNames ...string) (*FileService, map[string]*memstore.Store) {
+func newTestFileService(t *testing.T, bucketNames ...string) (*FileService, map[string]*memstore.Store) {
 	t.Helper()
 	placer := placement.NewRoundRobinPlacer()
 	stores := make(map[string]*memstore.Store, len(bucketNames))
@@ -43,7 +43,7 @@ func newTestFileServiceV2(t *testing.T, bucketNames ...string) (*FileService, ma
 
 func tempFileWithData(t *testing.T, data []byte) *os.File {
 	t.Helper()
-	f, err := os.CreateTemp(t.TempDir(), "zstore-v2-src-*")
+	f, err := os.CreateTemp(t.TempDir(), "zstore-src-*")
 	if err != nil {
 		t.Fatalf("create temp file: %v", err)
 	}
@@ -53,24 +53,24 @@ func tempFileWithData(t *testing.T, data []byte) *os.File {
 	return f
 }
 
-func testV2Params() UploadV2Params {
-	return UploadV2Params{
+func testParams() UploadParams {
+	return UploadParams{
 		DataShards:   4,
 		ParityShards: 2,
 		BlockSize:    16,
 	}
 }
 
-func TestUploadFileV2_DownloadRoundTrip(t *testing.T) {
-	fileService, _ := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
+func TestUploadFile_DownloadRoundTrip(t *testing.T) {
+	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
 
 	data := makeTestData(1000) // spans many stripes at BlockSize=16
 	src := tempFileWithData(t, data)
-	key := "unittest/v2-roundtrip.bin"
+	key := "unittest/roundtrip.bin"
 
-	if err := fileService.UploadFileV2(ctx, key, src, testV2Params()); err != nil {
-		t.Fatalf("UploadFileV2: %v", err)
+	if err := fileService.UploadFile(ctx, key, src, testParams()); err != nil {
+		t.Fatalf("UploadFile: %v", err)
 	}
 
 	meta, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))
@@ -93,17 +93,17 @@ func TestUploadFileV2_DownloadRoundTrip(t *testing.T) {
 	}
 }
 
-func TestUploadFileV2_DownloadWithDroppedShards(t *testing.T) {
-	fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
+func TestUploadFile_DownloadWithDroppedShards(t *testing.T) {
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
 
 	data := makeTestData(900)
 	src := tempFileWithData(t, data)
-	key := "unittest/v2-drops.bin"
-	p := testV2Params()
+	key := "unittest/drops.bin"
+	p := testParams()
 
-	if err := fileService.UploadFileV2(ctx, key, src, p); err != nil {
-		t.Fatalf("UploadFileV2: %v", err)
+	if err := fileService.UploadFile(ctx, key, src, p); err != nil {
+		t.Fatalf("UploadFile: %v", err)
 	}
 	meta, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))
 	if err != nil {
@@ -138,21 +138,21 @@ func TestUploadFileV2_DownloadWithDroppedShards(t *testing.T) {
 	}
 }
 
-// TestUploadFileV2_FailingBucketFailsAndCleansUp covers the "no fallback
+// TestUploadFile_FailingBucketFailsAndCleansUp covers the "no fallback
 // bucket" design: a bucket that still fails after every retry fails the
 // whole upload (naming the bucket), writes no metadata, and leaves no
 // shards behind once WaitForCleanup returns.
-func TestUploadFileV2_FailingBucketFailsAndCleansUp(t *testing.T) {
-	fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
+func TestUploadFile_FailingBucketFailsAndCleansUp(t *testing.T) {
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
 
 	stores["bucket-b"].SetFailing(true)
 
 	data := makeTestData(700)
 	src := tempFileWithData(t, data)
-	key := "unittest/v2-failing-bucket.bin"
+	key := "unittest/failing-bucket.bin"
 
-	err := fileService.UploadFileV2(ctx, key, src, testV2Params())
+	err := fileService.UploadFile(ctx, key, src, testParams())
 	if err == nil {
 		t.Fatal("expected an error with one permanently failing bucket")
 	}
@@ -176,12 +176,12 @@ func TestUploadFileV2_FailingBucketFailsAndCleansUp(t *testing.T) {
 	}
 }
 
-// TestUploadFileV2_GoroutineLeakOnFailure checks that a failed upload
-// leaves no goroutines behind: every pipe opened during uploadV2 is
+// TestUploadFile_GoroutineLeakOnFailure checks that a failed upload
+// leaves no goroutines behind: every pipe opened during upload is
 // closed and every shard-upload goroutine is waited for on every return
-// path (see uploadV2's closePipes).
-func TestUploadFileV2_GoroutineLeakOnFailure(t *testing.T) {
-	fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
+// path (see upload's closePipes).
+func TestUploadFile_GoroutineLeakOnFailure(t *testing.T) {
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
 	stores["bucket-b"].SetFailing(true)
 
@@ -189,7 +189,7 @@ func TestUploadFileV2_GoroutineLeakOnFailure(t *testing.T) {
 	baseline := runtime.NumGoroutine()
 
 	src := tempFileWithData(t, makeTestData(700))
-	if err := fileService.UploadFileV2(ctx, "unittest/v2-goroutine-leak.bin", src, testV2Params()); err == nil {
+	if err := fileService.UploadFile(ctx, "unittest/goroutine-leak.bin", src, testParams()); err == nil {
 		t.Fatal("expected an error with one permanently failing bucket")
 	}
 
@@ -214,12 +214,12 @@ func TestUploadFileV2_GoroutineLeakOnFailure(t *testing.T) {
 	}
 }
 
-// TestUploadFileV2_BucketRecoversWithinRetryLimit covers the "retry, then
+// TestUploadFile_BucketRecoversWithinRetryLimit covers the "retry, then
 // fail" half of the same design: a bucket that fails only at first, and
 // recovers before the shard retry limit is exhausted, must still let the
 // upload succeed.
-func TestUploadFileV2_BucketRecoversWithinRetryLimit(t *testing.T) {
-	fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
+func TestUploadFile_BucketRecoversWithinRetryLimit(t *testing.T) {
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
 
 	stores["bucket-b"].SetFailing(true)
@@ -230,10 +230,10 @@ func TestUploadFileV2_BucketRecoversWithinRetryLimit(t *testing.T) {
 
 	data := makeTestData(700)
 	src := tempFileWithData(t, data)
-	key := "unittest/v2-bucket-recovers.bin"
+	key := "unittest/bucket-recovers.bin"
 
-	if err := fileService.UploadFileV2(ctx, key, src, testV2Params()); err != nil {
-		t.Fatalf("UploadFileV2 with a bucket recovering within the retry limit: %v", err)
+	if err := fileService.UploadFile(ctx, key, src, testParams()); err != nil {
+		t.Fatalf("UploadFile with a bucket recovering within the retry limit: %v", err)
 	}
 
 	var out bytes.Buffer
@@ -281,8 +281,8 @@ func TestVersion2Placement_BucketAddedAfterUpload(t *testing.T) {
 
 	data := makeTestData(900)
 	key := "unittest/placement-bucket-added.bin"
-	if err := uploadSvc.UploadFileV2(ctx, key, tempFileWithData(t, data), testV2Params()); err != nil {
-		t.Fatalf("UploadFileV2: %v", err)
+	if err := uploadSvc.UploadFile(ctx, key, tempFileWithData(t, data), testParams()); err != nil {
+		t.Fatalf("UploadFile: %v", err)
 	}
 	meta, err := metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))
 	if err != nil {
@@ -334,8 +334,8 @@ func TestVersion2Placement_OneBucketRemoved_StillTolerable(t *testing.T) {
 
 	data := makeTestData(900)
 	key := "unittest/placement-one-bucket-gone.bin"
-	if err := uploadSvc.UploadFileV2(ctx, key, tempFileWithData(t, data), testV2Params()); err != nil {
-		t.Fatalf("UploadFileV2: %v", err)
+	if err := uploadSvc.UploadFile(ctx, key, tempFileWithData(t, data), testParams()); err != nil {
+		t.Fatalf("UploadFile: %v", err)
 	}
 
 	readSvc := newFileServiceWithStores(t, metadataRepo, map[string]*memstore.Store{"a": storeA, "c": storeC})
@@ -365,8 +365,8 @@ func TestVersion2Placement_TwoBucketsRemoved_FailsClearly(t *testing.T) {
 
 	data := makeTestData(900)
 	key := "unittest/placement-two-buckets-gone.bin"
-	if err := uploadSvc.UploadFileV2(ctx, key, tempFileWithData(t, data), testV2Params()); err != nil {
-		t.Fatalf("UploadFileV2: %v", err)
+	if err := uploadSvc.UploadFile(ctx, key, tempFileWithData(t, data), testParams()); err != nil {
+		t.Fatalf("UploadFile: %v", err)
 	}
 
 	readSvc := newFileServiceWithStores(t, metadataRepo, map[string]*memstore.Store{"a": storeA})
@@ -381,15 +381,15 @@ func TestVersion2Placement_TwoBucketsRemoved_FailsClearly(t *testing.T) {
 	}
 }
 
-func TestUploadFileV2_Overwrite(t *testing.T) {
-	fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b")
+func TestUploadFile_Overwrite(t *testing.T) {
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b")
 	ctx := context.Background()
-	key := "unittest/v2-overwrite.bin"
-	p := testV2Params()
+	key := "unittest/overwrite.bin"
+	p := testParams()
 
 	dataA := makeTestData(600)
-	if err := fileService.UploadFileV2(ctx, key, tempFileWithData(t, dataA), p); err != nil {
-		t.Fatalf("first UploadFileV2: %v", err)
+	if err := fileService.UploadFile(ctx, key, tempFileWithData(t, dataA), p); err != nil {
+		t.Fatalf("first UploadFile: %v", err)
 	}
 	metaA, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))
 	if err != nil {
@@ -397,8 +397,8 @@ func TestUploadFileV2_Overwrite(t *testing.T) {
 	}
 
 	dataB := makeTestData(1300)
-	if err := fileService.UploadFileV2(ctx, key, tempFileWithData(t, dataB), p); err != nil {
-		t.Fatalf("second UploadFileV2 (overwrite): %v", err)
+	if err := fileService.UploadFile(ctx, key, tempFileWithData(t, dataB), p); err != nil {
+		t.Fatalf("second UploadFile (overwrite): %v", err)
 	}
 	metaB, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))
 	if err != nil {
@@ -428,25 +428,25 @@ func TestUploadFileV2_Overwrite(t *testing.T) {
 	}
 }
 
-// TestUploadFileV2_OverwriteSurvivesFailedUpload checks that overwriting an
+// TestUploadFile_OverwriteSurvivesFailedUpload checks that overwriting an
 // existing key with an upload that then fails never destroys the old
 // object: the old upload's shards are only deleted after the new metadata
 // item has replaced the old one, and a failed upload never reaches that
 // point.
-func TestUploadFileV2_OverwriteSurvivesFailedUpload(t *testing.T) {
-	fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
+func TestUploadFile_OverwriteSurvivesFailedUpload(t *testing.T) {
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
-	key := "unittest/v2-overwrite-failed.bin"
-	p := testV2Params()
+	key := "unittest/overwrite-failed.bin"
+	p := testParams()
 
 	dataA := makeTestData(600)
-	if err := fileService.UploadFileV2(ctx, key, tempFileWithData(t, dataA), p); err != nil {
-		t.Fatalf("first UploadFileV2: %v", err)
+	if err := fileService.UploadFile(ctx, key, tempFileWithData(t, dataA), p); err != nil {
+		t.Fatalf("first UploadFile: %v", err)
 	}
 
 	stores["bucket-b"].SetFailing(true)
 	dataB := makeTestData(1300)
-	if err := fileService.UploadFileV2(ctx, key, tempFileWithData(t, dataB), p); err == nil {
+	if err := fileService.UploadFile(ctx, key, tempFileWithData(t, dataB), p); err == nil {
 		t.Fatal("expected the overwrite upload to fail with bucket-b permanently failing")
 	}
 	stores["bucket-b"].SetFailing(false)
@@ -460,8 +460,8 @@ func TestUploadFileV2_OverwriteSurvivesFailedUpload(t *testing.T) {
 	}
 }
 
-func TestUploadFileV2_CancelledContext(t *testing.T) {
-	fileService, _ := newTestFileServiceV2(t, "bucket-a", "bucket-b")
+func TestUploadFile_CancelledContext(t *testing.T) {
+	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -469,7 +469,7 @@ func TestUploadFileV2_CancelledContext(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- fileService.UploadFileV2(ctx, "unittest/v2-cancel.bin", src, testV2Params())
+		done <- fileService.UploadFile(ctx, "unittest/cancel.bin", src, testParams())
 	}()
 
 	select {
@@ -481,18 +481,18 @@ func TestUploadFileV2_CancelledContext(t *testing.T) {
 			t.Logf("upload error (expected to wrap context.Canceled, got): %v", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("UploadFileV2 did not return promptly for a cancelled context")
+		t.Fatal("UploadFile did not return promptly for a cancelled context")
 	}
 }
 
-func TestDownloadFileV2_CancelledContext(t *testing.T) {
-	fileService, _ := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
+func TestDownloadFile_CancelledContext(t *testing.T) {
+	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
 
-	key := "unittest/v2-download-cancel.bin"
+	key := "unittest/download-cancel.bin"
 	src := tempFileWithData(t, makeTestData(500))
-	if err := fileService.UploadFileV2(ctx, key, src, testV2Params()); err != nil {
-		t.Fatalf("UploadFileV2: %v", err)
+	if err := fileService.UploadFile(ctx, key, src, testParams()); err != nil {
+		t.Fatalf("UploadFile: %v", err)
 	}
 
 	cancelledCtx, cancel := context.WithCancel(context.Background())
@@ -519,7 +519,7 @@ func TestDownloadFileV2_CancelledContext(t *testing.T) {
 // rejected with a clear error instead of being read some other way: every
 // object this binary writes or accepts is version domain.FormatVersion.
 func TestDownloadFile_UnsupportedFormatVersionRejected(t *testing.T) {
-	fileService, _ := newTestFileServiceV2(t, "bucket-a", "bucket-b")
+	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b")
 	ctx := context.Background()
 
 	key := "unittest/unsupported-version.bin"
@@ -629,18 +629,18 @@ func TestObjectMetadata_ItemSizeIndependentOfObjectSize(t *testing.T) {
 	}
 }
 
-func TestUploadFileV2_RejectsEmptyFile(t *testing.T) {
-	fileService, _ := newTestFileServiceV2(t, "bucket-a", "bucket-b")
+func TestUploadFile_RejectsEmptyFile(t *testing.T) {
+	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b")
 	ctx := context.Background()
 	src := tempFileWithData(t, nil)
-	err := fileService.UploadFileV2(ctx, "unittest/v2-empty.bin", src, testV2Params())
+	err := fileService.UploadFile(ctx, "unittest/empty.bin", src, testParams())
 	if !errors.Is(err, zerrors.ErrEmptyFile) {
 		t.Fatalf("expected ErrEmptyFile, got %v", err)
 	}
 }
 
-func TestUploadFileV2_AllBucketsFailingFails(t *testing.T) {
-	fileService, stores := newTestFileServiceV2(t, "bucket-a", "bucket-b", "bucket-c")
+func TestUploadFile_AllBucketsFailingFails(t *testing.T) {
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
 
 	// Every bucket failing leaves no fallback that can ever succeed, for
@@ -650,37 +650,37 @@ func TestUploadFileV2_AllBucketsFailingFails(t *testing.T) {
 	}
 
 	src := tempFileWithData(t, makeTestData(500))
-	err := fileService.UploadFileV2(ctx, "unittest/v2-all-buckets-failing.bin", src, testV2Params())
+	err := fileService.UploadFile(ctx, "unittest/all-buckets-failing.bin", src, testParams())
 	if err == nil {
 		t.Fatal("expected an error with every bucket failing, got nil")
 	}
 }
 
-// TestUploadFileV2_NoBucketsConfigured checks that an upload with zero
+// TestUploadFile_NoBucketsConfigured checks that an upload with zero
 // registered buckets fails with a clear error instead of panicking on
 // the division ComputePlacement would otherwise need to do.
-func TestUploadFileV2_NoBucketsConfigured(t *testing.T) {
-	fileService, _ := newTestFileServiceV2(t) // no buckets
+func TestUploadFile_NoBucketsConfigured(t *testing.T) {
+	fileService, _ := newTestFileService(t) // no buckets
 	ctx := context.Background()
 
 	src := tempFileWithData(t, makeTestData(500))
-	err := fileService.UploadFileV2(ctx, "unittest/v2-no-buckets.bin", src, testV2Params())
+	err := fileService.UploadFile(ctx, "unittest/no-buckets.bin", src, testParams())
 	if !errors.Is(err, zerrors.ErrNoBucketsConfigured) {
 		t.Fatalf("expected ErrNoBucketsConfigured, got %v", err)
 	}
 }
 
-// TestUploadDownloadV2_StrategyStoredAndMismatchRejected checks that
+// TestUploadDownload_StrategyStoredAndMismatchRejected checks that
 // round_robin is stored on upload, and that an empty or unknown stored
 // strategy name is rejected by both download and delete with a clear
 // error.
-func TestUploadDownloadV2_StrategyStoredAndMismatchRejected(t *testing.T) {
-	fileService, _ := newTestFileServiceV2(t, "bucket-a", "bucket-b")
+func TestUploadDownload_StrategyStoredAndMismatchRejected(t *testing.T) {
+	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b")
 	ctx := context.Background()
 
-	key := "unittest/v2-strategy-stored.bin"
-	if err := fileService.UploadFileV2(ctx, key, tempFileWithData(t, makeTestData(500)), testV2Params()); err != nil {
-		t.Fatalf("UploadFileV2: %v", err)
+	key := "unittest/strategy-stored.bin"
+	if err := fileService.UploadFile(ctx, key, tempFileWithData(t, makeTestData(500)), testParams()); err != nil {
+		t.Fatalf("UploadFile: %v", err)
 	}
 	meta, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))
 	if err != nil {
@@ -691,9 +691,9 @@ func TestUploadDownloadV2_StrategyStoredAndMismatchRejected(t *testing.T) {
 	}
 
 	for i, bad := range []string{"", "no-such-strategy"} {
-		badKey := fmt.Sprintf("unittest/v2-bad-strategy-%d.bin", i)
-		if err := fileService.UploadFileV2(ctx, badKey, tempFileWithData(t, makeTestData(500)), testV2Params()); err != nil {
-			t.Fatalf("UploadFileV2: %v", err)
+		badKey := fmt.Sprintf("unittest/bad-strategy-%d.bin", i)
+		if err := fileService.UploadFile(ctx, badKey, tempFileWithData(t, makeTestData(500)), testParams()); err != nil {
+			t.Fatalf("UploadFile: %v", err)
 		}
 		m, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(badKey), baseOf(badKey))
 		if err != nil {
@@ -717,13 +717,13 @@ func TestUploadDownloadV2_StrategyStoredAndMismatchRejected(t *testing.T) {
 	}
 }
 
-// TestUploadDownloadV2_DownloadIgnoresConfiguredStrategy uploads with
+// TestUploadDownload_DownloadIgnoresConfiguredStrategy uploads with
 // strategyName "round_robin" and then downloads via a FileService
 // constructed with a different (unknown) configured strategyName:
 // resolveStrategy only ever consults meta.PlacementStrategy (the value
-// stored on the object), never s.strategyName (which UploadFileV2 uses
+// stored on the object), never s.strategyName (which UploadFile uses
 // only when writing new metadata), so the download must still succeed.
-func TestUploadDownloadV2_DownloadIgnoresConfiguredStrategy(t *testing.T) {
+func TestUploadDownload_DownloadIgnoresConfiguredStrategy(t *testing.T) {
 	placer := placement.NewRoundRobinPlacer()
 	for _, name := range []string{"bucket-a", "bucket-b", "bucket-c"} {
 		if err := placer.RegisterBucket(name, memstore.New(name, "s3")); err != nil {
@@ -736,8 +736,8 @@ func TestUploadDownloadV2_DownloadIgnoresConfiguredStrategy(t *testing.T) {
 	ctx := context.Background()
 	data := makeTestData(900)
 	key := "unittest/mixed-strategy.bin"
-	if err := uploadSvc.UploadFileV2(ctx, key, tempFileWithData(t, data), testV2Params()); err != nil {
-		t.Fatalf("UploadFileV2: %v", err)
+	if err := uploadSvc.UploadFile(ctx, key, tempFileWithData(t, data), testParams()); err != nil {
+		t.Fatalf("UploadFile: %v", err)
 	}
 
 	meta, err := metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))

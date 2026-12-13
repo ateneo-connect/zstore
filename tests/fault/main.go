@@ -77,7 +77,7 @@ func main() {
 		os.Exit(1)
 	}
 	if meta.FormatVersion != 2 {
-		fmt.Fprintf(os.Stderr, "fault: %s is not a version-2 object (FormatVersion=%d)\n", *key, meta.FormatVersion)
+		fmt.Fprintf(os.Stderr, "fault: %s has an unsupported format version (FormatVersion=%d)\n", *key, meta.FormatVersion)
 		os.Exit(1)
 	}
 
