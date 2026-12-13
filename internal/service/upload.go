@@ -41,11 +41,19 @@ const shardRetryLimit = 3
 const cleanupTimeout = 60 * time.Second
 
 // shardRetryBackoff is the delay before retry attempt n (n=2 is the first
-// retry, after the initial attempt 1). Short and linear: shard upload
-// failures are expected to be rare and transient, not worth an elaborate
-// backoff curve.
-func shardRetryBackoff(attempt int) time.Duration {
-	return time.Duration(attempt-1) * 50 * time.Millisecond
+// retry, after the initial attempt 1): 1s before the second attempt, 2s
+// before the third - fixed, not a flag. Exponential rather than the
+// previous 50ms/100ms so a short bucket outage has a real chance to clear
+// between attempts instead of exhausting all of them almost at once. A
+// package variable, not a constant, so tests in this package can replace
+// it and avoid actually sleeping for seconds.
+var shardRetryBackoff = func(attempt int) time.Duration {
+	switch attempt {
+	case 2:
+		return 1 * time.Second
+	default:
+		return 2 * time.Second
+	}
 }
 
 // UploadParams carries the knobs for the streaming upload path.
