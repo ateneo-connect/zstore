@@ -134,16 +134,29 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 
 	// The file's content never changes between attempts, so its hash is
 	// computed exactly once, concurrently with the first (and any later)
-	// attempt, rather than redone per attempt.
-	hashCh := make(chan string, 1)
-	hashErrCh := make(chan error, 1)
+	// attempt, rather than redone per attempt. hashCtx bounds how long
+	// this goroutine keeps reading: cancelling it stops the copy within
+	// one chunk (see ctxReader) instead of letting it read the rest of
+	// the file in the background after the upload has already failed.
+	// The deferred wait guarantees the goroutine has actually stopped
+	// before UploadFile returns, on every return path.
+	hashCtx, cancelHash := context.WithCancel(ctx)
+	hashDone := make(chan struct{})
+	var fileSHA string
+	var hashErr error
 	go func() {
+		defer close(hashDone)
 		h := sha256.New()
-		if _, err := io.Copy(h, io.NewSectionReader(f, 0, size)); err != nil {
-			hashErrCh <- err
+		src := &ctxReader{ctx: hashCtx, r: io.NewSectionReader(f, 0, size)}
+		if _, err := io.Copy(h, src); err != nil {
+			hashErr = err
 			return
 		}
-		hashCh <- hex.EncodeToString(h.Sum(nil))
+		fileSHA = hex.EncodeToString(h.Sum(nil))
+	}()
+	defer func() {
+		cancelHash()
+		<-hashDone
 	}()
 
 	var uploadID string
@@ -184,12 +197,10 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 		return fmt.Errorf("upload failed after %d attempts: %w", uploadRetryLimit, attemptErr)
 	}
 
-	var fileSHA string
-	select {
-	case fileSHA = <-hashCh:
-	case err := <-hashErrCh:
+	<-hashDone
+	if hashErr != nil {
 		s.cleanupFailedUpload(prefix, fileName, uploadID, seed, bucketNames, total)
-		return fmt.Errorf("compute file hash: %w", err)
+		return fmt.Errorf("compute file hash: %w", hashErr)
 	}
 
 	meta := domain.ObjectMetadata{
@@ -293,6 +304,21 @@ func (s *FileService) shardBucket(meta domain.ObjectMetadata, seed uint64, shard
 		return "", fmt.Errorf("object metadata has no recorded buckets")
 	}
 	return strat.ComputePlacement(bucketNamesFromRefs(meta.Buckets), seed, shard), nil
+}
+
+// ctxReader wraps r so a Read call fails once ctx is done, bounding how
+// much more a caller like io.Copy reads from r after cancellation to at
+// most one in-flight chunk.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c *ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 // uploadMeta carries the parameters one upload's encode/upload pass needs,

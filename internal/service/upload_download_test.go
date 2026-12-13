@@ -308,6 +308,47 @@ func TestUploadFile_EncodeStopsEarlyOnShardFailure(t *testing.T) {
 	}
 }
 
+// TestUploadFile_HashGoroutineStopsAndIsWaitedOn checks that the
+// background SHA-256 goroutine has actually stopped - not just "will
+// stop eventually" - by the time UploadFile returns an error, rather
+// than leaking a goroutine that keeps reading the rest of the file in
+// the background (see §4.8 / item 8a).
+func TestUploadFile_HashGoroutineStopsAndIsWaitedOn(t *testing.T) {
+	withUploadRetryBackoff(t, func(int) time.Duration { return 0 })
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
+	ctx := context.Background()
+	stores["bucket-b"].SetFailing(true)
+
+	data := makeTestData(4 * 1024 * 1024)
+	src := tempFileWithData(t, data)
+
+	runtime.GC()
+	baseline := runtime.NumGoroutine()
+
+	if err := fileService.UploadFile(ctx, "unittest/hash-goroutine.bin", src, testParams()); err == nil {
+		t.Fatal("expected an error with one permanently failing bucket")
+	}
+
+	// By the time UploadFile has returned, its hash goroutine must
+	// already have stopped - checked immediately, with no grace period,
+	// unlike TestUploadFile_GoroutineLeakOnFailure's polling loop.
+	runtime.GC()
+	if after := runtime.NumGoroutine(); after > baseline {
+		t.Errorf("goroutine count right after UploadFile returned = %d, want <= baseline %d (hash goroutine not waited for)", after, baseline)
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := fileService.WaitForCleanup(waitCtx); err != nil {
+		t.Fatalf("WaitForCleanup: %v", err)
+	}
+	for name, store := range stores {
+		if store.Len() != 0 {
+			t.Errorf("bucket %s should be empty after cleanup, has %d objects", name, store.Len())
+		}
+	}
+}
+
 // TestUploadFile_BucketRecoversWithinRetryLimit covers the "retry the
 // whole upload, then succeed" half of the same design: a bucket that
 // fails only on the first attempt, and recovers before the upload retry
