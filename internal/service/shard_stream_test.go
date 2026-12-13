@@ -81,6 +81,34 @@ func TestStallGuardReader_StalledReadFailsAfterTimeout(t *testing.T) {
 	}
 }
 
+// TestStallGuardReader_IdleBetweenReadsDoesNotCountAsStall covers S1: the
+// timer must run only across a Read call, not the gaps between them. A
+// consumer busy elsewhere (decoding a sibling shard's stripe, say) for
+// longer than the timeout must not get this shard cancelled out from
+// under it, as long as no single Read call itself ever stalls.
+func TestStallGuardReader_IdleBetweenReadsDoesNotCountAsStall(t *testing.T) {
+	data := []byte("abcdefgh")
+	rc := io.NopCloser(bytes.NewReader(data))
+	ctx, cancel := context.WithCancel(context.Background())
+	g := newStallGuardReader(rc, cancel, 30*time.Millisecond)
+	defer g.Close()
+
+	buf := make([]byte, 4)
+	if _, err := g.Read(buf); err != nil {
+		t.Fatalf("first Read: %v", err)
+	}
+
+	// Longer than the stall timeout, with no Read call in progress.
+	time.Sleep(100 * time.Millisecond)
+
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("context was cancelled during idle time between reads: %v", err)
+	}
+	if _, err := g.Read(buf); err != nil {
+		t.Fatalf("second Read after an idle period: %v", err)
+	}
+}
+
 func TestStallGuardReader_NormalReadsUnaffected(t *testing.T) {
 	data := []byte("hello world, this is a normal read with no stalls")
 	rc := io.NopCloser(bytes.NewReader(data))

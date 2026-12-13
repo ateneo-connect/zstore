@@ -185,12 +185,17 @@ func (s *formattedShardSource) Close() error {
 }
 
 // stallGuardReader wraps one ranged read's ReadCloser with a single timer
-// that cancels the underlying request's context if timeout passes between
-// reads, instead of hanging the whole download. cancel aborts the context
-// passed to OpenReader, so a stalled Read actually returns - as a read
-// error on that shard - rather than leaking the goroutine the backend's
-// SDK is blocked in forever. Read runs directly against the caller's
-// buffer: no per-read goroutine or scratch allocation.
+// that cancels the underlying request's context if timeout passes with a
+// Read actually in progress and producing nothing, instead of hanging the
+// whole download. The timer runs only across a Read call - reset just
+// before it starts, stopped the moment it returns - so time the consumer
+// spends doing anything else (decoding another shard's stripe, waiting
+// on a slower sibling read) is never counted as a stall on this one.
+// cancel aborts the context passed to OpenReader, so a stalled Read
+// actually returns - as a read error on that shard - rather than leaking
+// the goroutine the backend's SDK is blocked in forever. Read runs
+// directly against the caller's buffer: no per-read goroutine or scratch
+// allocation.
 type stallGuardReader struct {
 	rc      io.ReadCloser
 	cancel  context.CancelFunc
@@ -199,17 +204,21 @@ type stallGuardReader struct {
 }
 
 func newStallGuardReader(rc io.ReadCloser, cancel context.CancelFunc, timeout time.Duration) *stallGuardReader {
+	timer := time.AfterFunc(timeout, cancel)
+	timer.Stop()
 	return &stallGuardReader{
 		rc:      rc,
 		cancel:  cancel,
 		timeout: timeout,
-		timer:   time.AfterFunc(timeout, cancel),
+		timer:   timer,
 	}
 }
 
 func (g *stallGuardReader) Read(p []byte) (int, error) {
 	g.timer.Reset(g.timeout)
-	return g.rc.Read(p)
+	n, err := g.rc.Read(p)
+	g.timer.Stop()
+	return n, err
 }
 
 func (g *stallGuardReader) Close() error {
