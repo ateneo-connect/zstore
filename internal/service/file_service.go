@@ -40,21 +40,20 @@ type MetadataRepository interface {
 }
 
 type FileService struct {
-	// placer is the bucket registry: GetRepositoryForBucket, ListBuckets
-	// and (via cmd's initRepositories) RegisterBucket. Its own
-	// ComputePlacement is never called directly - see strategyName.
-	placer       placement.Placer
+	// registry resolves a bucket name (from upload, or from an object's
+	// own stored bucket list) to its repository, and lists every
+	// registered bucket - see bucketSnapshot. It holds no placement
+	// logic of its own; see strategyName.
+	registry     *placement.BucketRegistry
 	metadataRepo MetadataRepository
 
 	// strategyName is the configured placement strategy used for new
 	// uploads; see UploadFile. The placer that actually computes a new
 	// upload's placement is always resolveStrategy(strategyName) - built
-	// fresh from the registry, never placer's own ComputePlacement - so
-	// the strategy name stored with every object always matches the
-	// placer that computed its layout, even if placer happens to be
-	// constructed with some other strategy's placement logic. Download
-	// and delete use the strategy recorded on the object itself instead
-	// - see resolveStrategy.
+	// fresh from the strategy registry - so the strategy name stored with
+	// every object always matches the placer that computed its layout.
+	// Download and delete use the strategy recorded on the object itself
+	// instead - see resolveStrategy.
 	strategyName string
 
 	// strategyCache caches one placement.Placer instance per strategy
@@ -86,14 +85,15 @@ func (s *FileService) SetUnavailableBuckets(names []string) {
 	s.unavailableBuckets = append([]string(nil), names...)
 }
 
-// NewFileService creates a new FileService instance. strategyName is the
-// placement strategy (see internal/placement.Strategies) used for new
-// uploads; it is stored with every object UploadFile writes, so later
-// downloads and deletes can keep using it even if the configured strategy
-// changes.
-func NewFileService(placer placement.Placer, metadataRepo MetadataRepository, strategyName string) *FileService {
+// NewFileService creates a new FileService instance. registry is the
+// bucket registry built once by cmd from the configured buckets.
+// strategyName is the placement strategy (see internal/placement.Strategies)
+// used for new uploads; it is stored with every object UploadFile writes,
+// so later downloads and deletes can keep using it even if the configured
+// strategy changes.
+func NewFileService(registry *placement.BucketRegistry, metadataRepo MetadataRepository, strategyName string) *FileService {
 	return &FileService{
-		placer:       placer,
+		registry:     registry,
 		metadataRepo: metadataRepo,
 		strategyName: strategyName,
 	}

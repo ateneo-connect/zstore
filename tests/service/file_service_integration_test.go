@@ -35,7 +35,7 @@ func setupFileService(t *testing.T) *service.FileService {
 	}
 
 	factory := objectstore.NewObjectRepositoryFactory(cfg.AwsConfig, cfg.GcsClient)
-	placer := placement.NewRoundRobinPlacer()
+	registry := placement.NewBucketRegistry()
 
 	for bucketKey, bucketConfig := range cfg.Buckets {
 		repoConfig := objectstore.BucketConfig{
@@ -47,11 +47,11 @@ func setupFileService(t *testing.T) *service.FileService {
 		if err != nil {
 			t.Fatalf("Failed to create repository: %v", err)
 		}
-		placer.RegisterBucket(bucketKey, repo)
+		registry.RegisterBucket(bucketKey, repo)
 	}
 
 	metadataRepository := db.NewMetadataRepository(dynamoDb.Client, cfg.DynamoDBTable)
-	return service.NewFileService(placer, &metadataRepository, placement.RoundRobinStrategy)
+	return service.NewFileService(registry, &metadataRepository, placement.RoundRobinStrategy)
 }
 
 // uploadParams returns the fixed upload shape every test in this file

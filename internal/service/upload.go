@@ -324,7 +324,7 @@ func (s *FileService) bucketSnapshot() ([]domain.BucketRef, error) {
 	names := s.sortedBucketNames()
 	refs := make([]domain.BucketRef, 0, len(names))
 	for _, name := range names {
-		repo, err := s.placer.GetRepositoryForBucket(name)
+		repo, err := s.registry.GetRepositoryForBucket(name)
 		if err != nil {
 			return nil, err
 		}
@@ -334,7 +334,7 @@ func (s *FileService) bucketSnapshot() ([]domain.BucketRef, error) {
 }
 
 func (s *FileService) sortedBucketNames() []string {
-	names := append([]string(nil), s.placer.ListBuckets()...)
+	names := append([]string(nil), s.registry.ListBuckets()...)
 	sort.Strings(names)
 	return names
 }
@@ -490,7 +490,7 @@ func (s *FileService) upload(ctx context.Context, m uploadMeta) error {
 
 	for i := 0; i < total; i++ {
 		bucketName := strat.ComputePlacement(m.bucketNames, m.seed, i)
-		repo, err := s.placer.GetRepositoryForBucket(bucketName)
+		repo, err := s.registry.GetRepositoryForBucket(bucketName)
 		if err != nil {
 			fail(fmt.Errorf("shard %d: bucket %q: %w", i, bucketName, err))
 			break
@@ -589,7 +589,7 @@ func (s *FileService) deleteUploadAttemptShards(ctx context.Context, prefix, fil
 
 	for shard := 0; shard < total; shard++ {
 		bucketName := strat.ComputePlacement(bucketNames, seed, shard)
-		repo, err := s.placer.GetRepositoryForBucket(bucketName)
+		repo, err := s.registry.GetRepositoryForBucket(bucketName)
 		if err != nil {
 			log.Warnf("cleanup of failed upload %s shard %d: bucket %q unavailable: %v", uploadID, shard, bucketName, err)
 			continue
@@ -669,6 +669,6 @@ func (s *FileService) resolveShardRepo(meta domain.ObjectMetadata, seed uint64, 
 	if err != nil {
 		return nil, "", err
 	}
-	repo, err := s.placer.GetRepositoryForBucket(bucketName)
+	repo, err := s.registry.GetRepositoryForBucket(bucketName)
 	return repo, bucketName, err
 }

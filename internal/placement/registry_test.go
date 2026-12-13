@@ -54,9 +54,10 @@ func TestStrategies_Sorted(t *testing.T) {
 // TestContract_AllStrategies loops over every registered placement
 // strategy and checks the properties ComputePlacement must hold for any
 // of them: determinism, results drawn only from the given bucket list,
-// distinct buckets per shard when there are enough buckets, and no
-// dependence on which buckets (if any) happen to be registered on the
-// instance.
+// and distinct buckets per shard when there are enough buckets. Placer
+// implementations are stateless (see BucketRegistry, which holds the
+// actual buckets), so there is no registered-bucket state to vary and
+// check independence from.
 func TestContract_AllStrategies(t *testing.T) {
 	for _, name := range Strategies() {
 		name := name
@@ -93,21 +94,18 @@ func TestContract_AllStrategies(t *testing.T) {
 				t.Errorf("%s: expected %d distinct buckets across %d shards (n >= k+m), got %d: %v", name, len(buckets), len(buckets), len(seen), seen)
 			}
 
-			// A fresh instance, with buckets registered on it that have
-			// nothing to do with the placement call's own bucket list,
-			// must compute the exact same placement.
+			// A second, independently constructed instance must compute
+			// the exact same placement: ComputePlacement depends only on
+			// its arguments, never on any state of the instance.
 			p2, err := New(name)
 			if err != nil {
 				t.Fatalf("New(%q): %v", name, err)
-			}
-			for _, b := range buckets {
-				_ = p2.RegisterBucket(b, nil)
 			}
 			for shard := 0; shard < len(buckets); shard++ {
 				got1 := p1.ComputePlacement(buckets, 7, shard)
 				got2 := p2.ComputePlacement(buckets, 7, shard)
 				if got1 != got2 {
-					t.Errorf("%s: ComputePlacement depends on registered buckets: %q vs %q", name, got1, got2)
+					t.Errorf("%s: two instances disagree on ComputePlacement: %q vs %q", name, got1, got2)
 				}
 			}
 		})

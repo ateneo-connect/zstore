@@ -204,7 +204,7 @@ func (s *FileService) buildShardSources(ctx context.Context, meta domain.ObjectM
 			srcs[shard] = missingShardSource{err: fmt.Errorf("%s", note)}
 			continue
 		}
-		repo, err := s.placer.GetRepositoryForBucket(bucketName)
+		repo, err := s.registry.GetRepositoryForBucket(bucketName)
 		if err != nil {
 			note := fmt.Sprintf("shard %d: bucket %q: %v", shard, bucketName, err)
 			unavailable = append(unavailable, note)

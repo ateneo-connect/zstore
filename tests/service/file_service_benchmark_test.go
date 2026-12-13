@@ -33,7 +33,7 @@ func setupTestServices(b *testing.B) (*service.FileService, *service.RawFileServ
 	}
 
 	factory := objectstore.NewObjectRepositoryFactory(cfg.AwsConfig, cfg.GcsClient)
-	placer := placement.NewRoundRobinPlacer()
+	registry := placement.NewBucketRegistry()
 
 	for bucketKey, bucketConfig := range cfg.Buckets {
 		repoConfig := objectstore.BucketConfig{
@@ -45,11 +45,11 @@ func setupTestServices(b *testing.B) (*service.FileService, *service.RawFileServ
 		if err != nil {
 			b.Fatalf("Failed to create repository: %v", err)
 		}
-		placer.RegisterBucket(bucketKey, repo)
+		registry.RegisterBucket(bucketKey, repo)
 	}
 
 	metadataRepository := db.NewMetadataRepository(dynamoDb.Client, cfg.DynamoDBTable)
-	fileService := service.NewFileService(placer, &metadataRepository, placement.RoundRobinStrategy)
+	fileService := service.NewFileService(registry, &metadataRepository, placement.RoundRobinStrategy)
 	rawFileService := service.NewRawFileService(factory)
 
 	return fileService, rawFileService, cfg

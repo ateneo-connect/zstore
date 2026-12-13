@@ -33,15 +33,15 @@ const (
 
 var (
 	cfg            *config.Config
-	placer         placement.Placer
+	bucketRegistry *placement.BucketRegistry
 	fileService    *service.FileService
 	rawFileService *service.RawFileService
 	configPath     string
 
 	// placementErr holds an unknown --placement-strategy error from
 	// initConfig, deferred rather than fatal there: init, down and
-	// debug don't need a working placer and must still run. requireBuckets
-	// reports it for the commands that do.
+	// debug don't need a working bucket registry and must still run.
+	// requireBuckets reports it for the commands that do.
 	placementErr error
 )
 
@@ -169,10 +169,10 @@ func initConfig() {
 	}
 
 	// An unknown --placement-strategy is deferred, not fatal here: init,
-	// down and debug don't need a working placer and must still run.
-	// requireBuckets reports placementErr for the commands that do.
+	// down and debug don't need a working bucket registry and must still
+	// run. requireBuckets reports placementErr for the commands that do.
 	var unavailableBuckets []string
-	placer, unavailableBuckets, placementErr = initRepositories(cfg.PlacementStrategy, cfg.AwsConfig, cfg.GcsClient, cfg.Buckets)
+	bucketRegistry, unavailableBuckets, placementErr = initRepositories(cfg.PlacementStrategy, cfg.AwsConfig, cfg.GcsClient, cfg.Buckets)
 
 	metadataRepository := db.NewMetadataRepository(dynamoDb.Client, cfg.DynamoDBTable)
 
@@ -180,7 +180,7 @@ func initConfig() {
 	factory := objectstore.NewObjectRepositoryFactory(cfg.AwsConfig, cfg.GcsClient)
 
 	if placementErr == nil {
-		fileService = service.NewFileService(placer, &metadataRepository, cfg.PlacementStrategy)
+		fileService = service.NewFileService(bucketRegistry, &metadataRepository, cfg.PlacementStrategy)
 		// A bucket that failed to build still reduces upload durability
 		// even though download and delete only need the buckets a given
 		// object's shards actually live on - see UploadFile's own check.
@@ -189,20 +189,21 @@ func initConfig() {
 	rawFileService = service.NewRawFileService(factory)
 }
 
-// initRepositories builds the configured placement strategy (failing fast
-// on an unknown name, listing the valid ones), registers it with every
-// configured bucket that built successfully, and names every one that
-// didn't.
-func initRepositories(strategyName string, awsConfig aws.Config, gcsClient *storage.Client, buckets map[string]config.BucketConfig) (placement.Placer, []string, error) {
-	placer, err := placement.New(strategyName)
-	if err != nil {
+// initRepositories validates the configured placement strategy name
+// (failing fast on an unknown one, listing the valid ones - see
+// placement.New), builds a BucketRegistry, registers every configured
+// bucket that built successfully, and names every one that didn't.
+func initRepositories(strategyName string, awsConfig aws.Config, gcsClient *storage.Client, buckets map[string]config.BucketConfig) (*placement.BucketRegistry, []string, error) {
+	if _, err := placement.New(strategyName); err != nil {
 		return nil, nil, err
 	}
+
+	registry := placement.NewBucketRegistry()
 
 	// Create factory that can build S3 and GCS repositories
 	factory := objectstore.NewObjectRepositoryFactory(awsConfig, gcsClient)
 
-	// Register each configured bucket with the placer
+	// Register each configured bucket with the registry
 	var unavailable []string
 	for bucketKey, bucketConfig := range buckets {
 		repo, err := createRepository(factory, bucketKey, bucketConfig)
@@ -212,11 +213,11 @@ func initRepositories(strategyName string, awsConfig aws.Config, gcsClient *stor
 			unavailable = append(unavailable, bucketKey)
 			continue
 		}
-		placer.RegisterBucket(bucketKey, repo)
+		registry.RegisterBucket(bucketKey, repo)
 	}
 	sort.Strings(unavailable)
 
-	return placer, unavailable, nil
+	return registry, unavailable, nil
 }
 
 // createRepository creates a single repository from bucket configuration.
@@ -262,7 +263,7 @@ func bucketsError() error {
 	if placementErr != nil {
 		return placementErr
 	}
-	if placer == nil || len(placer.ListBuckets()) == 0 {
+	if bucketRegistry == nil || len(bucketRegistry.ListBuckets()) == 0 {
 		return zerrors.ErrNoBucketsConfigured
 	}
 	return nil

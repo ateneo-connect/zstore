@@ -117,18 +117,18 @@ func listPartialFiles(t *testing.T, dir string) []string {
 // directly rather than taking it as a parameter.
 func withTestFileService(t *testing.T) (*service.FileService, map[string]*memstore.Store) {
 	t.Helper()
-	placer := placement.NewRoundRobinPlacer()
+	registry := placement.NewBucketRegistry()
 	stores := map[string]*memstore.Store{
 		"bucket-a": memstore.New("bucket-a", "s3"),
 		"bucket-b": memstore.New("bucket-b", "s3"),
 		"bucket-c": memstore.New("bucket-c", "s3"),
 	}
 	for name, store := range stores {
-		if err := placer.RegisterBucket(name, store); err != nil {
+		if err := registry.RegisterBucket(name, store); err != nil {
 			t.Fatalf("register bucket %s: %v", name, err)
 		}
 	}
-	svc := service.NewFileService(placer, newMemMetadataRepo(), placement.RoundRobinStrategy)
+	svc := service.NewFileService(registry, newMemMetadataRepo(), placement.RoundRobinStrategy)
 
 	prev := fileService
 	fileService = svc

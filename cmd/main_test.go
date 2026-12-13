@@ -21,7 +21,7 @@ func TestInitRepositories_NamesBucketsThatFailedToBuild(t *testing.T) {
 		"bad":  {BucketName: "bad-bucket", Platform: "ftp"},
 	}
 
-	placer, unavailable, err := initRepositories("round_robin", aws.Config{}, nil, buckets)
+	registry, unavailable, err := initRepositories("round_robin", aws.Config{}, nil, buckets)
 	if err != nil {
 		t.Fatalf("initRepositories: %v", err)
 	}
@@ -29,30 +29,30 @@ func TestInitRepositories_NamesBucketsThatFailedToBuild(t *testing.T) {
 		t.Errorf("unavailable = %v, want [bad]", unavailable)
 	}
 
-	names := placer.ListBuckets()
+	names := registry.ListBuckets()
 	if len(names) != 1 || names[0] != "good" {
 		t.Errorf("registered buckets = %v, want [good]", names)
 	}
 }
 
 // TestInitRepositories_AllBucketsFail checks that every configured
-// bucket can fail at once, naming all of them, with the placer left
-// registered with none.
+// bucket can fail at once, naming all of them, with the registry left
+// with none registered.
 func TestInitRepositories_AllBucketsFail(t *testing.T) {
 	buckets := map[string]config.BucketConfig{
 		"bad-a": {BucketName: "a", Platform: "ftp"},
 		"bad-b": {BucketName: "b", Platform: "sftp"},
 	}
 
-	placer, unavailable, err := initRepositories("round_robin", aws.Config{}, nil, buckets)
+	registry, unavailable, err := initRepositories("round_robin", aws.Config{}, nil, buckets)
 	if err != nil {
 		t.Fatalf("initRepositories: %v", err)
 	}
 	if len(unavailable) != 2 {
 		t.Errorf("unavailable = %v, want 2 entries", unavailable)
 	}
-	if len(placer.ListBuckets()) != 0 {
-		t.Errorf("expected no registered buckets, got %v", placer.ListBuckets())
+	if len(registry.ListBuckets()) != 0 {
+		t.Errorf("expected no registered buckets, got %v", registry.ListBuckets())
 	}
 }
 
@@ -68,12 +68,12 @@ func TestInitRepositories_UnknownStrategyReturnsError(t *testing.T) {
 	}
 }
 
-// withPlacementState saves and restores the package-level placer and
-// placementErr vars around a test that needs to set them directly.
+// withPlacementState saves and restores the package-level bucketRegistry
+// and placementErr vars around a test that needs to set them directly.
 func withPlacementState(t *testing.T) {
 	t.Helper()
-	prevPlacer, prevErr := placer, placementErr
-	t.Cleanup(func() { placer, placementErr = prevPlacer, prevErr })
+	prevRegistry, prevErr := bucketRegistry, placementErr
+	t.Cleanup(func() { bucketRegistry, placementErr = prevRegistry, prevErr })
 }
 
 // TestBucketsError covers S9/requireBuckets: a deferred placement-
@@ -82,18 +82,18 @@ func withPlacementState(t *testing.T) {
 func TestBucketsError(t *testing.T) {
 	withPlacementState(t)
 
-	placer, placementErr = nil, errors.New("unknown placement strategy: bogus")
+	bucketRegistry, placementErr = nil, errors.New("unknown placement strategy: bogus")
 	if err := bucketsError(); err != placementErr {
 		t.Errorf("bucketsError() = %v, want the placement error", err)
 	}
 
 	placementErr = nil
-	placer = placement.NewRoundRobinPlacer()
+	bucketRegistry = placement.NewBucketRegistry()
 	if err := bucketsError(); !errors.Is(err, zerrors.ErrNoBucketsConfigured) {
 		t.Errorf("bucketsError() with zero registered buckets = %v, want ErrNoBucketsConfigured", err)
 	}
 
-	if err := placer.RegisterBucket("bucket-a", nil); err != nil {
+	if err := bucketRegistry.RegisterBucket("bucket-a", nil); err != nil {
 		t.Fatalf("RegisterBucket: %v", err)
 	}
 	if err := bucketsError(); err != nil {
