@@ -176,7 +176,7 @@ var uploadCmd = &cobra.Command{
 			os.Exit(1)
 		}
 
-		if err := uploadFile(context.Background(), key, file, stat.Size(), service.UploadParams{
+		if err := uploadFile(rootCtx, key, file, stat.Size(), service.UploadParams{
 			DataShards:   dataShards,
 			ParityShards: parityShards,
 			BlockSize:    defaultBlockSize,
@@ -277,7 +277,7 @@ var uploadRawCmd = &cobra.Command{
 				fmt.Fprintf(os.Stderr, "Error: --region flag is required for S3 operations\n")
 				os.Exit(1)
 			}
-			err = rawFileService.UploadToRepository(context.Background(), bucket, key, src, objectstore.S3Type, region)
+			err = rawFileService.UploadToRepository(rootCtx, bucket, key, src, objectstore.S3Type, region)
 			if err != nil {
 				if bar != nil {
 					bar.Exit()
@@ -290,7 +290,7 @@ var uploadRawCmd = &cobra.Command{
 			}
 			fmt.Printf("File uploaded successfully: %s -> s3://%s/%s\n", filePath, bucket, key)
 		} else {
-			err = rawFileService.UploadToRepository(context.Background(), bucket, key, src, objectstore.GCSType, "")
+			err = rawFileService.UploadToRepository(rootCtx, bucket, key, src, objectstore.GCSType, "")
 			if err != nil {
 				if bar != nil {
 					bar.Exit()
@@ -439,7 +439,7 @@ var downloadCmd = &cobra.Command{
 			os.Exit(1)
 		}
 
-		if err := downloadToFile(context.Background(), key, outputPath, quiet); err != nil {
+		if err := downloadToFile(rootCtx, key, outputPath, quiet); err != nil {
 			fmt.Fprintf(os.Stderr, "Error downloading file: %v\n", err)
 			os.Exit(1)
 		}
@@ -510,9 +510,9 @@ var downloadRawCmd = &cobra.Command{
 				fmt.Fprintf(os.Stderr, "Error: --region flag is required for S3 operations\n")
 				os.Exit(1)
 			}
-			err = rawFileService.DownloadFromRepository(context.Background(), bucket, key, dest, objectstore.S3Type, region)
+			err = rawFileService.DownloadFromRepository(rootCtx, bucket, key, dest, objectstore.S3Type, region)
 		} else {
-			err = rawFileService.DownloadFromRepository(context.Background(), bucket, key, dest, objectstore.GCSType, "")
+			err = rawFileService.DownloadFromRepository(rootCtx, bucket, key, dest, objectstore.GCSType, "")
 		}
 
 		if err != nil {
@@ -562,7 +562,7 @@ var deleteCmd = &cobra.Command{
 			os.Exit(1)
 		}
 
-		err = fileService.DeleteFile(context.Background(), key)
+		err = fileService.DeleteFile(rootCtx, key)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error deleting file: %v\n", err)
 			os.Exit(1)
@@ -604,9 +604,9 @@ var deleteRawCmd = &cobra.Command{
 				fmt.Fprintf(os.Stderr, "Error: --region flag is required for S3 operations\n")
 				os.Exit(1)
 			}
-			err = rawFileService.DeleteFromRepository(context.Background(), bucket, key, objectstore.S3Type, region)
+			err = rawFileService.DeleteFromRepository(rootCtx, bucket, key, objectstore.S3Type, region)
 		} else {
-			err = rawFileService.DeleteFromRepository(context.Background(), bucket, key, objectstore.GCSType, "")
+			err = rawFileService.DeleteFromRepository(rootCtx, bucket, key, objectstore.GCSType, "")
 		}
 
 		if err != nil {
@@ -635,7 +635,7 @@ var listCmd = &cobra.Command{
 		// Remove trailing slash for consistent prefix matching
 		prefix = listingPrefix(strings.TrimSuffix(prefix, "/"))
 
-		files, err := fileService.ListFiles(context.Background(), prefix)
+		files, err := fileService.ListFiles(rootCtx, prefix)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error listing files: %v\n", err)
 			os.Exit(1)

@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"sort"
 	"strings"
+	"syscall"
 
 	"cloud.google.com/go/storage"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -33,6 +35,17 @@ var (
 	// debug don't need a working bucket registry and must still run.
 	// requireBuckets reports it for the commands that do.
 	placementErr error
+
+	// rootCtx is cancelled on SIGINT or SIGTERM (see main) and used by
+	// every command instead of context.Background(), so Ctrl-C actually
+	// cancels an in-flight upload or download - which then cleans up
+	// after itself (shards, S3 multipart uploads, the download's
+	// .partial file) - rather than leaving the process to be killed
+	// outright. A best-effort cleanup step that must survive the
+	// cancellation that triggered it (the upload CLI's WaitForCleanup
+	// call) still derives its own context from context.Background(), not
+	// this one.
+	rootCtx context.Context
 )
 
 var rootCmd = &cobra.Command{
@@ -120,7 +133,7 @@ func runInitCommand(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	if err := dynamoDb.MigrateDb(context.Background()); err != nil {
+	if err := dynamoDb.MigrateDb(rootCtx); err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to migrate the database: %v\n", err)
 		os.Exit(1)
 	}
@@ -136,7 +149,7 @@ func runDownCommand(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	if err := dynamoDb.MigrateDown(context.Background()); err != nil {
+	if err := dynamoDb.MigrateDown(rootCtx); err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to roll back migrations: %v\n", err)
 		os.Exit(1)
 	}
@@ -262,6 +275,10 @@ func addCommands() {
 }
 
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	rootCtx = ctx
+
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
