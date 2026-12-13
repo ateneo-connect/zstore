@@ -1427,12 +1427,14 @@ func TestObjectMetadata_ItemSizeIndependentOfObjectSize(t *testing.T) {
 	}
 }
 
-// TestUploadFile_RootLevelKey_ListableAtEmptyPrefix covers S8: a key
-// with no directory component ("zs://file") must round trip and be
-// found by ListFiles(ctx, "") (what "list zs://" queries), not stored
-// under a stray "." prefix that only path.Dir without normalization
-// would produce.
-func TestUploadFile_RootLevelKey_ListableAtEmptyPrefix(t *testing.T) {
+// TestUploadFile_RootLevelKey_ListableAtRootPrefix covers S8: a key
+// with no directory component ("zs://file") must round trip, and be
+// found by ListFiles(ctx, domain.RootPrefix) - what cmd's listCmd
+// queries for "list zs://", since DynamoDB's prefix hash key can never
+// be stored as "". It must not use backslashes or any other
+// filepath-ism either, which path.Dir/path.Base (vs. the OS-specific
+// filepath package) already guarantees.
+func TestUploadFile_RootLevelKey_ListableAtRootPrefix(t *testing.T) {
 	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
 	ctx := context.Background()
 
@@ -1450,18 +1452,18 @@ func TestUploadFile_RootLevelKey_ListableAtEmptyPrefix(t *testing.T) {
 		t.Fatal("round trip mismatch")
 	}
 
-	metas, err := fileService.ListFiles(ctx, "")
+	metas, err := fileService.ListFiles(ctx, domain.RootPrefix)
 	if err != nil {
 		t.Fatalf("ListFiles: %v", err)
 	}
 	var found bool
 	for _, m := range metas {
-		if m.Prefix == "" && m.FileName == key {
+		if m.Prefix == domain.RootPrefix && m.FileName == key {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("expected %q to be listed at the empty prefix, got metadata: %+v", key, metas)
+		t.Errorf("expected %q to be listed at the root prefix, got metadata: %+v", key, metas)
 	}
 
 	if err := fileService.DeleteFile(ctx, key); err != nil {

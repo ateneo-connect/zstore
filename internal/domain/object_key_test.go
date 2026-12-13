@@ -16,9 +16,9 @@ func TestSplitKey(t *testing.T) {
 	}{
 		{"data/sub/big.bin", "data/sub", "big.bin"},
 		{"data/big.bin", "data", "big.bin"},
-		// No directory component: prefix must be "", not path.Dir's
-		// "." - otherwise ListMetadataByPrefix(ctx, "") never finds it.
-		{"big.bin", "", "big.bin"},
+		// No directory component: prefix is RootPrefix ("."), never "" -
+		// DynamoDB's hash key can't be an empty string.
+		{"big.bin", RootPrefix, "big.bin"},
 	}
 	for _, c := range cases {
 		prefix, fileName := SplitKey(c.key)

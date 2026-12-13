@@ -6,6 +6,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/zzenonn/zstore/internal/config"
+	"github.com/zzenonn/zstore/internal/domain"
 	zerrors "github.com/zzenonn/zstore/internal/errors"
 	"github.com/zzenonn/zstore/internal/placement"
 )
@@ -98,6 +99,20 @@ func TestBucketsError(t *testing.T) {
 	}
 	if err := bucketsError(); err != nil {
 		t.Errorf("bucketsError() with a registered bucket = %v, want nil", err)
+	}
+}
+
+// TestListingPrefix covers S8: a request for the bucket root ("" after
+// parsing zs://) must query domain.RootPrefix, the prefix a root-level
+// object is actually stored under, since DynamoDB's prefix hash key
+// can never be an empty string. Any other prefix passes through
+// unchanged.
+func TestListingPrefix(t *testing.T) {
+	if got, want := listingPrefix(""), domain.RootPrefix; got != want {
+		t.Errorf("listingPrefix(%q) = %q, want %q", "", got, want)
+	}
+	if got, want := listingPrefix("data/sub"), "data/sub"; got != want {
+		t.Errorf("listingPrefix(%q) = %q, want %q", "data/sub", got, want)
 	}
 }
 

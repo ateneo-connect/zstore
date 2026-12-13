@@ -15,6 +15,7 @@ import (
 	"github.com/schollz/progressbar/v3"
 	"github.com/spf13/cobra"
 	"github.com/zzenonn/zstore/internal/config"
+	"github.com/zzenonn/zstore/internal/domain"
 	"github.com/zzenonn/zstore/internal/repository/objectstore"
 	"github.com/zzenonn/zstore/internal/service"
 )
@@ -64,6 +65,17 @@ func parseZsURL(zsURL string) (string, error) {
 		return "", fmt.Errorf("URL must start with zs://")
 	}
 	return strings.TrimPrefix(zsURL, "zs://"), nil
+}
+
+// listingPrefix maps a prefix parsed from a zs:// URL to what ListFiles
+// must actually be queried with: a request for the bucket root ("")
+// becomes domain.RootPrefix, the prefix a root-level object is actually
+// stored under - DynamoDB's prefix hash key can never be stored as "".
+func listingPrefix(parsed string) string {
+	if parsed == "" {
+		return domain.RootPrefix
+	}
+	return parsed
 }
 
 // parseS3URL parses an s3:// URL and returns the bucket and key
@@ -615,7 +627,7 @@ var listCmd = &cobra.Command{
 		}
 
 		// Remove trailing slash for consistent prefix matching
-		prefix = strings.TrimSuffix(prefix, "/")
+		prefix = listingPrefix(strings.TrimSuffix(prefix, "/"))
 
 		files, err := fileService.ListFiles(context.Background(), prefix)
 		if err != nil {
