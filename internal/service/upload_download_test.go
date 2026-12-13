@@ -797,6 +797,64 @@ func TestUploadFile_RetryCleansUpFailedAttemptBeforeNextAttempt(t *testing.T) {
 	}
 }
 
+// delayedDeleteRepo wraps a *memstore.Store but blocks every Delete call
+// until proceed is closed, so a test can cancel a caller context while
+// cleanup is still in flight before letting the delete actually run.
+type delayedDeleteRepo struct {
+	*memstore.Store
+	proceed chan struct{}
+}
+
+func (r *delayedDeleteRepo) Delete(ctx context.Context, key string) error {
+	<-r.proceed
+	return r.Store.Delete(ctx, key)
+}
+
+// TestCleanupFailedUploadNow_SurvivesCallerContextCancel covers S2: if
+// the caller cancels its context while cleanupFailedUploadNow is still
+// deleting a failed attempt's shards between retries, the cleanup must
+// still run to completion (bounded by cleanupTimeout) rather than abort
+// and leave those shards behind - the retry loop has already given up by
+// then and never schedules its own background cleanup for them.
+func TestCleanupFailedUploadNow_SurvivesCallerContextCancel(t *testing.T) {
+	registry := placement.NewBucketRegistry()
+	store := memstore.New("bucket-a", "s3")
+	proceed := make(chan struct{})
+	delayed := &delayedDeleteRepo{Store: store, proceed: proceed}
+	if err := registry.RegisterBucket("bucket-a", delayed); err != nil {
+		t.Fatalf("register bucket-a: %v", err)
+	}
+	fileService := NewFileService(registry, newMemMetadataRepo(), placement.RoundRobinStrategy)
+
+	key := domain.ShardKey("unittest", "f.bin", "upid", 0)
+	store.Put(key, []byte("shard data"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		fileService.cleanupFailedUploadNow(ctx, "unittest", "f.bin", "upid", 0, []string{"bucket-a"}, 1)
+		close(done)
+	}()
+
+	// Give the goroutine time to actually call Delete and block on
+	// proceed before cancelling - the race detector, not a fixed sleep,
+	// is what actually matters for correctness here; this only needs to
+	// be long enough in practice.
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	close(proceed)
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cleanupFailedUploadNow did not return")
+	}
+
+	if store.Has(key) {
+		t.Error("expected the shard to be deleted despite the caller's context being cancelled while cleanup was in flight")
+	}
+}
+
 // slowConsumerRepo reads the body in bursts and pauses between them, like
 // a multipart uploader that fills a part buffer and then blocks while the
 // part is PUT. Bytes keep flowing; nothing is stalled - the old per-Write

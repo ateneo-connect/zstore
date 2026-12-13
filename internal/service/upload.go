@@ -601,8 +601,14 @@ func (s *FileService) cleanupFailedUpload(prefix, fileName, uploadID string, see
 // bounded by cleanupTimeout, before UploadFile's retry loop starts the
 // next attempt. Unlike cleanupFailedUpload, this blocks the caller: it is
 // only for an attempt that is about to be retried, not the final failure.
+// It runs on context.WithoutCancel(ctx): if the caller cancels while this
+// is in flight, the cleanup still runs to completion (bounded by
+// cleanupTimeout) rather than aborting and leaving the failed attempt's
+// shards behind with nothing left to clean them up, since the retry loop
+// gives up (returning ctx.Err()) without scheduling the usual background
+// cleanup in that case.
 func (s *FileService) cleanupFailedUploadNow(ctx context.Context, prefix, fileName, uploadID string, seed uint64, bucketNames []string, total int) {
-	cctx, cancel := context.WithTimeout(ctx, cleanupTimeout)
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
 	s.deleteUploadAttemptShards(cctx, prefix, fileName, uploadID, seed, bucketNames, total)
 }
