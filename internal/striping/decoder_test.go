@@ -558,3 +558,145 @@ func TestDecode_PermanentFailureStaysRetired(t *testing.T) {
 		t.Fatal("round trip mismatch with one permanently failing shard")
 	}
 }
+
+// flakySource fails with a plain (non-checksum) error only at the listed
+// stripes, and with a checksum error at others; healthy otherwise.
+type flakySource struct {
+	blocks   [][]byte
+	plainBad map[uint64]bool
+	csumBad  map[uint64]bool
+}
+
+func (s *flakySource) ReadBlock(idx uint64, buf []byte) error {
+	if s.plainBad[idx] {
+		return errors.New("transient: connection reset")
+	}
+	if s.csumBad[idx] {
+		return fmt.Errorf("block %d: %w", idx, zerrors.ErrBlockChecksum)
+	}
+	copy(buf, s.blocks[idx])
+	return nil
+}
+
+// TestGoldfish_TransientFailureRetiresHealthyShardForever covers C5: one
+// transient failure (at stripe 0) on shard 0 must not retire it for
+// good - at stripe 5, two other shards have checksum misses, and shard
+// 0 (healthy again since stripe 0) is the only thing that can fill the
+// gap. Each stripe has at most parity_shards (2) unreadable blocks, so
+// Decode must succeed.
+func TestGoldfish_TransientFailureRetiresHealthyShardForever(t *testing.T) {
+	d, p, bs := 4, 2, 16
+	data := make([]byte, d*bs*8)
+	rand.New(rand.NewSource(1)).Read(data)
+	blocks := encodeToMemory(t, data, bs)
+	srcs := make([]BlockSource, d+p)
+	fl := make([]*flakySource, d+p)
+	for i := range srcs {
+		fl[i] = &flakySource{blocks: blocks[i], plainBad: map[uint64]bool{}, csumBad: map[uint64]bool{}}
+		srcs[i] = fl[i]
+	}
+	fl[0].plainBad[0] = true // stripe 0: shard 0 blips once
+	fl[1].csumBad[5] = true  // stripe 5: two checksum misses
+	fl[2].csumBad[5] = true
+
+	dec, err := NewDecoder(d, p, bs)
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+	var out bytes.Buffer
+	if err := dec.Decode(srcs, &out, int64(len(data))); err != nil {
+		t.Fatalf("decode failed with <= parity problems in every stripe: %v", err)
+	}
+	if !bytes.Equal(out.Bytes(), data) {
+		t.Fatal("round trip mismatch: a healthy-again shard was lost to forever-retirement")
+	}
+}
+
+// TestGoldfish_RandomErasurePatternsWithOneOffFailures_Succeed extends
+// TestDecode_RandomErasurePatternsWithinParity_Succeed's generator with a
+// third failure mode: a one-off (non-checksum) blip at a single stripe,
+// otherwise harmless. A one-off blip consumes one unit of the shared
+// erasure budget at the stripe it happens (the decoder always tries an
+// immediate permanent reassignment on any non-checksum failure, exactly
+// like a true permanent death), but - unlike a true death - that unit is
+// credited back starting the very next stripe: from then on, the shard
+// is readable at every other stripe, so whenever a later stripe actually
+// needs it, C5's retired-source retry recovers it. At every stripe the
+// number of new problems chosen never exceeds the currently available
+// budget (remaining true-death capacity plus every one-off credit that
+// has already matured), so decoding must always succeed.
+func TestGoldfish_RandomErasurePatternsWithOneOffFailures_Succeed(t *testing.T) {
+	const stripes = 20
+	seeds := []int64{301, 302, 303, 304, 305}
+
+	for _, seed := range seeds {
+		seed := seed
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			data := make([]byte, testBlock*testData*stripes)
+			rand.New(rand.NewSource(seed)).Read(data)
+			blocks := encodeToMemory(t, data, testBlock)
+
+			srcs := make([]BlockSource, testTotal)
+			planSrcs := make([]*planSource, testData)
+			for k := 0; k < testData; k++ {
+				ps := newPlanSource(blocks[k])
+				planSrcs[k] = ps
+				srcs[k] = ps
+			}
+			for i := testData; i < testTotal; i++ {
+				srcs[i] = &memSource{blocks: blocks[i]}
+			}
+
+			rng := rand.New(rand.NewSource(seed * 7919))
+			dead := make([]bool, testData)
+			capacity := testParity
+			pendingRefund := 0
+			for s := uint64(0); s < uint64(stripes); s++ {
+				capacity += pendingRefund
+				pendingRefund = 0
+
+				var alive []int
+				for k := 0; k < testData; k++ {
+					if !dead[k] {
+						alive = append(alive, k)
+					}
+				}
+				maxProblems := capacity
+				if maxProblems > len(alive) {
+					maxProblems = len(alive)
+				}
+				n := 0
+				if maxProblems > 0 {
+					n = rng.Intn(maxProblems + 1)
+				}
+				rng.Shuffle(len(alive), func(i, j int) { alive[i], alive[j] = alive[j], alive[i] })
+				for _, k := range alive[:n] {
+					switch rng.Intn(3) {
+					case 0: // permanent death
+						planSrcs[k].deadFromStripe = s
+						dead[k] = true
+						capacity--
+					case 1: // checksum miss: stripe-local, no capacity change
+						planSrcs[k].checksumBad[s] = true
+					case 2: // one-off blip: costs capacity now, refunded next stripe
+						planSrcs[k].oneOffBad[s] = true
+						capacity--
+						pendingRefund++
+					}
+				}
+			}
+
+			dec, err := NewDecoder(testData, testParity, testBlock)
+			if err != nil {
+				t.Fatalf("NewDecoder: %v", err)
+			}
+			var out bytes.Buffer
+			if err := dec.Decode(srcs, &out, int64(len(data))); err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+			if !bytes.Equal(out.Bytes(), data) {
+				t.Fatal("round trip mismatch under a random erasure pattern mixing one-off, checksum and permanent failures")
+			}
+		})
+	}
+}

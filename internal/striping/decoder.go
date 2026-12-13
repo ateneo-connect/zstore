@@ -54,11 +54,20 @@ func NewDecoder(dataShards, parityShards, blockSize int) (*Decoder, error) {
 //     permanently hands its slot the next source from the unused pool (the
 //     parity shards and any further spares), trying each in turn until one
 //     succeeds or the pool is exhausted. A source retired this way, in
-//     either branch, is never tried again by any later stripe.
+//     either branch, is not deliberately retried by a later stripe's normal
+//     slot/pool search - but see the next paragraph.
 //
-// If the unused pool is exhausted and a slot still has no data, the stripe -
-// and therefore the object - is unrecoverable: Decode returns an
-// error wrapping zerrors.ErrStripeUnrecoverable naming the stripe index.
+// If the unused pool is exhausted and a slot still has no data, Decode
+// gives every retired source one more try at this stripe, with a fresh
+// ranged read, before giving up: a source that failed only once, long
+// enough ago to be forgotten by the normal search, may well be readable
+// now. One that succeeds is un-retired for the rest of the object (and,
+// if it was an original data source, becomes an ordinary spare too), so
+// a single transient failure early on cannot by itself make an otherwise
+// recoverable object fail. If a slot still has no data after that,
+// the stripe - and therefore the object - is unrecoverable: Decode
+// returns an error wrapping zerrors.ErrStripeUnrecoverable naming the
+// stripe index.
 func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error {
 	total := d.dataShards + d.parityShards
 	if len(srcs) != total {
@@ -79,7 +88,11 @@ func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error 
 	used := make([]bool, total)
 	// retired marks a source that has failed with a non-checksum error,
 	// whether while borrowed transiently for a checksum miss or while
-	// permanently replacing a dead data source. It is never read again.
+	// permanently replacing a dead data source. It is skipped by the
+	// normal per-slot and pool searches, but gets one more try, on a
+	// fresh ranged read, if a later stripe comes up short despite them -
+	// see the present < d.dataShards recovery pass below. A retired
+	// source that succeeds there is un-retired for good.
 	retired := make([]bool, total)
 	// permAssigned marks a pool entry that has permanently replaced some
 	// data slot (assigned below). It is no longer a spare: it is read as
@@ -98,6 +111,14 @@ func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error 
 	pool := make([]int, d.parityShards)
 	for i := range pool {
 		pool[i] = d.dataShards + i
+	}
+	// pooled marks every source index already in pool, so a data source
+	// recovered by the present < d.dataShards pass below is added at
+	// most once, however many times it is later recovered again after a
+	// fresh retirement.
+	pooled := make([]bool, total)
+	for _, i := range pool {
+		pooled[i] = true
 	}
 
 	stripeDataBytes := int64(d.blockSize) * int64(d.dataShards)
@@ -169,6 +190,37 @@ func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error 
 				}
 				if !errors.Is(err2, zerrors.ErrBlockChecksum) {
 					retired[spareIdx] = true
+				}
+			}
+		}
+
+		if present < d.dataShards {
+			// The stripe is still short after the normal pool search: give
+			// every retired source one more try, with a fresh ranged read
+			// (Reader supports this even for a source that was mid-
+			// sequential-read when it failed). A retired source that was
+			// only ever transiently bad - a connection blip, not lasting
+			// damage - can be perfectly readable at this stripe even
+			// though it failed at some earlier one; un-retire it and, if
+			// it was an original data source rather than an already-
+			// pooled parity source, add it to pool so later stripes can
+			// use it as an ordinary spare too, without going through this
+			// recovery path again.
+			for ri := 0; ri < total && present < d.dataShards; ri++ {
+				if !retired[ri] || used[ri] {
+					continue
+				}
+				buf := backing[ri]
+				if err := srcs[ri].ReadBlock(idx, buf); err != nil {
+					continue
+				}
+				shards[ri] = buf
+				used[ri] = true
+				present++
+				retired[ri] = false
+				if ri < d.dataShards && !pooled[ri] {
+					pool = append(pool, ri)
+					pooled[ri] = true
 				}
 			}
 		}

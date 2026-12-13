@@ -70,22 +70,32 @@ func (s *memSource) ReadBlock(idx uint64, buf []byte) error {
 
 // planSource is a BlockSource for randomized tests: it starts healthy, can
 // be told to fail with a non-checksum error from a given stripe onward
-// (deadFromStripe), and separately to fail specific stripes with
-// zerrors.ErrBlockChecksum. Both are set by the test after construction,
+// (deadFromStripe), separately to fail specific stripes with
+// zerrors.ErrBlockChecksum (checksumBad), and separately still to fail a
+// specific stripe with a plain (non-checksum) error but recover on every
+// other stripe, including later ones (oneOffBad) - a connection blip,
+// not lasting damage. All three are set by the test after construction,
 // before Decode runs.
 type planSource struct {
 	blocks         [][]byte
 	deadFromStripe uint64 // ^uint64(0): never permanently dead
 	checksumBad    map[uint64]bool
+	oneOffBad      map[uint64]bool
 }
 
 func newPlanSource(blocks [][]byte) *planSource {
-	return &planSource{blocks: blocks, deadFromStripe: ^uint64(0), checksumBad: make(map[uint64]bool)}
+	return &planSource{
+		blocks: blocks, deadFromStripe: ^uint64(0),
+		checksumBad: make(map[uint64]bool), oneOffBad: make(map[uint64]bool),
+	}
 }
 
 func (s *planSource) ReadBlock(idx uint64, buf []byte) error {
 	if idx >= s.deadFromStripe {
 		return errors.New("planSource: permanently dead")
+	}
+	if s.oneOffBad[idx] {
+		return errors.New("planSource: transient blip")
 	}
 	if s.checksumBad[idx] {
 		return fmt.Errorf("corrupt block %d: %w", idx, zerrors.ErrBlockChecksum)
