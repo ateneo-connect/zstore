@@ -142,6 +142,8 @@ Note: use `source .env` to ensure that your shell is using the correct environme
  - `1MB` or `1M` - Mebibytes (1024×1024 bytes)
  - `1GB` or `1G` - Gibibytes (1024×1024×1024 bytes)
 - `1TB` or `1T` - Tebibytes (1024×1024×1024×1024 bytes)
+- A fractional value (`2.5GB`, `.5KB`, `1.`) and surrounding or number/unit whitespace (` 512 MB `) are also accepted; a fractional byte truncates toward zero (`1.9B` → 1 byte). Empty or whitespace-only input means no limit (0).
+- Rejected: a sign (`-1GB`, `+1GB`), exponent notation (`1e3B`), a digit separator (`1,000MB`), an internal space inside the number (`1 2GB`), a non-numeric value (`NaN`, `Inf`), an unknown unit, or a value whose exact byte count exceeds `MaxInt64` (even a fraction of a byte over the boundary, e.g. `9223372036854775807.1B`) - these fail with an error rather than silently dropping characters or substituting a different limit.
 
 **Upload Raw Files (without erasure coding)**
 ```bash
