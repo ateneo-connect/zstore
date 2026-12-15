@@ -842,3 +842,530 @@ func TestRawDownloadFinalizationFailurePreservesOutput(t *testing.T) {
 		t.Errorf("expected the partial file to be removed after a finalization failure, found: %v", partials)
 	}
 }
+
+// fakeBar is a progressCloser that also implements Reset and
+// ChangeMax64, recording exactly what gatedProgress forwards to it -
+// for testing gatedProgress's own gating/accounting logic directly,
+// independent of the real schollz renderer's text output.
+type fakeBar struct {
+	current, max int64
+	finished     bool
+}
+
+func (f *fakeBar) Write(p []byte) (int, error) {
+	f.current += int64(len(p))
+	return len(p), nil
+}
+func (f *fakeBar) Finish() error {
+	f.finished = true
+	f.current = f.max
+	return nil
+}
+func (f *fakeBar) Exit() error { return nil }
+func (f *fakeBar) Reset()      { f.current = 0 }
+func (f *fakeBar) ChangeMax64(total int64) {
+	f.max = total
+}
+
+// percent reports the fake renderer's own displayed percentage, or -1
+// if it has no known max - mirroring how a real percentage-based
+// renderer would compute it from current/max.
+func (f *fakeBar) percent() float64 {
+	if f.max <= 0 {
+		return -1
+	}
+	return float64(f.current) / float64(f.max) * 100
+}
+
+// TestTransferProgressGatesSmallTotalsAndRetryResets covers "Total
+// changes and retries preserve the completion gate": gatedProgress
+// must keep the renderer's displayed percentage at or below 99% no
+// matter how many bytes it receives - including a one-byte total, a
+// large total where naive "reserve one byte" rounding would still show
+// 100%, a total learned after writes started in unknown mode, and a
+// Reset between retry attempts - and only the renderer's own Finish
+// may show 100%.
+func TestTransferProgressGatesSmallTotalsAndRetryResets(t *testing.T) {
+	t.Run("one-byte total never reaches completion before Finish", func(t *testing.T) {
+		fb := &fakeBar{max: 1}
+		g := newGatedProgress(fb, 1)
+		if n, err := g.Write([]byte{0}); err != nil || n != 1 {
+			t.Fatalf("Write = (%d, %v), want (1, nil)", n, err)
+		}
+		if p := fb.percent(); p >= 100 {
+			t.Errorf("renderer shows %v%% before Finish, want < 100", p)
+		}
+		if err := g.Finish(); err != nil {
+			t.Fatalf("Finish: %v", err)
+		}
+		if p := fb.percent(); p != 100 {
+			t.Errorf("renderer shows %v%% after Finish, want 100", p)
+		}
+	})
+
+	t.Run("large total never rounds to completion before Finish", func(t *testing.T) {
+		const total = 1_000_000
+		fb := &fakeBar{max: total}
+		g := newGatedProgress(fb, total)
+		if n, err := g.Write(make([]byte, total)); err != nil || n != total {
+			t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, total)
+		}
+		if p := fb.percent(); p > 99 {
+			t.Errorf("renderer shows %v%% before Finish, want <= 99 (not rounded up to 100)", p)
+		}
+		if err := g.Finish(); err != nil {
+			t.Fatalf("Finish: %v", err)
+		}
+		if p := fb.percent(); p != 100 {
+			t.Errorf("renderer shows %v%% after Finish, want 100", p)
+		}
+	})
+
+	t.Run("learning the total later retains exact accounting", func(t *testing.T) {
+		fb := &fakeBar{max: -1}
+		g := newGatedProgress(fb, -1)
+
+		if n, err := g.Write([]byte("hello")); err != nil || n != 5 {
+			t.Fatalf("Write (unknown total) = (%d, %v), want (5, nil)", n, err)
+		}
+		if fb.current != 5 {
+			t.Errorf("unknown-total write forwarded %d bytes, want exactly 5", fb.current)
+		}
+
+		g.ChangeMax64(10)
+		if fb.max != 10 {
+			t.Errorf("ChangeMax64 was not forwarded to the renderer: max = %d, want 10", fb.max)
+		}
+
+		if n, err := g.Write([]byte("abcde")); err != nil || n != 5 {
+			t.Fatalf("Write (known total) = (%d, %v), want (5, nil)", n, err)
+		}
+		if p := fb.percent(); p > 99 {
+			t.Errorf("renderer shows %v%% before Finish, want <= 99", p)
+		}
+	})
+
+	t.Run("reset for a retry clears shown but keeps the total", func(t *testing.T) {
+		const total = 100
+		fb := &fakeBar{max: total}
+		g := newGatedProgress(fb, total)
+
+		g.Write(make([]byte, total))
+		if p := fb.percent(); p > 99 {
+			t.Errorf("renderer shows %v%% before Finish, want <= 99", p)
+		}
+
+		g.Reset()
+		if fb.current != 0 {
+			t.Errorf("Reset did not clear the renderer's current bytes: got %d", fb.current)
+		}
+		if g.total != total {
+			t.Errorf("Reset changed the known total: got %d, want %d", g.total, total)
+		}
+
+		g.Write(make([]byte, total))
+		if p := fb.percent(); p > 99 {
+			t.Errorf("renderer shows %v%% before Finish on the retry, want <= 99", p)
+		}
+		if err := g.Finish(); err != nil {
+			t.Fatalf("Finish: %v", err)
+		}
+		if p := fb.percent(); p != 100 {
+			t.Errorf("renderer shows %v%% after Finish, want 100", p)
+		}
+	})
+}
+
+// TestTransferProgressQuietPreservesSuccessOutput covers "Quiet
+// download": a download run with quiet false and then quiet true must
+// emit progress on stderr only for the first, while both still
+// download the correct content.
+func TestTransferProgressQuietPreservesSuccessOutput(t *testing.T) {
+	svc, _ := withTestFileService(t)
+	ctx := context.Background()
+
+	data := bytes.Repeat([]byte("progress "), 2000)
+	srcPath := filepath.Join(t.TempDir(), "src.bin")
+	if err := os.WriteFile(srcPath, data, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	src, err := os.Open(srcPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer src.Close()
+
+	key := "unittest/quiet-preserves.bin"
+	if err := svc.UploadFile(ctx, key, src, service.UploadParams{DataShards: 4, ParityShards: 2, BlockSize: 16}); err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+
+	outDir := t.TempDir()
+	loudPath := filepath.Join(outDir, "loud.bin")
+	var loudErr error
+	loudOut := captureStderr(t, func() {
+		loudErr = downloadToFile(ctx, key, loudPath, false)
+	})
+	if loudErr != nil {
+		t.Fatalf("downloadToFile (not quiet): %v", loudErr)
+	}
+	if loudOut == "" {
+		t.Error("expected progress output on stderr when not quiet, got none")
+	}
+
+	quietPath := filepath.Join(outDir, "quiet.bin")
+	var quietErr error
+	quietOut := captureStderr(t, func() {
+		quietErr = downloadToFile(ctx, key, quietPath, true)
+	})
+	if quietErr != nil {
+		t.Fatalf("downloadToFile (quiet): %v", quietErr)
+	}
+	if quietOut != "" {
+		t.Errorf("expected no stderr output with quiet, got: %q", quietOut)
+	}
+
+	gotLoud, err := os.ReadFile(loudPath)
+	if err != nil {
+		t.Fatalf("ReadFile (loud): %v", err)
+	}
+	gotQuiet, err := os.ReadFile(quietPath)
+	if err != nil {
+		t.Fatalf("ReadFile (quiet): %v", err)
+	}
+	if !bytes.Equal(gotLoud, data) {
+		t.Error("loud download: content mismatch")
+	}
+	if !bytes.Equal(gotQuiet, data) {
+		t.Error("quiet download: content mismatch")
+	}
+}
+
+// TestTransferProgressFinishesOnlyAfterOperationSuccess covers
+// "Success and failure bar lifecycle": every transfer helper's
+// rendered stderr output must show a completion marker ("100%") when
+// the operation succeeds, and never when it fails - including after
+// every input byte has already been consumed - and a raw transfer
+// must wait for both backend commit and finalization before it can
+// ever show one.
+func TestTransferProgressFinishesOnlyAfterOperationSuccess(t *testing.T) {
+	t.Run("upload success", func(t *testing.T) {
+		svc, _ := withTestFileService(t)
+		data := bytes.Repeat([]byte("u"), 50000)
+		srcPath := filepath.Join(t.TempDir(), "src.bin")
+		if err := os.WriteFile(srcPath, data, 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		src, err := os.Open(srcPath)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer src.Close()
+
+		prev := fileService
+		fileService = svc
+		defer func() { fileService = prev }()
+
+		out := captureStderr(t, func() {
+			if err := uploadFile(context.Background(), "unittest/finish-upload-ok.bin", src, int64(len(data)), service.UploadParams{DataShards: 4, ParityShards: 2, BlockSize: 16}, false); err != nil {
+				t.Fatalf("uploadFile: %v", err)
+			}
+		})
+		if !strings.Contains(out, "100%") {
+			t.Errorf("expected a completion marker after a successful upload, got: %q", out)
+		}
+	})
+
+	t.Run("upload failure after all bytes consumed", func(t *testing.T) {
+		// A metadata publication failure happens after every shard has
+		// been uploaded (so every source byte has already reached
+		// progress) and is never retried - a fast, deterministic way to
+		// exercise "all bytes consumed, then fails" without depending on
+		// the service package's unexported retry backoff.
+		registry := placement.NewBucketRegistry()
+		for _, name := range []string{"bucket-a", "bucket-b", "bucket-c"} {
+			if err := registry.RegisterBucket(name, memstore.New(name, "s3")); err != nil {
+				t.Fatalf("register bucket %s: %v", name, err)
+			}
+		}
+		prev := fileService
+		fileService = service.NewFileService(registry, &failingCreateMetadataRepo{memMetadataRepo: newMemMetadataRepo()}, placement.RoundRobinStrategy)
+		defer func() { fileService = prev }()
+
+		data := bytes.Repeat([]byte("u"), 50000)
+		srcPath := filepath.Join(t.TempDir(), "src.bin")
+		if err := os.WriteFile(srcPath, data, 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		src, err := os.Open(srcPath)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer src.Close()
+
+		out := captureStderr(t, func() {
+			if err := uploadFile(context.Background(), "unittest/finish-upload-fail.bin", src, int64(len(data)), service.UploadParams{DataShards: 4, ParityShards: 2, BlockSize: 16}, false); err == nil {
+				t.Fatal("expected an error from a metadata publication failure")
+			}
+		})
+		if strings.Contains(out, "100%") {
+			t.Errorf("progress displayed completion despite a failed upload, got: %q", out)
+		}
+	})
+
+	t.Run("download success", func(t *testing.T) {
+		svc, _ := withTestFileService(t)
+		data := bytes.Repeat([]byte("d"), 50000)
+		srcPath := filepath.Join(t.TempDir(), "src.bin")
+		if err := os.WriteFile(srcPath, data, 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		src, err := os.Open(srcPath)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		key := "unittest/finish-download-ok.bin"
+		if err := svc.UploadFile(context.Background(), key, src, service.UploadParams{DataShards: 4, ParityShards: 2, BlockSize: 16}); err != nil {
+			t.Fatalf("UploadFile: %v", err)
+		}
+		src.Close()
+
+		outputPath := filepath.Join(t.TempDir(), "out.bin")
+		out := captureStderr(t, func() {
+			if err := downloadToFile(context.Background(), key, outputPath, false); err != nil {
+				t.Fatalf("downloadToFile: %v", err)
+			}
+		})
+		if !strings.Contains(out, "100%") {
+			t.Errorf("expected a completion marker after a successful download, got: %q", out)
+		}
+	})
+
+	t.Run("download failure", func(t *testing.T) {
+		withTestFileService(t)
+		outputPath := filepath.Join(t.TempDir(), "out.bin")
+		out := captureStderr(t, func() {
+			if err := downloadToFile(context.Background(), "unittest/does-not-exist.bin", outputPath, false); err == nil {
+				t.Fatal("expected an error downloading a key with no metadata")
+			}
+		})
+		if strings.Contains(out, "100%") {
+			t.Errorf("progress displayed completion despite a failed download, got: %q", out)
+		}
+	})
+
+	t.Run("raw transfer waits for backend commit and finalization", func(t *testing.T) {
+		outDir := t.TempDir()
+		outputPath := filepath.Join(outDir, "out.bin")
+		downloader := &fakeRawDownloader{fn: func(_ context.Context, _, _ string, dest io.WriterAt, _ objectstore.RepositoryType, _ string) error {
+			// The backend commits all bytes - a naive renderer would
+			// already show 100% here - but finalization (forced below)
+			// still has to succeed before the operation is done.
+			if _, err := dest.WriteAt([]byte("all the bytes"), 0); err != nil {
+				return err
+			}
+			// Not quiet here, so dest is a *progressWriterAt wrapping the
+			// real *os.File; unwrap it to force the file closed early.
+			pw, ok := dest.(*progressWriterAt)
+			if !ok {
+				t.Fatalf("expected dest to be a *progressWriterAt, got %T", dest)
+			}
+			f, ok := pw.w.(*os.File)
+			if !ok {
+				t.Fatalf("expected the wrapped writer to be *os.File, got %T", pw.w)
+			}
+			return f.Close()
+		}}
+
+		var downloadErr error
+		out := captureStderr(t, func() {
+			downloadErr = runDownloadRaw(context.Background(), downloader, "gs://bucket/key", outputPath, false, "")
+		})
+		if downloadErr == nil {
+			t.Fatal("expected a finalization error")
+		}
+		if strings.Contains(out, "100%") {
+			t.Errorf("progress displayed completion despite a finalization failure after backend commit, got: %q", out)
+		}
+	})
+}
+
+// TestUploadProgressNeverCompletesOnMetadataFailure covers "Metadata
+// publication fails after transfer": once every source byte has been
+// transferred but CreateMetadata fails, captured rendered progress
+// must never reach completion, and the command must report failure.
+type failingCreateMetadataRepo struct {
+	*memMetadataRepo
+}
+
+func (r *failingCreateMetadataRepo) CreateMetadata(_ context.Context, _ domain.ObjectMetadata) (domain.ObjectMetadata, error) {
+	return domain.ObjectMetadata{}, fmt.Errorf("simulated metadata publication failure")
+}
+
+func TestUploadProgressNeverCompletesOnMetadataFailure(t *testing.T) {
+	registry := placement.NewBucketRegistry()
+	for _, name := range []string{"bucket-a", "bucket-b", "bucket-c"} {
+		if err := registry.RegisterBucket(name, memstore.New(name, "s3")); err != nil {
+			t.Fatalf("register bucket %s: %v", name, err)
+		}
+	}
+	prev := fileService
+	fileService = service.NewFileService(registry, &failingCreateMetadataRepo{memMetadataRepo: newMemMetadataRepo()}, placement.RoundRobinStrategy)
+	t.Cleanup(func() { fileService = prev })
+
+	data := bytes.Repeat([]byte("m"), 100000)
+	srcPath := filepath.Join(t.TempDir(), "src.bin")
+	if err := os.WriteFile(srcPath, data, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	src, err := os.Open(srcPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer src.Close()
+
+	out := captureStderr(t, func() {
+		err := uploadFile(context.Background(), "unittest/meta-fail.bin", src, int64(len(data)), service.UploadParams{DataShards: 4, ParityShards: 2, BlockSize: 16}, false)
+		if err == nil {
+			t.Fatal("expected an error from a metadata publication failure")
+		}
+	})
+	if strings.Contains(out, "100%") {
+		t.Errorf("progress displayed completion despite a metadata publication failure, got: %q", out)
+	}
+}
+
+// TestDownloadProgressNeverCompletesOnHashFailure covers "Hash
+// verification fails after reconstruction": once a download has
+// written the full original byte count but the stored hash doesn't
+// match, captured rendered progress must never report completion, and
+// any existing output must be preserved.
+func TestDownloadProgressNeverCompletesOnHashFailure(t *testing.T) {
+	registry := placement.NewBucketRegistry()
+	for _, name := range []string{"bucket-a", "bucket-b", "bucket-c"} {
+		if err := registry.RegisterBucket(name, memstore.New(name, "s3")); err != nil {
+			t.Fatalf("register bucket %s: %v", name, err)
+		}
+	}
+	metaRepo := newMemMetadataRepo()
+	prev := fileService
+	fileService = service.NewFileService(registry, metaRepo, placement.RoundRobinStrategy)
+	t.Cleanup(func() { fileService = prev })
+
+	ctx := context.Background()
+	data := bytes.Repeat([]byte("h"), 100000)
+	srcPath := filepath.Join(t.TempDir(), "src.bin")
+	if err := os.WriteFile(srcPath, data, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	src, err := os.Open(srcPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	key := "unittest/hash-fail.bin"
+	if err := fileService.UploadFile(ctx, key, src, service.UploadParams{DataShards: 4, ParityShards: 2, BlockSize: 16}); err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+	src.Close()
+
+	prefix, fileName := domain.SplitKey(key)
+	meta, err := metaRepo.GetMetadata(ctx, prefix, fileName)
+	if err != nil {
+		t.Fatalf("GetMetadata: %v", err)
+	}
+	meta.FileSHA256 = strings.Repeat("0", len(meta.FileSHA256))
+	if _, err := metaRepo.CreateMetadata(ctx, meta); err != nil {
+		t.Fatalf("CreateMetadata (corrupting hash): %v", err)
+	}
+
+	outDir := t.TempDir()
+	outputPath := filepath.Join(outDir, "out.bin")
+	existing := []byte("previous output")
+	if err := os.WriteFile(outputPath, existing, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	out := captureStderr(t, func() {
+		if err := downloadToFile(ctx, key, outputPath, false); err == nil {
+			t.Fatal("expected a hash mismatch error")
+		}
+	})
+	if strings.Contains(out, "100%") {
+		t.Errorf("progress displayed completion despite a hash mismatch, got: %q", out)
+	}
+	assertFileUnchanged(t, outputPath, existing, 0o644)
+	if partials := listPartialFiles(t, outDir); len(partials) != 0 {
+		t.Errorf("expected no .partial files left behind, found: %v", partials)
+	}
+}
+
+// TestDownloadProgressNeverCompletesOnFinalizationFailure covers "File
+// publication fails after verification": once download verification
+// (the hash check) has succeeded, a subsequent chmod, sync, close, or
+// rename failure must still prevent completion from ever being shown
+// and must fail the operation. This forces the failure in Chmod by
+// closing the destination file from within the transfer step itself -
+// the same technique TestRawDownloadFinalizationFailurePreservesOutput
+// uses for the raw path - exercising stageDownload directly, the
+// helper downloadToFile itself uses.
+func TestDownloadProgressNeverCompletesOnFinalizationFailure(t *testing.T) {
+	registry := placement.NewBucketRegistry()
+	for _, name := range []string{"bucket-a", "bucket-b", "bucket-c"} {
+		if err := registry.RegisterBucket(name, memstore.New(name, "s3")); err != nil {
+			t.Fatalf("register bucket %s: %v", name, err)
+		}
+	}
+	svc := service.NewFileService(registry, newMemMetadataRepo(), placement.RoundRobinStrategy)
+
+	data := bytes.Repeat([]byte("z"), 100000)
+	srcPath := filepath.Join(t.TempDir(), "src.bin")
+	if err := os.WriteFile(srcPath, data, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	src, err := os.Open(srcPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	key := "unittest/finalize-fail.bin"
+	if err := svc.UploadFile(context.Background(), key, src, service.UploadParams{DataShards: 4, ParityShards: 2, BlockSize: 16}); err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+	src.Close()
+
+	outDir := t.TempDir()
+	outputPath := filepath.Join(outDir, "out.bin")
+	existing := []byte("previous output")
+	if err := os.WriteFile(outputPath, existing, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	var downloadErr error
+	out := captureStderr(t, func() {
+		bar := newProgressBar(-1, false, "downloading")
+		downloadErr = stageDownload(outputPath, func(f *os.File) error {
+			if err := svc.DownloadFile(context.Background(), key, f, bar); err != nil {
+				return err
+			}
+			// Verification (the hash check inside DownloadFile) already
+			// passed; force the subsequent Chmod to fail.
+			return f.Close()
+		})
+		if downloadErr != nil {
+			if bar != nil {
+				bar.Exit()
+			}
+		} else if bar != nil {
+			bar.Finish()
+		}
+	})
+	if downloadErr == nil {
+		t.Fatal("expected a finalization error")
+	}
+	if strings.Contains(out, "100%") {
+		t.Errorf("progress displayed completion despite a finalization failure, got: %q", out)
+	}
+	assertFileUnchanged(t, outputPath, existing, 0o644)
+	if partials := listPartialFiles(t, outDir); len(partials) != 0 {
+		t.Errorf("expected the partial file to be removed after a finalization failure, found: %v", partials)
+	}
+}

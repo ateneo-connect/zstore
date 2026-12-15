@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -51,12 +52,114 @@ type progressCloser interface {
 // must call Finish() on success or Exit() on failure themselves when the
 // result is non-nil - never deferred, since the outcome isn't known yet
 // at creation time and a deferred call would not run across an
-// os.Exit anyway.
+// os.Exit anyway. The returned renderer is gated (see gatedProgress): it
+// never displays completion on its own, no matter how many bytes it
+// receives, until the caller calls Finish.
 func newProgressBar(size int64, quiet bool, description string) progressCloser {
 	if quiet {
 		return nil
 	}
-	return progressbar.DefaultBytes(size, description)
+	return newGatedProgress(progressbar.DefaultBytes(size, description), size)
+}
+
+// gatedProgress wraps a real progress renderer (bar) with a display
+// ceiling: however many bytes Write receives, the renderer's own
+// current-byte count never advances past 99% of the known total, so
+// its displayed percentage cannot round up to 100% before Finish is
+// called - merely reserving one byte is not enough, since percentage
+// rounding can still round a near-full numerator up to 100% for any
+// total above about 100 bytes. Finish and Exit are forwarded directly
+// to the renderer (bypassing the cap), so a successful Finish can
+// still show the renderer's own true 100% completion, while Exit never
+// does. Reset and ChangeMax64, if the renderer supports them, are
+// forwarded too, preserving their existing behavior (a retry's byte
+// count starting back at zero against the same total; an initially
+// unknown total becoming known). An unknown total (<= 0) has no
+// percentage to cap in the first place, so every byte is forwarded
+// directly - "Unknown totals remain byte counters."
+//
+// Every method takes the same mutex, so a raw download's concurrent
+// WriterAt-driven Write calls (see progressWriterAt) cannot race each
+// other or the renderer itself.
+type gatedProgress struct {
+	mu    sync.Mutex
+	bar   progressCloser
+	total int64 // <= 0 means unknown
+	shown int64 // bytes already forwarded to bar.Write
+}
+
+func newGatedProgress(bar progressCloser, total int64) *gatedProgress {
+	return &gatedProgress{bar: bar, total: total}
+}
+
+// displayCapLocked returns the most bytes gatedProgress will ever
+// forward to bar before Finish, or -1 if the total is unknown. The
+// cap (floor(total*99/100)) keeps the true ratio shown/total at or
+// below 0.99 as an exact value, not merely a rounded one, so no
+// rounding rule applied by the renderer can push the displayed
+// percentage to 100.
+func (g *gatedProgress) displayCapLocked() int64 {
+	if g.total <= 0 {
+		return -1
+	}
+	return g.total * 99 / 100
+}
+
+func (g *gatedProgress) Write(p []byte) (int, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	n := len(p)
+	limit := g.displayCapLocked()
+	if limit < 0 {
+		if _, err := g.bar.Write(p); err != nil {
+			return 0, err
+		}
+		g.shown += int64(n)
+		return n, nil
+	}
+
+	if allowed := limit - g.shown; allowed > 0 {
+		forward := int64(n)
+		if forward > allowed {
+			forward = allowed
+		}
+		if _, err := g.bar.Write(p[:forward]); err != nil {
+			return 0, err
+		}
+		g.shown += forward
+	}
+	return n, nil
+}
+
+func (g *gatedProgress) Reset() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.shown = 0
+	if r, ok := g.bar.(interface{ Reset() }); ok {
+		r.Reset()
+	}
+}
+
+func (g *gatedProgress) ChangeMax64(total int64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.total = total
+	if cm, ok := g.bar.(interface{ ChangeMax64(int64) }); ok {
+		cm.ChangeMax64(total)
+	}
+}
+
+func (g *gatedProgress) Finish() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.bar.Finish()
+}
+
+func (g *gatedProgress) Exit() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.bar.Exit()
 }
 
 // parseZsURL parses a zs:// URL and returns the key

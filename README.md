@@ -215,6 +215,10 @@ Download writes to `<output-path>.partial` and renames it into place only after 
 
 ## Command Options
 
+### Progress Bars
+
+`upload`, `upload-raw`, `download`, and `download-raw` each show one whole-file progress bar on stderr unless `--quiet` is set. Its displayed percentage never reaches 100% on its own, no matter how many bytes have moved - only reaching 100% once the operation has actually finished: for upload, once metadata has been published; for download and download-raw, once the backend transfer, verification (where applicable - download-raw has no stored hash to check against), and the output file's finalization (chmod, fsync, close, rename) have all succeeded. A failure at any point, including after every byte has already passed through the bar, leaves it short of 100% and exits it in place instead.
+
 ### Global Options
 - `--quiet, -q`: Suppress progress bars and verbose output
 - `--config`: Config file path (default: ./config.yaml)
