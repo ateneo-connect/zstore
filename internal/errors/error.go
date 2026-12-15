@@ -22,4 +22,10 @@ var (
 3. Environment: export AWS_DEFAULT_REGION=us-east-1
 
 Common regions: us-east-1, us-west-2, eu-west-1, ap-southeast-1`)
+	// ErrMultipartAbortFailed marks a cleanup-abort failure joined into
+	// an upload error: it lets retry classification (see
+	// internal/service/retry_classify.go) find and skip that branch, so
+	// whether the abort itself succeeded never changes whether the
+	// transfer error is retried.
+	ErrMultipartAbortFailed = errors.New("multipart upload abort failed")
 )

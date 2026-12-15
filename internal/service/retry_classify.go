@@ -63,6 +63,12 @@ func isRetryableUploadError(ctx context.Context, err error) bool {
 		return false
 	}
 
+	// A joined cleanup-abort failure (see ErrMultipartAbortFailed) must
+	// not affect classification: only the transfer error itself does.
+	if stripped := transferError(err); stripped != nil {
+		err = stripped
+	}
+
 	var apiErr smithy.APIError
 	if errors.As(err, &apiErr) && nonRetryableAWSCodes[apiErr.ErrorCode()] {
 		return false
@@ -85,6 +91,52 @@ func isRetryableUploadError(ctx context.Context, err error) bool {
 	}
 
 	return true
+}
+
+// transferError walks err's tree - through both errors.Join's
+// Unwrap() []error and fmt.Errorf's single-cause Unwrap() error - and
+// removes any branch matching ErrMultipartAbortFailed (see
+// S3ObjectRepository.Upload), returning just the transfer failure
+// classification must depend on. The abort branch may be nested under
+// other wrapping (e.g. "shard %d: bucket %q: %w"), not only at the
+// top level, and may be found arbitrarily deep below a chain of
+// unaffected wrapping, which this also leaves untouched when nothing
+// below it was removed. err is returned unchanged if it, or nothing
+// beneath it, matches.
+func transferError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch x := err.(type) {
+	case interface{ Unwrap() []error }:
+		branches := x.Unwrap()
+		kept := make([]error, 0, len(branches))
+		for _, b := range branches {
+			if errors.Is(b, zerrors.ErrMultipartAbortFailed) {
+				continue
+			}
+			if stripped := transferError(b); stripped != nil {
+				kept = append(kept, stripped)
+			}
+		}
+		switch len(kept) {
+		case 0:
+			return nil
+		case 1:
+			return kept[0]
+		default:
+			return errors.Join(kept...)
+		}
+	case interface{ Unwrap() error }:
+		cause := x.Unwrap()
+		stripped := transferError(cause)
+		if stripped == cause {
+			return err
+		}
+		return stripped
+	default:
+		return err
+	}
 }
 
 // httpStatusCode extracts the HTTP status code from an AWS or GCS SDK

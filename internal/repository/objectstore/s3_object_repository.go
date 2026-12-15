@@ -75,7 +75,11 @@ func (r *S3ObjectRepository) Upload(ctx context.Context, key string, reader io.R
 	_, err := uploader.Upload(guardedCtx, input)
 	if err != nil {
 		if abortErr := r.abortFailedMultipart(ctx, key, err); abortErr != nil {
-			err = errors.Join(err, abortErr)
+			// Wrapped with ErrMultipartAbortFailed so retry
+			// classification can find and skip this branch: whether the
+			// abort succeeded must never change whether the transfer
+			// error above is retried.
+			err = errors.Join(err, fmt.Errorf("%w: %w", zerrors.ErrMultipartAbortFailed, abortErr))
 		}
 		if isUploadBodyStall(guardedCtx) {
 			return "", fmt.Errorf("%w: %w", zerrors.ErrUploadBodyStalled, err)
