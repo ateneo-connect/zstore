@@ -4,13 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	zerrors "github.com/zzenonn/zstore/internal/errors"
+	"github.com/zzenonn/zstore/internal/placement"
+	"github.com/zzenonn/zstore/internal/repository/objectstore/memstore"
 	"google.golang.org/api/googleapi"
 )
 
@@ -47,6 +52,8 @@ func TestIsRetryableUploadError(t *testing.T) {
 		{"gcs server error", &googleapi.Error{Code: 500}, true},
 		{"plain network-ish error", errors.New("connection reset by peer"), true},
 		{"stall error", fmt.Errorf("shard 3: write stalled for 1m0s"), true},
+		{"upload body stall wrapping the SDK's own cancellation", fmt.Errorf("%w: %w", zerrors.ErrUploadBodyStalled,
+			&smithy.OperationError{ServiceID: "S3", OperationName: "PutObject", Err: &smithy.CanceledError{Err: context.Canceled}}), true},
 		{"smithy OperationError wrapping a 403", &smithy.OperationError{ServiceID: "S3", OperationName: "PutObject", Err: responseError(http.StatusForbidden)}, false},
 		{"smithy OperationError wrapping a 500", &smithy.OperationError{ServiceID: "S3", OperationName: "PutObject", Err: responseError(http.StatusInternalServerError)}, true},
 	}
@@ -90,5 +97,52 @@ func TestGoldfish_DialTimeoutIsRetryable(t *testing.T) {
 	t.Logf("dial error: %v (%T)", err, err)
 	if !isRetryableUploadError(callerCtx, err) {
 		t.Fatalf("dial timeout %q classified as non-retryable", err)
+	}
+}
+
+// stallingRepo always returns the exact error shape a repository's
+// Upload returns on a watchdog expiry: ErrUploadBodyStalled wrapping
+// the SDK's own cancellation error, which also matches
+// context.Canceled - see TestIsRetryableUploadError's "upload body
+// stall" case.
+type stallingRepo struct {
+	*memstore.Store
+	calls int32
+}
+
+func (r *stallingRepo) Upload(ctx context.Context, key string, rd io.Reader) (string, error) {
+	atomic.AddInt32(&r.calls, 1)
+	io.Copy(io.Discard, rd)
+	sdkErr := &smithy.OperationError{ServiceID: "S3", OperationName: "PutObject", Err: &smithy.CanceledError{Err: context.Canceled}}
+	return "", fmt.Errorf("%w: %w", zerrors.ErrUploadBodyStalled, sdkErr)
+}
+
+// TestUploadStallWithLiveCallerIsRetried covers "Stall with a live
+// caller is retried": an upload attempt that ends with the stall
+// error while the caller's own context is still live must be
+// classified retryable and get the existing bounded number of
+// whole-upload attempts, even though the stall error also matches
+// context.Canceled.
+func TestUploadStallWithLiveCallerIsRetried(t *testing.T) {
+	registry := placement.NewBucketRegistry()
+	repo := &stallingRepo{Store: memstore.New("bucket-a", "s3")}
+	if err := registry.RegisterBucket("bucket-a", repo); err != nil {
+		t.Fatal(err)
+	}
+	fs := NewFileService(registry, newMemMetadataRepo(), placement.RoundRobinStrategy)
+	withUploadRetryBackoff(t, func(int) time.Duration { return 0 })
+
+	src := tempFileWithData(t, makeTestData(700))
+	err := fs.UploadFile(context.Background(), "unittest/stall-retry.bin", src, UploadParams{DataShards: 1, ParityShards: 1, BlockSize: 16})
+	if !errors.Is(err, zerrors.ErrUploadBodyStalled) {
+		t.Fatalf("UploadFile err = %v, want it to wrap ErrUploadBodyStalled", err)
+	}
+	// Each attempt uploads both shards (data=1, parity=1) to the one
+	// registered bucket before failing, so a single attempt calls
+	// Upload at most twice; more than that proves a second whole-
+	// upload attempt happened - the live-caller stall was retried
+	// instead of ending the upload on its first failure.
+	if calls := atomic.LoadInt32(&repo.calls); calls <= 2 {
+		t.Errorf("repository Upload called %d times, want more than 2: only one attempt ran; a live-caller stall must be retried (uploadRetryLimit=%d)", calls, uploadRetryLimit)
 	}
 }

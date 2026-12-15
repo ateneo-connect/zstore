@@ -8,6 +8,7 @@ import (
 
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	zerrors "github.com/zzenonn/zstore/internal/errors"
 	"google.golang.org/api/googleapi"
 )
 
@@ -49,6 +50,14 @@ func isRetryableUploadError(ctx context.Context, err error) bool {
 	}
 	if ctx.Err() != nil {
 		return false
+	}
+	// An upload-watchdog stall wraps the SDK's own cancellation error
+	// (which also matches context.Canceled below), but the caller's
+	// context being checked above is still live - this is a retryable
+	// stall, not the caller giving up, so it must be classified before
+	// the context.Canceled check would otherwise mistake it for one.
+	if errors.Is(err, zerrors.ErrUploadBodyStalled) {
+		return true
 	}
 	if errors.Is(err, context.Canceled) {
 		return false
