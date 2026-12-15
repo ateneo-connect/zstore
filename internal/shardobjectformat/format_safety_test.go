@@ -238,20 +238,14 @@ func TestFormatSizeArithmeticRejectsOverflow(t *testing.T) {
 		t.Fatalf("BlockOffset: err = %v, want ErrBadShardHeader for an unrepresentable offset", err)
 	}
 
-	// NewReader itself only computes StripeCount, which does not
-	// overflow here, so construction succeeds - but the very first
-	// ReadBlock must reject the unrepresentable ObjectSize before ever
-	// calling the Opener (see openSequentialStream).
-	r, err := NewReader(func(off, n int64) (io.ReadCloser, error) {
+	// NewReader's shape check (StripeCount) alone does not overflow for
+	// h, but construction must still reject this header - via its own
+	// ObjectSize check - before ever opening a stream.
+	if _, err := NewReader(func(off, n int64) (io.ReadCloser, error) {
 		t.Fatalf("Opener called despite an unrepresentable object size")
 		return nil, nil
-	}, h)
-	if err != nil {
-		t.Fatalf("NewReader: unexpected error: %v", err)
-	}
-	buf := make([]byte, h.BlockSize)
-	if err := r.ReadBlock(0, buf); !errors.Is(err, zerrors.ErrBadShardHeader) {
-		t.Fatalf("ReadBlock: err = %v, want ErrBadShardHeader before opening any stream", err)
+	}, h); !errors.Is(err, zerrors.ErrBadShardHeader) {
+		t.Fatalf("NewReader: err = %v, want ErrBadShardHeader for an unrepresentable object size, rejected before opening any stream", err)
 	}
 }
 

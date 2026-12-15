@@ -42,11 +42,23 @@ type Reader struct {
 // want's object length and block size via StripeCount, so the reader
 // needs nothing beyond the header to know the shard object's shape.
 // Returns ErrBadShardHeader without performing any I/O if want's
-// coding shape is invalid.
+// coding shape is invalid, or if the resulting object size or - for a
+// nonempty shard - the offset of its last block is not representable:
+// StripeCount alone can succeed on a shape whose derived object size
+// or block offsets overflow, and a reader built on top of one would
+// only discover that later, mid-read.
 func NewReader(open Opener, want Header) (*Reader, error) {
 	blocks, err := StripeCount(want)
 	if err != nil {
 		return nil, err
+	}
+	if _, err := ObjectSize(want); err != nil {
+		return nil, err
+	}
+	if blocks > 0 {
+		if _, err := BlockOffset(want, blocks-1); err != nil {
+			return nil, err
+		}
 	}
 	return &Reader{
 		open:   open,
