@@ -133,7 +133,7 @@ func runInitCommand(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	if err := runInit(rootCtx, dynamoDb, cfg.DynamoDBTable); err != nil {
+	if err := runInit(rootCtx, cfg, dynamoDb); err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to migrate the database: %v\n", err)
 		os.Exit(1)
 	}
@@ -141,12 +141,13 @@ func runInitCommand(cmd *cobra.Command, args []string) {
 	fmt.Println("Database initialized and migrated successfully")
 }
 
-// runInit migrates tableName up on dynamoDb - factored out of
+// runInit migrates cfg.DynamoDBTable up on dynamoDb - factored out of
 // runInitCommand, which builds dynamoDb from real AWS credentials, so
-// a test can drive the same wiring with an injected fake client
-// instead (see cmd/migrate_test.go).
-func runInit(ctx context.Context, dynamoDb *db.DynamoDb, tableName string) error {
-	return dynamoDb.MigrateDb(ctx, tableName)
+// a test can drive the same wiring, reading the table name from cfg
+// itself, with an injected fake client instead (see
+// cmd/migrate_test.go).
+func runInit(ctx context.Context, cfg *config.Config, dynamoDb *db.DynamoDb) error {
+	return dynamoDb.MigrateDb(ctx, cfg.DynamoDBTable)
 }
 
 // runDownCommand handles database migration rollback
@@ -157,7 +158,7 @@ func runDownCommand(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	if err := runDown(rootCtx, dynamoDb, cfg.DynamoDBTable); err != nil {
+	if err := runDown(rootCtx, cfg, dynamoDb); err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to roll back migrations: %v\n", err)
 		os.Exit(1)
 	}
@@ -165,10 +166,10 @@ func runDownCommand(cmd *cobra.Command, args []string) {
 	fmt.Println("Database migrations rolled back successfully")
 }
 
-// runDown rolls back tableName's migrations on dynamoDb - factored
-// out of runDownCommand for the same reason as runInit above.
-func runDown(ctx context.Context, dynamoDb *db.DynamoDb, tableName string) error {
-	return dynamoDb.MigrateDown(ctx, tableName)
+// runDown rolls back cfg.DynamoDBTable's migrations on dynamoDb -
+// factored out of runDownCommand for the same reason as runInit above.
+func runDown(ctx context.Context, cfg *config.Config, dynamoDb *db.DynamoDb) error {
+	return dynamoDb.MigrateDown(ctx, cfg.DynamoDBTable)
 }
 
 func initConfig() {
@@ -191,7 +192,7 @@ func initConfig() {
 	var unavailableBuckets []string
 	bucketRegistry, unavailableBuckets, placementErr = initRepositories(cfg.PlacementStrategy, cfg.AwsConfig, cfg.GcsClient, cfg.Buckets)
 
-	metadataRepository := db.NewMetadataRepository(dynamoDb.Client, cfg.DynamoDBTable)
+	metadataRepository := newMetadataRepository(cfg, dynamoDb)
 
 	// Create repository factory for raw file service
 	factory := objectstore.NewObjectRepositoryFactory(cfg.AwsConfig, cfg.GcsClient)
@@ -204,6 +205,14 @@ func initConfig() {
 		fileService.SetUnavailableBuckets(unavailableBuckets)
 	}
 	rawFileService = service.NewRawFileService(factory)
+}
+
+// newMetadataRepository builds the metadata repository for
+// cfg.DynamoDBTable on dynamoDb - factored out of initConfig so a test
+// can drive the same wiring, reading the table name from cfg itself,
+// with an injected fake client (see cmd/migrate_test.go).
+func newMetadataRepository(cfg *config.Config, dynamoDb *db.DynamoDb) db.MetadataRepository {
+	return db.NewMetadataRepository(dynamoDb.Client, cfg.DynamoDBTable)
 }
 
 // initRepositories validates the configured placement strategy name

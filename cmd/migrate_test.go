@@ -8,6 +8,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	dynamodbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi"
+	"github.com/zzenonn/zstore/internal/config"
 	"github.com/zzenonn/zstore/internal/domain"
 	"github.com/zzenonn/zstore/internal/repository/db"
 	"github.com/zzenonn/zstore/internal/repository/migrate"
@@ -84,11 +85,12 @@ func (f *fakeWiringTaggingClient) UntagResources(ctx context.Context, params *re
 // both the registered flag default and the migration/metadata-
 // repository wiring that consumes cfg.DynamoDBTable must target
 // "default-table", never the legacy hardcoded "object_metadata". It
-// exercises runInit and runDown - the same functions
-// runInitCommand/runDownCommand call after building their real
-// db.DynamoDb - and a real MetadataRepository's GetItem/PutItem,
-// rather than calling DynamoDb's migration methods or constructing
-// (and discarding) a MetadataRepository directly: a wiring mistake
+// builds a *config.Config exactly as initConfig would (no override
+// present) and exercises runInit, runDown and newMetadataRepository -
+// the same functions runInitCommand/runDownCommand/initConfig call
+// after building their real db.DynamoDb, which read cfg.DynamoDBTable
+// themselves - and a real MetadataRepository's GetItem/PutItem,
+// rather than supplying the table name directly: a wiring mistake
 // that hardcoded a table name anywhere in that CLI path would still
 // show up here.
 func TestMigrationWiringKeepsDefaultTable(t *testing.T) {
@@ -103,20 +105,21 @@ func TestMigrationWiringKeepsDefaultTable(t *testing.T) {
 	// cfg.DynamoDBTable with no override present - exactly what
 	// initConfig and runInitCommand/runDownCommand use.
 	tableName := flag.DefValue
+	testCfg := &config.Config{DynamoDBTable: tableName}
 	ctx := context.Background()
 
 	client := &fakeWiringDynamoClient{}
 	tagging := &fakeWiringTaggingClient{}
 	dynamoDb := &db.DynamoDb{Client: client, TaggingClient: tagging}
 
-	if err := runInit(ctx, dynamoDb, tableName); err != nil {
+	if err := runInit(ctx, testCfg, dynamoDb); err != nil {
 		t.Fatalf("runInit: %v", err)
 	}
-	if err := runDown(ctx, dynamoDb, tableName); err != nil {
+	if err := runDown(ctx, testCfg, dynamoDb); err != nil {
 		t.Fatalf("runDown: %v", err)
 	}
 
-	metadataRepo := db.NewMetadataRepository(client, tableName)
+	metadataRepo := newMetadataRepository(testCfg, dynamoDb)
 	meta := domain.ObjectMetadata{
 		Prefix: "unittest", FileName: "wiring.bin", FormatVersion: domain.FormatVersion,
 		UploadID: "upid", OriginalSize: 1, FileSHA256: "sha", DataShards: 1, ParityShards: 1,
