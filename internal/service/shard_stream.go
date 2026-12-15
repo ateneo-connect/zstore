@@ -132,57 +132,88 @@ type openResult struct {
 	err   error
 }
 
-// open implements shardobjectformat.Opener over repo.OpenReader, bounding
-// the call itself by stallTimeout (a hung GET that never returns headers
-// must not hang the whole download any more than a stall partway through
-// the body would) and wrapping the returned stream with a per-read stall
-// guard, and latching a permanent error the first time the backend
+// open implements shardobjectformat.Opener over repo.OpenReader: it
+// returns promptly on caller cancellation, bounds the call itself by
+// stallTimeout otherwise (a hung GET that never returns headers must
+// not hang the whole download any more than a stall partway through
+// the body would), wraps a successful stream with a per-read stall
+// guard, and latches a permanent error the first time the backend
 // reports a total object size that disagrees with what the header
-// implies: an object stored with the wrong number of stripes (truncated,
-// or with extra trailing bytes) is invalid regardless of which individual
-// blocks within it still check out.
+// implies: an object stored with the wrong number of stripes
+// (truncated, or with extra trailing bytes) is invalid regardless of
+// which individual blocks within it still check out.
 //
-// OpenReader runs in its own goroutine so open can return the timeout
-// error itself the moment stallTimeout passes, without depending on the
-// backend ever noticing readCtx's cancellation - cancelling it still
-// makes a well-behaved backend's call return promptly, but open does not
-// wait around for that: a late result is handled by drainLateOpen in the
-// background, closing whatever reader it got so it isn't leaked.
+// OpenReader runs in its own worker goroutine over an unbuffered
+// result channel, so open can return the moment the caller's context
+// is done or stallTimeout passes, without depending on the backend
+// ever noticing readCtx's cancellation - cancelling it still makes a
+// well-behaved backend's call return promptly, but open does not wait
+// around for that. There is no separate drainer: the same worker that
+// called OpenReader is the one that notices abandonment (via the
+// closed abandoned channel) and closes whatever reader it got itself,
+// including one accompanied by an error. A backend that never returns
+// at all - ignoring cancellation entirely - leaves that worker
+// blocked forever; Go cannot forcibly reclaim it, and this function
+// promises nothing beyond not adding a second, equally stuck goroutine
+// on top of it.
 func (s *formattedShardSource) open(off, n int64) (io.ReadCloser, error) {
 	if s.sizeErr != nil {
 		return nil, s.sizeErr
 	}
-	readCtx, cancel := context.WithCancel(s.ctx)
+	if err := s.ctx.Err(); err != nil {
+		// Pre-cancelled: never start backend I/O for a call that is
+		// already known to be unwanted.
+		return nil, err
+	}
 
-	done := make(chan openResult, 1)
+	readCtx, cancel := context.WithCancel(s.ctx)
+	result := make(chan openResult) // unbuffered: a pure handoff.
+	abandoned := make(chan struct{})
+
 	go func() {
 		rc, total, err := s.repo.OpenReader(readCtx, s.key, off, n)
-		done <- openResult{rc, total, err}
+		select {
+		case result <- openResult{rc, total, err}:
+			// The caller received it and now owns cancel/closing.
+		case <-abandoned:
+			// open already gave up (timeout or caller cancellation) and
+			// closed abandoned before leaving; nothing else will ever
+			// receive on result, so this worker closes the result
+			// itself instead of leaking it.
+			if err == nil && rc != nil {
+				rc.Close()
+			}
+		}
 	}()
 
-	select {
-	case res := <-done:
-		return s.finishOpen(res, cancel)
-	case <-time.After(s.stallTimeout):
-		// Cancel now, so a well-behaved backend's call returns promptly -
-		// but don't wait around for it: drainLateOpen does that in the
-		// background, closing whatever reader eventually arrives even if
-		// the backend ignores the cancellation entirely.
-		cancel()
-		go drainLateOpen(done)
-		return nil, fmt.Errorf("shard %d: open: stalled for %s", s.want.ShardIndex, s.stallTimeout)
-	}
-}
+	timer := time.NewTimer(s.stallTimeout)
+	defer timer.Stop()
 
-// drainLateOpen waits for an OpenReader call open has already given up
-// on (and reported a timeout for) to actually finish, and closes
-// whatever reader it got, so it isn't leaked - including from a backend
-// that ignores readCtx's cancellation entirely and only returns once its
-// own request finishes on its own.
-func drainLateOpen(done <-chan openResult) {
-	res := <-done
-	if res.err == nil && res.rc != nil {
-		res.rc.Close()
+	select {
+	case res := <-result:
+		// Recheck cancellation before accepting a result that arrived
+		// in the same instant the caller gave up: select's choice among
+		// simultaneously-ready cases is not ordered by which select
+		// case is listed first.
+		if err := s.ctx.Err(); err != nil {
+			cancel()
+			if res.err == nil && res.rc != nil {
+				res.rc.Close()
+			}
+			return nil, err
+		}
+		return s.finishOpen(res, cancel)
+	case <-s.ctx.Done():
+		cancel()
+		close(abandoned)
+		return nil, s.ctx.Err()
+	case <-timer.C:
+		// Cancel now, so a well-behaved backend's call returns promptly -
+		// but don't wait around for it: the worker goroutine above
+		// handles a late-arriving result on its own.
+		cancel()
+		close(abandoned)
+		return nil, fmt.Errorf("shard %d: open: stalled for %s", s.want.ShardIndex, s.stallTimeout)
 	}
 }
 
