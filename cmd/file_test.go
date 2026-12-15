@@ -1292,6 +1292,67 @@ func TestTransferProgressFinishesOnlyAfterOperationSuccess(t *testing.T) {
 	})
 }
 
+// fakeRawUploader is a rawUploader whose UploadToRepository simply
+// calls fn, for driving runUploadRaw in tests without a real S3/GCS
+// backend.
+type fakeRawUploader struct {
+	fn func(ctx context.Context, bucketName, key string, reader io.Reader, providerType objectstore.RepositoryType, region string) error
+}
+
+func (f *fakeRawUploader) UploadToRepository(ctx context.Context, bucketName, key string, reader io.Reader, providerType objectstore.RepositoryType, region string) error {
+	return f.fn(ctx, bucketName, key, reader, providerType, region)
+}
+
+// TestRawUploadProgressFinishesOnlyAfterSuccess covers "upload-raw
+// uses the gated progress lifecycle": upload-raw must share the same
+// success-gated progress helper as the other transfer commands - the
+// bar finishes exactly once on success and exits without completing
+// on failure, even though its total is known upfront (unlike
+// download-raw's unknown-total spinner).
+func TestRawUploadProgressFinishesOnlyAfterSuccess(t *testing.T) {
+	srcPath := filepath.Join(t.TempDir(), "src.bin")
+	if err := os.WriteFile(srcPath, []byte("all the bytes"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	t.Run("success", func(t *testing.T) {
+		uploader := &fakeRawUploader{fn: func(context.Context, string, string, io.Reader, objectstore.RepositoryType, string) error {
+			return nil
+		}}
+		rec := withRecordingProgress(t)
+		var dest string
+		var err error
+		captureStderr(t, func() {
+			dest, err = runUploadRaw(context.Background(), uploader, srcPath, "s3://bucket/key", false, "us-east-1")
+		})
+		if err != nil {
+			t.Fatalf("runUploadRaw: %v", err)
+		}
+		if dest != "s3://bucket/key" {
+			t.Errorf("dest = %q, want %q", dest, "s3://bucket/key")
+		}
+		assertFinishExit(t, rec, 1, 0)
+	})
+
+	t.Run("failure after transferring all bytes", func(t *testing.T) {
+		uploader := &fakeRawUploader{fn: func(_ context.Context, _, _ string, reader io.Reader, _ objectstore.RepositoryType, _ string) error {
+			if _, err := io.Copy(io.Discard, reader); err != nil {
+				t.Fatalf("io.Copy: %v", err)
+			}
+			return fmt.Errorf("simulated backend failure")
+		}}
+		rec := withRecordingProgress(t)
+		var err error
+		captureStderr(t, func() {
+			_, err = runUploadRaw(context.Background(), uploader, srcPath, "gs://bucket/key", false, "")
+		})
+		if err == nil {
+			t.Fatal("expected a backend failure")
+		}
+		assertFinishExit(t, rec, 0, 1)
+	})
+}
+
 // TestUploadProgressNeverCompletesOnMetadataFailure covers "Metadata
 // publication fails after transfer": once every source byte has been
 // transferred but CreateMetadata fails, captured rendered progress

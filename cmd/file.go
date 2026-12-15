@@ -324,6 +324,77 @@ func uploadFile(ctx context.Context, key string, src *os.File, size int64, p ser
 	return nil
 }
 
+// rawUploader is the subset of *service.RawFileService upload-raw
+// needs, narrowed to a consumer-defined interface so runUploadRaw can
+// be unit tested against a fake instead of a real S3/GCS backend.
+type rawUploader interface {
+	UploadToRepository(ctx context.Context, bucketName, key string, reader io.Reader, providerType objectstore.RepositoryType, region string) error
+}
+
+// runUploadRaw implements upload-raw: it parses url and validates the
+// required S3 region before ever opening filePath, resolves the
+// destination key the same way resolveUploadKey does for the erasure-
+// coded upload, then runs the transfer through the same success-
+// gated progress lifecycle every other transfer helper uses (see
+// newProgressBarFn) - Finish only after the backend upload succeeds,
+// Exit without completion on any failure. It returns the resolved
+// destination ("s3://bucket/key" or "gs://bucket/key") on success,
+// and never calls os.Exit, so tests can call it directly.
+func runUploadRaw(ctx context.Context, uploader rawUploader, filePath, url string, quiet bool, region string) (string, error) {
+	var bucket, key string
+	var err error
+	scheme := "gs"
+	providerType := objectstore.GCSType
+	switch {
+	case strings.HasPrefix(url, "s3://"):
+		bucket, key, err = parseS3URL(url)
+		scheme, providerType = "s3", objectstore.S3Type
+	case strings.HasPrefix(url, "gs://"):
+		bucket, key, err = parseGCSURL(url)
+		region = ""
+	default:
+		return "", fmt.Errorf("URL must start with s3:// or gs://")
+	}
+	if err != nil {
+		return "", err
+	}
+	if providerType == objectstore.S3Type && region == "" {
+		return "", fmt.Errorf("--region flag is required for S3 operations")
+	}
+
+	// If key ends with / or is empty, append filename.
+	if key == "" || strings.HasSuffix(key, "/") {
+		key = key + filepath.Base(filePath)
+	}
+
+	file, err := os.Open(filePath)
+	if err != nil {
+		return "", fmt.Errorf("open %s: %w", filePath, err)
+	}
+	defer file.Close()
+	stat, err := file.Stat()
+	if err != nil {
+		return "", fmt.Errorf("stat %s: %w", filePath, err)
+	}
+
+	bar := newProgressBarFn(stat.Size(), quiet, "uploading")
+	var src io.Reader = file
+	if bar != nil {
+		src = io.TeeReader(file, bar)
+	}
+
+	if err := uploader.UploadToRepository(ctx, bucket, key, src, providerType, region); err != nil {
+		if bar != nil {
+			bar.Exit()
+		}
+		return "", err
+	}
+	if bar != nil {
+		bar.Finish()
+	}
+	return fmt.Sprintf("%s://%s/%s", scheme, bucket, key), nil
+}
+
 var uploadRawCmd = &cobra.Command{
 	Use:   "upload-raw [file-path] [s3://bucket/object | gs://bucket/object]",
 	Short: "Upload a file directly without erasure coding to S3 or GCS",
@@ -335,84 +406,17 @@ var uploadRawCmd = &cobra.Command{
 			fmt.Fprintf(os.Stderr, "Error: destination URL is required (s3://bucket/key or gs://bucket/key)\n")
 			os.Exit(1)
 		}
-
 		url := args[1]
-		var bucket, key string
-		var err error
-
-		// Parse URL based on scheme
-		if strings.HasPrefix(url, "s3://") {
-			bucket, key, err = parseS3URL(url)
-		} else if strings.HasPrefix(url, "gs://") {
-			bucket, key, err = parseGCSURL(url)
-		} else {
-			fmt.Fprintf(os.Stderr, "Error: URL must start with s3:// or gs://\n")
-			os.Exit(1)
-		}
-
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
-		}
-
-		// If key ends with / or is empty, append filename
-		if key == "" || strings.HasSuffix(key, "/") {
-			key = key + filepath.Base(filePath)
-		}
-
-		file, err := os.Open(filePath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error opening file: %v\n", err)
-			os.Exit(1)
-		}
-		defer file.Close()
 
 		quiet, _ := cmd.Flags().GetBool("quiet")
 		region, _ := cmd.Flags().GetString("region")
 
-		stat, err := file.Stat()
+		dest, err := runUploadRaw(rootCtx, rawFileService, filePath, url, quiet, region)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error stating file: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error uploading file: %v\n", err)
 			os.Exit(1)
 		}
-		bar := newProgressBarFn(stat.Size(), quiet, "uploading")
-		var src io.Reader = file
-		if bar != nil {
-			src = io.TeeReader(file, bar)
-		}
-
-		// Route to appropriate repository
-		if strings.HasPrefix(url, "s3://") {
-			if region == "" {
-				fmt.Fprintf(os.Stderr, "Error: --region flag is required for S3 operations\n")
-				os.Exit(1)
-			}
-			err = rawFileService.UploadToRepository(rootCtx, bucket, key, src, objectstore.S3Type, region)
-			if err != nil {
-				if bar != nil {
-					bar.Exit()
-				}
-				fmt.Fprintf(os.Stderr, "Error uploading to S3: %v\n", err)
-				os.Exit(1)
-			}
-			if bar != nil {
-				bar.Finish()
-			}
-			fmt.Printf("File uploaded successfully: %s -> s3://%s/%s\n", filePath, bucket, key)
-		} else {
-			err = rawFileService.UploadToRepository(rootCtx, bucket, key, src, objectstore.GCSType, "")
-			if err != nil {
-				if bar != nil {
-					bar.Exit()
-				}
-				fmt.Fprintf(os.Stderr, "Error uploading to GCS: %v\n", err)
-				os.Exit(1)
-			}
-			if bar != nil {
-				bar.Finish()
-			}
-			fmt.Printf("File uploaded successfully: %s -> gs://%s/%s\n", filePath, bucket, key)
-		}
+		fmt.Printf("File uploaded successfully: %s -> %s\n", filePath, dest)
 	},
 }
 
