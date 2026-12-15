@@ -243,6 +243,9 @@ func (s *formattedShardSource) open(off, n int64) (io.ReadCloser, error) {
 // stallGuardReader, which calls it itself on a stalled Read or on Close.
 func (s *formattedShardSource) finishOpen(res openResult, cancel context.CancelFunc) (io.ReadCloser, error) {
 	if res.err != nil {
+		if res.rc != nil {
+			res.rc.Close()
+		}
 		cancel()
 		return nil, res.err
 	}
