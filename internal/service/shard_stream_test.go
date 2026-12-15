@@ -289,6 +289,45 @@ func TestShardOpenTimeoutClosesAbandonedLateReader(t *testing.T) {
 	}
 }
 
+// TestShardOpenClosesReaderReturnedWithError covers "Open returns
+// both a reader and an error": whether the result arrives after open
+// has already given up (timeout) or after the caller has cancelled,
+// the worker goroutine that received it from OpenReader must close
+// its non-nil reader itself even though the result also carries an
+// error - open's own select only ever forwards the error, never the
+// reader, in that case.
+func TestShardOpenClosesReaderReturnedWithError(t *testing.T) {
+	for _, mode := range []string{"timeout", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			release := make(chan struct{})
+			reader := &trackedReadCloser{Reader: strings.NewReader("data")}
+			repo := &fakeOpenRepo{openReader: func(ctx context.Context, key string, offset, length int64) (io.ReadCloser, int64, error) {
+				<-release
+				return reader, 4, errors.New("late backend error with a body attached")
+			}}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			stall := 30 * time.Millisecond
+			if mode == "cancel" {
+				stall = 10 * time.Second
+				go func() { time.Sleep(20 * time.Millisecond); cancel() }()
+			}
+			s := newOpenTestSource(ctx, repo, stall)
+			if _, err := s.open(0, 4); err == nil {
+				t.Fatal("expected an error")
+			}
+			close(release)
+			deadline := time.Now().Add(2 * time.Second)
+			for atomic.LoadInt32(&reader.closed) == 0 && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if got := atomic.LoadInt32(&reader.closed); got != 1 {
+				t.Errorf("abandoned late reader accompanied by an error closed %d times, want exactly 1", got)
+			}
+		})
+	}
+}
+
 // TestShardOpenReturnsPromptlyOnCallerCancellation covers "Caller
 // cancels an outstanding open": a backend that blocks ignoring its
 // context must not keep open waiting past the caller's own

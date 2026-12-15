@@ -197,8 +197,9 @@ func (s *formattedShardSource) open(off, n int64) (io.ReadCloser, error) {
 			// open already gave up (timeout or caller cancellation) and
 			// closed abandoned before leaving; nothing else will ever
 			// receive on result, so this worker closes the result
-			// itself instead of leaking it.
-			if err == nil && rc != nil {
+			// itself instead of leaking it - including a reader
+			// returned together with an error.
+			if rc != nil {
 				rc.Close()
 			}
 		}
@@ -215,7 +216,7 @@ func (s *formattedShardSource) open(off, n int64) (io.ReadCloser, error) {
 		// case is listed first.
 		if err := s.ctx.Err(); err != nil {
 			cancel()
-			if res.err == nil && res.rc != nil {
+			if res.rc != nil {
 				res.rc.Close()
 			}
 			return nil, err
