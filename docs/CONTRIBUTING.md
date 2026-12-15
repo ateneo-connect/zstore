@@ -187,52 +187,32 @@ const (
     SomeIndexVersion = "20260424000000_add_some_index"
 )
 
-// AddSomeIndex, like CreateObjectMetadataTable, takes the table name as
-// a constructor argument instead of hardcoding it, so it always
-// targets the configured metadata table (cfg.DynamoDBTable) rather
-// than a name of its own.
-type AddSomeIndex struct {
-    tableName string
-}
-
-func NewAddSomeIndex(tableName string) *AddSomeIndex {
-    return &AddSomeIndex{tableName: tableName}
-}
+type AddSomeIndex struct{}
 
 func (m *AddSomeIndex) Version() string   { return SomeIndexVersion }
-func (m *AddSomeIndex) TableName() string { return m.tableName }
+func (m *AddSomeIndex) TableName() string { return ObjectMetadataTableName }
 
-func (m *AddSomeIndex) Up(ctx context.Context, client DynamoDBClient) error {
-    // Create index, modify table, etc., against m.tableName.
+func (m *AddSomeIndex) Up(ctx context.Context, client *dynamodb.Client) error {
+    // Create index, modify table, etc.
     return nil
 }
 
-func (m *AddSomeIndex) Down(ctx context.Context, client DynamoDBClient) error {
-    // Reverse the Up operation.
+func (m *AddSomeIndex) Down(ctx context.Context, client *dynamodb.Client) error {
+    // Reverse the Up operation
     return nil
 }
 ```
 
-2. Register it in `buildMigrations` in `internal/repository/db/migrate.go`:
+2. Register it in `internal/repository/db/migrate.go`:
 
 ```go
-func buildMigrations(tableName string) []Migration {
-    return []Migration{
-        migrate.NewCreateObjectMetadataTable(tableName),
-        migrate.NewAddSomeIndex(tableName),  // Add here — order matters
-    }
+var migrations = []Migration{
+    &migrate.CreateObjectMetadataTable{},
+    &migrate.AddSomeIndex{},  // Add here — order matters
 }
 ```
 
-Migrations run in slice order. Rollbacks run in reverse order, and for
-each applied migration, rollback removes its Migration/MigratedAt tags
-*before* calling Down - so a successful rollback never leaves a stale
-tag on a table it then deletes. If tag removal fails, Down is never
-called and the table (with its tags) is left exactly as it was. If tag
-removal succeeds but Down then fails (for example, DeleteTable itself
-errors), the table is left untagged but still present; that residual
-state must be resolved manually (fix the Down failure, then rerun
-`down`, or restore the tags) before retrying rollback.
+Migrations run in slice order. Rollbacks run in reverse order.
 
 ## Code Conventions
 

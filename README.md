@@ -73,8 +73,6 @@ buckets:
     region: us-west-2  # Required for S3 buckets
 ```
 
-`buckets` must be a map of bucket definitions, and each bucket definition a map; `bucket_name`, `platform`, and `region`, if present at all (including explicitly `null`), must be strings. A malformed `buckets` value, bucket entry, or field fails configuration loading outright, naming the offending setting or bucket - it never silently drops that bucket or falls back to a default for a field you did set. Omitting a field entirely still defaults it: `bucket_name` to the map key, `platform` to `s3`, `region` to `""`.
-
 ### 2. Environment Setup
 
 ```bash
@@ -144,8 +142,6 @@ Note: use `source .env` to ensure that your shell is using the correct environme
  - `1MB` or `1M` - Mebibytes (1024×1024 bytes)
  - `1GB` or `1G` - Gibibytes (1024×1024×1024 bytes)
 - `1TB` or `1T` - Tebibytes (1024×1024×1024×1024 bytes)
-- A fractional value (`2.5GB`, `.5KB`, `1.`) and surrounding or number/unit whitespace (` 512 MB `) are also accepted; a fractional byte truncates toward zero (`1.9B` → 1 byte). Empty or whitespace-only input means no limit (0).
-- Rejected: a sign (`-1GB`, `+1GB`), exponent notation (`1e3B`), a digit separator (`1,000MB`), an internal space inside the number (`1 2GB`), a non-numeric value (`NaN`, `Inf`), an unknown unit, or a value whose exact byte count exceeds `MaxInt64` (even a fraction of a byte over the boundary, e.g. `9223372036854775807.1B`) - these fail with an error rather than silently dropping characters or substituting a different limit.
 
 **Upload Raw Files (without erasure coding)**
 ```bash
@@ -175,8 +171,6 @@ Download writes to `<output-path>.partial` and renames it into place only after 
 **Memory Limit Options:**
 - `--memory-limit`: Memory limit for download operations (e.g., `512MB`, `1GB`). Prevents OOM errors using Go's `runtime/debug.SetMemoryLimit()` (Go 1.21+).
 
-Independent of `--memory-limit`, erasure-coded download also caps the combined size of every shard-block and reconstruction buffer it holds at once - `(data_shards + parity_shards) * block_size` - at 256 MiB, a fixed default with no flag. An object whose stored coding metadata would need more than that is rejected before the decoder is built or any shard is opened, naming the requested byte count. This covers only that fixed per-download block-buffer footprint (reconstruction reuses the same buffers across every stripe, not one allocation per stripe); it is not a process-wide memory ceiling and does not apply to `delete`, which never allocates a download buffer in the first place.
-
 **Download Raw Files (without erasure coding)**
 ```bash
 # Download without erasure coding (raw file) - region required for S3
@@ -188,8 +182,6 @@ Independent of `--memory-limit`, erasure-coded download also caps the combined s
 # Download raw file in quiet mode
 ./zstore download-raw s3://my-bucket/path/file.txt /path/to/output.txt --region us-west-2 --quiet
 ```
-
-`download-raw` follows the same staged-write rules as erasure-coded `download`: it validates the URL, destination, and (for S3) the required `--region` flag before touching the output at all, writes the backend's bytes to a sibling `.partial` file, and publishes by rename only after that transfer, a chmod, and an fsync all succeed. A failed or canceled download, or a finalization (chmod/sync/close/rename) failure, therefore never truncates or otherwise modifies an existing output file - it preserves it exactly and removes the partial. A raw download has no stored hash to verify against; a successful backend transfer plus successful finalization is its only completion criterion. New outputs get the normal umask-reduced default mode (`0666 &^ umask`); overwriting an existing regular file keeps that file's mode. An output path that already exists but isn't a regular file fails clearly, the same as `download`'s own rule.
 
 #### Delete Commands
 
@@ -217,10 +209,6 @@ Independent of `--memory-limit`, erasure-coded download also caps the combined s
 
 ## Command Options
 
-### Progress Bars
-
-`upload`, `upload-raw`, `download`, and `download-raw` each show one whole-file progress bar on stderr unless `--quiet` is set. Its displayed percentage never reaches 100% on its own, no matter how many bytes have moved - only reaching 100% once the operation has actually finished: for upload, once metadata has been published; for download and download-raw, once the backend transfer, verification (where applicable - download-raw has no stored hash to check against), and the output file's finalization (chmod, fsync, close, rename) have all succeeded. A failure at any point, including after every byte has already passed through the bar, leaves it short of 100% and exits it in place instead.
-
 ### Global Options
 - `--quiet, -q`: Suppress progress bars and verbose output
 - `--config`: Config file path (default: ./config.yaml)
@@ -234,8 +222,6 @@ Independent of `--memory-limit`, erasure-coded download also caps the combined s
 - `--memory-limit`: Soft memory target for the operation (e.g., `512MB`, `1GB`). Sets a soft Go heap limit via `runtime/debug.SetMemoryLimit()`; does not cap allocations.
 
 A handful of things that used to be flags are now fixed defaults: the stripe block size (1 MiB), the shard upload retry limit (3 attempts), and the failed-upload cleanup timeout (60s). An upload that still fails after exhausting its retries on some shard reports the error (naming the shard and bucket) and writes no metadata; shards already written for that upload are deleted best-effort in the background.
-
-Each shard upload (to S3 or GCS) is also bounded by a 60-second request-body inactivity timer, a fixed default: if the HTTP transport goes 60 seconds without reading any further bytes from the request body - including after the body has been fully sent but before response headers arrive - that shard's upload is canceled and reported as a retryable stall, counting as one of the 3 attempts above. This measures bytes the transport has actually read from the body, not bytes the remote peer has acknowledged, and resets on every such read, however the source happens to chunk them; a slow but steadily progressing upload has no overall time limit. Cleanup of a canceled multipart upload (see below) runs on its own independent 60-second budget, separate from both this timer and the upload's own retry budget.
 
 ### Download Options
 - `--memory-limit`: Soft memory target for the operation (e.g., `512MB`, `1GB`). Sets a soft Go heap limit via `runtime/debug.SetMemoryLimit()`; does not cap allocations.
