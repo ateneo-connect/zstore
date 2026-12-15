@@ -187,6 +187,8 @@ Download writes to `<output-path>.partial` and renames it into place only after 
 ./zstore download-raw s3://my-bucket/path/file.txt /path/to/output.txt --region us-west-2 --quiet
 ```
 
+`download-raw` follows the same staged-write rules as erasure-coded `download`: it validates the URL, destination, and (for S3) the required `--region` flag before touching the output at all, writes the backend's bytes to a sibling `.partial` file, and publishes by rename only after that transfer, a chmod, and an fsync all succeed. A failed or canceled download, or a finalization (chmod/sync/close/rename) failure, therefore never truncates or otherwise modifies an existing output file - it preserves it exactly and removes the partial. A raw download has no stored hash to verify against; a successful backend transfer plus successful finalization is its only completion criterion. New outputs get the normal umask-reduced default mode (`0666 &^ umask`); overwriting an existing regular file keeps that file's mode. An output path that already exists but isn't a regular file fails clearly, the same as `download`'s own rule.
+
 #### Delete Commands
 
 **Delete with Erasure Coding**

@@ -316,39 +316,35 @@ func defaultFileMode() os.FileMode {
 	return os.FileMode(0666) &^ os.FileMode(mask)
 }
 
-// downloadToFile downloads key to outputPath: it writes to a fresh
-// temporary file next to outputPath (named "<base>.<random>.partial" via
-// os.CreateTemp, so two concurrent downloads to the same outputPath never
-// collide or clobber each other's partial file), fsyncs it, and renames
-// it to outputPath only after DownloadFile's SHA-256 check passes. On any
-// failure, including a sync or close error, the partial file is removed,
-// so a failed download never leaves one behind - except if the process is
-// killed outright, which no rename-on-success scheme can prevent.
-// outputPath, if it already exists, must be a regular file; anything else
-// - a pipe, a character device such as /dev/stdout, a symlink to one -
-// fails clearly before anything is written. Unless quiet, a single
-// whole-file progress bar tracks bytes written to the output; it starts
-// as a byte-count spinner (its total isn't known here, without a second
-// metadata lookup) and becomes a percentage once DownloadFile reads the
-// object's metadata and sets it via ProgressTotal. The bar finishes (fills
-// to 100%) only if the download actually succeeds; any failure exits it
-// in place instead, so a stripe-unrecoverable or hash-mismatch error is
-// never followed by a bar reading 100%. Before the rename, the partial
-// file (os.CreateTemp always creates it 0600) is chmod'd to the mode a
-// new file would normally get (0666 &^ umask), or to outputPath's
-// existing mode when overwriting - a rename can't carry a mode over from
-// a different inode on its own.
-func downloadToFile(ctx context.Context, key, outputPath string, quiet bool) error {
-	// The mode the renamed file should end up with: the existing file's
-	// mode when overwriting (os.Rename would otherwise lose it, since
-	// the partial file is a different inode), or the normal
-	// umask-reduced default for a new file.
+// stageDownload is the shared staging/finalization helper behind both
+// downloadToFile (erasure-coded, io.Writer) and download-raw
+// (io.WriterAt): it validates outputPath's eligibility, writes to a
+// fresh temporary file next to it (named "<base>.<random>.partial" via
+// os.CreateTemp, so two concurrent downloads to the same outputPath
+// never collide or clobber each other's partial file), and renames it
+// to outputPath only after transfer, chmod, and sync all succeed.
+// outputPath, if it already exists, must be a regular file; anything
+// else - a pipe, a character device such as /dev/stdout, a symlink to
+// one - fails clearly before the partial file is even created, so no
+// existing output is ever truncated or otherwise disturbed by a
+// request that was going to fail anyway. On any failure, including a
+// chmod, sync, close, or rename error, the partial file is closed and
+// removed and outputPath is left exactly as it was - except if the
+// process is killed outright, which no rename-on-success scheme can
+// prevent. Before the rename, the partial file (os.CreateTemp always
+// creates it 0600) is chmod'd to the mode a new file would normally
+// get (0666 &^ umask), or to outputPath's existing mode when
+// overwriting - a rename can't carry a mode over from a different
+// inode on its own.
+func stageDownload(outputPath string, transfer func(f *os.File) error) (err error) {
 	mode := defaultFileMode()
-	if info, err := os.Stat(outputPath); err == nil {
+	if info, statErr := os.Stat(outputPath); statErr == nil {
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("output must be a regular file")
 		}
 		mode = info.Mode().Perm()
+	} else if !os.IsNotExist(statErr) {
+		return fmt.Errorf("stat %s: %w", outputPath, statErr)
 	}
 
 	dir := filepath.Dir(outputPath)
@@ -358,46 +354,52 @@ func downloadToFile(ctx context.Context, key, outputPath string, quiet bool) err
 		return fmt.Errorf("create partial file next to %s: %w", outputPath, err)
 	}
 	partialPath := outFile.Name()
-
-	bar := newProgressBar(-1, quiet, "downloading")
-
-	if err := fileService.DownloadFile(ctx, key, outFile, bar); err != nil {
-		if bar != nil {
-			bar.Exit()
+	defer func() {
+		if err != nil {
+			outFile.Close()
+			os.Remove(partialPath)
 		}
-		outFile.Close()
-		os.Remove(partialPath)
+	}()
+
+	if err = transfer(outFile); err != nil {
 		return err
 	}
-	if err := outFile.Chmod(mode); err != nil {
-		if bar != nil {
-			bar.Exit()
-		}
-		outFile.Close()
-		os.Remove(partialPath)
+	if err = outFile.Chmod(mode); err != nil {
 		return fmt.Errorf("chmod %s: %w", partialPath, err)
 	}
-	if err := outFile.Sync(); err != nil {
-		if bar != nil {
-			bar.Exit()
-		}
-		outFile.Close()
-		os.Remove(partialPath)
+	if err = outFile.Sync(); err != nil {
 		return fmt.Errorf("sync %s: %w", partialPath, err)
 	}
-	if err := outFile.Close(); err != nil {
-		if bar != nil {
-			bar.Exit()
-		}
-		os.Remove(partialPath)
+	if err = outFile.Close(); err != nil {
 		return fmt.Errorf("close %s: %w", partialPath, err)
 	}
-	if err := os.Rename(partialPath, outputPath); err != nil {
+	if err = os.Rename(partialPath, outputPath); err != nil {
+		return fmt.Errorf("rename %s to %s: %w", partialPath, outputPath, err)
+	}
+	return nil
+}
+
+// downloadToFile downloads key to outputPath via stageDownload. Unless
+// quiet, a single whole-file progress bar tracks bytes written to the
+// output; it starts as a byte-count spinner (its total isn't known
+// here, without a second metadata lookup) and becomes a percentage
+// once DownloadFile reads the object's metadata and sets it via
+// ProgressTotal. The bar finishes (fills to 100%) only if staging as a
+// whole succeeds - transfer, chmod, sync, close, and rename - and
+// exits in place on any failure, so a stripe-unrecoverable,
+// hash-mismatch, or finalization error is never followed by a bar
+// reading 100%.
+func downloadToFile(ctx context.Context, key, outputPath string, quiet bool) error {
+	bar := newProgressBar(-1, quiet, "downloading")
+
+	err := stageDownload(outputPath, func(f *os.File) error {
+		return fileService.DownloadFile(ctx, key, f, bar)
+	})
+	if err != nil {
 		if bar != nil {
 			bar.Exit()
 		}
-		os.Remove(partialPath)
-		return fmt.Errorf("rename %s to %s: %w", partialPath, outputPath, err)
+		return err
 	}
 	if bar != nil {
 		bar.Finish()
@@ -448,82 +450,93 @@ var downloadCmd = &cobra.Command{
 	},
 }
 
+// rawDownloader is the subset of *service.RawFileService download-raw
+// needs, narrowed to a consumer-defined interface so runDownloadRaw
+// can be unit tested against a fake instead of a real S3/GCS backend.
+type rawDownloader interface {
+	DownloadFromRepository(ctx context.Context, bucketName, key string, dest io.WriterAt, providerType objectstore.RepositoryType, region string) error
+}
+
+// runDownloadRaw implements download-raw: it parses rawURL and
+// validates the required S3 region before outputPath is resolved or
+// touched at all, then stages the download through stageDownload, so
+// an invalid request or a nonregular destination fails before any
+// temporary file is created and leaves existing output exactly as it
+// was. The returned error, if any, is exactly what the caller should
+// report; this function never calls os.Exit, so tests can call it
+// directly.
+func runDownloadRaw(ctx context.Context, downloader rawDownloader, rawURL, outputPath string, quiet bool, region string) error {
+	var bucket, key string
+	var err error
+	switch {
+	case strings.HasPrefix(rawURL, "s3://"):
+		bucket, key, err = parseS3URL(rawURL)
+	case strings.HasPrefix(rawURL, "gs://"):
+		bucket, key, err = parseGCSURL(rawURL)
+	default:
+		return fmt.Errorf("URL must start with s3:// or gs://")
+	}
+	if err != nil {
+		return err
+	}
+
+	// Validate the required S3 region before anything ever touches
+	// outputPath: once this passed, a GCS download (which never needs
+	// a region) has nothing left to validate, and an S3 download knows
+	// it has a region.
+	if strings.HasPrefix(rawURL, "s3://") && region == "" {
+		return fmt.Errorf("--region flag is required for S3 operations")
+	}
+
+	// If output path is a directory, use the filename from the key.
+	if stat, statErr := os.Stat(outputPath); statErr == nil && stat.IsDir() {
+		outputPath = filepath.Join(outputPath, path.Base(key))
+	}
+
+	// Create output directory if it doesn't exist.
+	if err := os.MkdirAll(filepath.Dir(outputPath), 0755); err != nil {
+		return fmt.Errorf("create output directory: %w", err)
+	}
+
+	// The object's size isn't known here without an extra backend
+	// call, so this is a byte-count spinner, same as the erasure-
+	// coded download's bar before DownloadFile learns the size.
+	bar := newProgressBar(-1, quiet, "downloading")
+
+	err = stageDownload(outputPath, func(f *os.File) error {
+		var dest io.WriterAt = f
+		if bar != nil {
+			dest = &progressWriterAt{w: f, bar: bar}
+		}
+		if strings.HasPrefix(rawURL, "s3://") {
+			return downloader.DownloadFromRepository(ctx, bucket, key, dest, objectstore.S3Type, region)
+		}
+		return downloader.DownloadFromRepository(ctx, bucket, key, dest, objectstore.GCSType, "")
+	})
+	if err != nil {
+		if bar != nil {
+			bar.Exit()
+		}
+		return err
+	}
+	if bar != nil {
+		bar.Finish()
+	}
+	return nil
+}
+
 var downloadRawCmd = &cobra.Command{
 	Use:   "download-raw [s3://bucket/object | gs://bucket/object] [output-path]",
 	Short: "Download a file directly without erasure coding from S3 or GCS",
 	Args:  cobra.ExactArgs(2),
 	Run: func(cmd *cobra.Command, args []string) {
 		url, outputPath := args[0], args[1]
-
-		var bucket, key string
-		var err error
-
-		// Parse URL based on scheme
-		if strings.HasPrefix(url, "s3://") {
-			bucket, key, err = parseS3URL(url)
-		} else if strings.HasPrefix(url, "gs://") {
-			bucket, key, err = parseGCSURL(url)
-		} else {
-			fmt.Fprintf(os.Stderr, "Error: URL must start with s3:// or gs://\n")
-			os.Exit(1)
-		}
-
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
-		}
-
 		quiet, _ := cmd.Flags().GetBool("quiet")
 		region, _ := cmd.Flags().GetString("region")
 
-		// If output path is a directory, use the filename from the key
-		if stat, err := os.Stat(outputPath); err == nil && stat.IsDir() {
-			fileName := path.Base(key)
-			outputPath = filepath.Join(outputPath, fileName)
-		}
-
-		// Create output directory if it doesn't exist
-		if err := os.MkdirAll(filepath.Dir(outputPath), 0755); err != nil {
-			fmt.Fprintf(os.Stderr, "Error creating output directory: %v\n", err)
-			os.Exit(1)
-		}
-
-		outFile, err := os.Create(outputPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error creating output file: %v\n", err)
-			os.Exit(1)
-		}
-		defer outFile.Close()
-
-		// The object's size isn't known here without an extra backend
-		// call, so this is a byte-count spinner, same as the erasure-
-		// coded download's bar before DownloadFile learns the size.
-		bar := newProgressBar(-1, quiet, "downloading")
-		var dest io.WriterAt = outFile
-		if bar != nil {
-			dest = &progressWriterAt{w: outFile, bar: bar}
-		}
-
-		// Route to appropriate repository
-		if strings.HasPrefix(url, "s3://") {
-			if region == "" {
-				fmt.Fprintf(os.Stderr, "Error: --region flag is required for S3 operations\n")
-				os.Exit(1)
-			}
-			err = rawFileService.DownloadFromRepository(rootCtx, bucket, key, dest, objectstore.S3Type, region)
-		} else {
-			err = rawFileService.DownloadFromRepository(rootCtx, bucket, key, dest, objectstore.GCSType, "")
-		}
-
-		if err != nil {
-			if bar != nil {
-				bar.Exit()
-			}
+		if err := runDownloadRaw(rootCtx, rawFileService, url, outputPath, quiet, region); err != nil {
 			fmt.Fprintf(os.Stderr, "Error downloading file: %v\n", err)
 			os.Exit(1)
-		}
-		if bar != nil {
-			bar.Finish()
 		}
 
 		fmt.Printf("File downloaded successfully: %s -> %s\n", url, outputPath)

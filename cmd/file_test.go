@@ -9,11 +9,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/zzenonn/zstore/internal/domain"
 	zerrors "github.com/zzenonn/zstore/internal/errors"
 	"github.com/zzenonn/zstore/internal/placement"
+	"github.com/zzenonn/zstore/internal/repository/objectstore"
 	"github.com/zzenonn/zstore/internal/repository/objectstore/memstore"
 	"github.com/zzenonn/zstore/internal/service"
 )
@@ -508,5 +510,335 @@ func TestDownloadToFile_ProgressBarWritesToStderrUnlessQuiet(t *testing.T) {
 	})
 	if quietOut != "" {
 		t.Errorf("expected no stderr output with --quiet, got: %q", quietOut)
+	}
+}
+
+// fakeRawDownloader is a rawDownloader whose DownloadFromRepository
+// simply calls fn, for driving runDownloadRaw in tests without a real
+// S3/GCS backend.
+type fakeRawDownloader struct {
+	fn func(ctx context.Context, bucketName, key string, dest io.WriterAt, providerType objectstore.RepositoryType, region string) error
+}
+
+func (f *fakeRawDownloader) DownloadFromRepository(ctx context.Context, bucketName, key string, dest io.WriterAt, providerType objectstore.RepositoryType, region string) error {
+	return f.fn(ctx, bucketName, key, dest, providerType, region)
+}
+
+// assertFileUnchanged checks that path still has exactly wantData and
+// wantMode, for verifying a failed/rejected raw download never touched
+// an existing destination.
+func assertFileUnchanged(t *testing.T, path string, wantData []byte, wantMode os.FileMode) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile %s: %v", path, err)
+	}
+	if !bytes.Equal(got, wantData) {
+		t.Errorf("destination %s bytes changed: got %q, want %q", path, got, wantData)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat %s: %v", path, err)
+	}
+	if info.Mode().Perm() != wantMode {
+		t.Errorf("destination %s mode changed: got %v, want %v", path, info.Mode().Perm(), wantMode)
+	}
+}
+
+// TestRawDownloadValidationPreservesOutput covers the "Invalid request
+// preserves destination" scenario: an invalid URL, a missing required
+// S3 region, or a nonregular destination must all fail before the
+// backend is ever called or any temporary file is created, leaving
+// existing destination bytes and permissions unchanged.
+func TestRawDownloadValidationPreservesOutput(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("invalid URL", func(t *testing.T) {
+		outDir := t.TempDir()
+		outputPath := filepath.Join(outDir, "out.bin")
+		existing := []byte("existing bytes")
+		if err := os.WriteFile(outputPath, existing, 0o640); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		called := false
+		downloader := &fakeRawDownloader{fn: func(context.Context, string, string, io.WriterAt, objectstore.RepositoryType, string) error {
+			called = true
+			return nil
+		}}
+		if err := runDownloadRaw(ctx, downloader, "not-a-url", outputPath, true, ""); err == nil {
+			t.Fatal("expected an error for an invalid URL")
+		}
+		if called {
+			t.Error("backend download must not be called for an invalid URL")
+		}
+		assertFileUnchanged(t, outputPath, existing, 0o640)
+		if partials := listPartialFiles(t, outDir); len(partials) != 0 {
+			t.Errorf("expected no .partial files created, found: %v", partials)
+		}
+	})
+
+	t.Run("missing S3 region", func(t *testing.T) {
+		outDir := t.TempDir()
+		outputPath := filepath.Join(outDir, "out.bin")
+		existing := []byte("existing bytes")
+		if err := os.WriteFile(outputPath, existing, 0o640); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		called := false
+		downloader := &fakeRawDownloader{fn: func(context.Context, string, string, io.WriterAt, objectstore.RepositoryType, string) error {
+			called = true
+			return nil
+		}}
+		if err := runDownloadRaw(ctx, downloader, "s3://bucket/key", outputPath, true, ""); err == nil {
+			t.Fatal("expected an error for a missing S3 region")
+		}
+		if called {
+			t.Error("backend download must not be called when the required S3 region is missing")
+		}
+		assertFileUnchanged(t, outputPath, existing, 0o640)
+	})
+
+	t.Run("nonregular output", func(t *testing.T) {
+		outDir := t.TempDir()
+		fifoPath := filepath.Join(outDir, "out-fifo")
+		if err := syscall.Mkfifo(fifoPath, 0o640); err != nil {
+			t.Fatalf("Mkfifo: %v", err)
+		}
+
+		called := false
+		downloader := &fakeRawDownloader{fn: func(context.Context, string, string, io.WriterAt, objectstore.RepositoryType, string) error {
+			called = true
+			return nil
+		}}
+		if err := runDownloadRaw(ctx, downloader, "gs://bucket/key", fifoPath, true, ""); err == nil {
+			t.Fatal("expected an error for a nonregular destination")
+		}
+		if called {
+			t.Error("backend download must not be called for a nonregular destination")
+		}
+		info, err := os.Lstat(fifoPath)
+		if err != nil {
+			t.Fatalf("Lstat: %v", err)
+		}
+		if info.Mode()&os.ModeNamedPipe == 0 {
+			t.Error("the FIFO was replaced instead of being left alone")
+		}
+		if partials := listPartialFiles(t, outDir); len(partials) != 0 {
+			t.Errorf("expected no .partial files created, found: %v", partials)
+		}
+	})
+}
+
+// TestRawDownloadFailureRemovesPartialAndPreservesOutput covers
+// "Failed transfer preserves destination": once the backend has
+// written some bytes and then fails or observes cancellation, any
+// existing output is unchanged, a previously absent output stays
+// absent, and the sibling partial file is removed - for both the S3
+// and GCS routes.
+func TestRawDownloadFailureRemovesPartialAndPreservesOutput(t *testing.T) {
+	writePartialThenFail := func(_ context.Context, _, _ string, dest io.WriterAt, _ objectstore.RepositoryType, _ string) error {
+		if _, err := dest.WriteAt([]byte("partial bytes"), 0); err != nil {
+			return err
+		}
+		return fmt.Errorf("simulated backend failure")
+	}
+
+	for _, url := range []string{"s3://bucket/key", "gs://bucket/key"} {
+		t.Run(url, func(t *testing.T) {
+			outDir := t.TempDir()
+			outputPath := filepath.Join(outDir, "out.bin")
+			region := ""
+			if strings.HasPrefix(url, "s3://") {
+				region = "us-east-1"
+			}
+
+			downloader := &fakeRawDownloader{fn: writePartialThenFail}
+			if err := runDownloadRaw(context.Background(), downloader, url, outputPath, true, region); err == nil {
+				t.Fatal("expected an error")
+			}
+			if _, statErr := os.Stat(outputPath); !os.IsNotExist(statErr) {
+				t.Errorf("expected outputPath to remain absent, stat error = %v", statErr)
+			}
+			if partials := listPartialFiles(t, outDir); len(partials) != 0 {
+				t.Errorf("expected no .partial files left behind, found: %v", partials)
+			}
+		})
+	}
+
+	t.Run("preserves pre-existing output", func(t *testing.T) {
+		outDir := t.TempDir()
+		outputPath := filepath.Join(outDir, "out.bin")
+		existing := []byte("old content")
+		if err := os.WriteFile(outputPath, existing, 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		downloader := &fakeRawDownloader{fn: writePartialThenFail}
+		if err := runDownloadRaw(context.Background(), downloader, "gs://bucket/key", outputPath, true, ""); err == nil {
+			t.Fatal("expected an error")
+		}
+		assertFileUnchanged(t, outputPath, existing, 0o644)
+		if partials := listPartialFiles(t, outDir); len(partials) != 0 {
+			t.Errorf("expected no .partial files left behind, found: %v", partials)
+		}
+	})
+
+	t.Run("cancellation", func(t *testing.T) {
+		outDir := t.TempDir()
+		outputPath := filepath.Join(outDir, "out.bin")
+		cctx, cancel := context.WithCancel(context.Background())
+
+		downloader := &fakeRawDownloader{fn: func(ctx context.Context, _, _ string, dest io.WriterAt, _ objectstore.RepositoryType, _ string) error {
+			if _, err := dest.WriteAt([]byte("partial bytes"), 0); err != nil {
+				return err
+			}
+			cancel()
+			return ctx.Err()
+		}}
+		if err := runDownloadRaw(cctx, downloader, "gs://bucket/key", outputPath, true, ""); err == nil {
+			t.Fatal("expected an error for cancellation")
+		}
+		if _, statErr := os.Stat(outputPath); !os.IsNotExist(statErr) {
+			t.Errorf("expected outputPath to remain absent after cancellation, stat error = %v", statErr)
+		}
+		if partials := listPartialFiles(t, outDir); len(partials) != 0 {
+			t.Errorf("expected no .partial files left behind, found: %v", partials)
+		}
+	})
+}
+
+// TestRawDownloadPublishesStagedFileWithExpectedMode covers
+// "Successful raw publication": a successful download to a new file,
+// an existing regular file, or an existing directory argument must
+// only make the final bytes appear via rename, follow the mode rules,
+// expand a directory argument with the key's basename, create missing
+// parents, and leave no partial behind - for both the S3 and GCS
+// routes.
+func TestRawDownloadPublishesStagedFileWithExpectedMode(t *testing.T) {
+	data := []byte("the downloaded bytes")
+	newDownloader := func() rawDownloader {
+		return &fakeRawDownloader{fn: func(_ context.Context, _, _ string, dest io.WriterAt, _ objectstore.RepositoryType, _ string) error {
+			_, err := dest.WriteAt(data, 0)
+			return err
+		}}
+	}
+
+	for _, url := range []string{"s3://bucket/key.bin", "gs://bucket/key.bin"} {
+		t.Run(url+" new file with missing parents", func(t *testing.T) {
+			root := t.TempDir()
+			outputPath := filepath.Join(root, "missing", "parent", "out.bin")
+			region := ""
+			if strings.HasPrefix(url, "s3://") {
+				region = "us-east-1"
+			}
+			if err := runDownloadRaw(context.Background(), newDownloader(), url, outputPath, true, region); err != nil {
+				t.Fatalf("runDownloadRaw: %v", err)
+			}
+			got, err := os.ReadFile(outputPath)
+			if err != nil {
+				t.Fatalf("ReadFile: %v", err)
+			}
+			if !bytes.Equal(got, data) {
+				t.Error("content mismatch")
+			}
+			info, err := os.Stat(outputPath)
+			if err != nil {
+				t.Fatalf("Stat: %v", err)
+			}
+			if info.Mode().Perm() != defaultFileMode().Perm() {
+				t.Errorf("new file mode = %v, want %v", info.Mode().Perm(), defaultFileMode().Perm())
+			}
+			if partials := listPartialFiles(t, filepath.Dir(outputPath)); len(partials) != 0 {
+				t.Errorf("expected no .partial files left behind, found: %v", partials)
+			}
+		})
+	}
+
+	t.Run("existing regular file keeps its mode", func(t *testing.T) {
+		root := t.TempDir()
+		outputPath := filepath.Join(root, "out.bin")
+		const existingMode = 0o640
+		if err := os.WriteFile(outputPath, []byte("old"), existingMode); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.Chmod(outputPath, existingMode); err != nil {
+			t.Fatalf("Chmod: %v", err)
+		}
+
+		if err := runDownloadRaw(context.Background(), newDownloader(), "gs://bucket/key.bin", outputPath, true, ""); err != nil {
+			t.Fatalf("runDownloadRaw: %v", err)
+		}
+		got, err := os.ReadFile(outputPath)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		if !bytes.Equal(got, data) {
+			t.Error("content mismatch")
+		}
+		info, err := os.Stat(outputPath)
+		if err != nil {
+			t.Fatalf("Stat: %v", err)
+		}
+		if info.Mode().Perm() != os.FileMode(existingMode) {
+			t.Errorf("overwritten file mode = %v, want %v", info.Mode().Perm(), os.FileMode(existingMode))
+		}
+	})
+
+	t.Run("directory argument appends key basename", func(t *testing.T) {
+		root := t.TempDir()
+		if err := runDownloadRaw(context.Background(), newDownloader(), "gs://bucket/some/key.bin", root, true, ""); err != nil {
+			t.Fatalf("runDownloadRaw: %v", err)
+		}
+		outputPath := filepath.Join(root, "key.bin")
+		got, err := os.ReadFile(outputPath)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		if !bytes.Equal(got, data) {
+			t.Error("content mismatch")
+		}
+		if partials := listPartialFiles(t, root); len(partials) != 0 {
+			t.Errorf("expected no .partial files left behind, found: %v", partials)
+		}
+	})
+}
+
+// TestRawDownloadFinalizationFailurePreservesOutput covers "Raw
+// finalization failure": a chmod/sync/close/rename error after a
+// successful backend transfer must still report failure, preserve any
+// previous output, and remove the partial file. This forces the
+// failure in Chmod by having the fake backend close the destination
+// file itself (while running inside stageDownload's temp-file scope),
+// so stageDownload's own Chmod on that fd fails deterministically -
+// never touching the directory's permissions, which would have also
+// blocked the cleanup this test checks for.
+func TestRawDownloadFinalizationFailurePreservesOutput(t *testing.T) {
+	outDir := t.TempDir()
+	outputPath := filepath.Join(outDir, "out.bin")
+	existing := []byte("previous output")
+	if err := os.WriteFile(outputPath, existing, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	downloader := &fakeRawDownloader{fn: func(_ context.Context, _, _ string, dest io.WriterAt, _ objectstore.RepositoryType, _ string) error {
+		if _, err := dest.WriteAt([]byte("new bytes"), 0); err != nil {
+			return err
+		}
+		f, ok := dest.(*os.File)
+		if !ok {
+			t.Fatalf("expected dest to be the raw *os.File in quiet mode, got %T", dest)
+		}
+		return f.Close()
+	}}
+
+	if err := runDownloadRaw(context.Background(), downloader, "gs://bucket/key", outputPath, true, ""); err == nil {
+		t.Fatal("expected a finalization error")
+	}
+
+	assertFileUnchanged(t, outputPath, existing, 0o644)
+	if partials := listPartialFiles(t, outDir); len(partials) != 0 {
+		t.Errorf("expected the partial file to be removed after a finalization failure, found: %v", partials)
 	}
 }
