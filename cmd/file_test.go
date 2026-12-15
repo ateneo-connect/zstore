@@ -1041,13 +1041,82 @@ func TestTransferProgressQuietPreservesSuccessOutput(t *testing.T) {
 	}
 }
 
+// recordingProgressCloser wraps the real progressCloser newProgressBar
+// would have returned and counts Finish/Exit calls, so a test can
+// assert the gated lifecycle directly - exactly one Finish on
+// success, exactly one Exit on failure - independent of what the
+// renderer's own text happens to show: an unknown-total spinner, for
+// instance, never prints "100%" even on a correct Finish, so a
+// text-only check cannot distinguish it from a mutant that calls
+// Finish on failure instead of Exit.
+type recordingProgressCloser struct {
+	progressCloser
+	finishes, exits int
+}
+
+func (r *recordingProgressCloser) Finish() error {
+	r.finishes++
+	if r.progressCloser != nil {
+		return r.progressCloser.Finish()
+	}
+	return nil
+}
+
+func (r *recordingProgressCloser) Exit() error {
+	r.exits++
+	if r.progressCloser != nil {
+		return r.progressCloser.Exit()
+	}
+	return nil
+}
+
+// Reset and ChangeMax64 forward to the wrapped renderer, if it
+// supports them - embedding only promotes progressCloser's own
+// methods (Write/Finish/Exit), not these, so without forwarding them
+// DownloadFile's ProgressTotal check and a retry's Reset would
+// silently do nothing against a recordingProgressCloser.
+func (r *recordingProgressCloser) Reset() {
+	if rs, ok := r.progressCloser.(interface{ Reset() }); ok {
+		rs.Reset()
+	}
+}
+
+func (r *recordingProgressCloser) ChangeMax64(total int64) {
+	if cm, ok := r.progressCloser.(interface{ ChangeMax64(int64) }); ok {
+		cm.ChangeMax64(total)
+	}
+}
+
+// withRecordingProgress substitutes newProgressBarFn for the duration
+// of a test, returning a recorder that wraps whatever the real
+// newProgressBar builds for that call.
+func withRecordingProgress(t *testing.T) *recordingProgressCloser {
+	t.Helper()
+	rec := &recordingProgressCloser{}
+	orig := newProgressBarFn
+	newProgressBarFn = func(size int64, quiet bool, description string) progressCloser {
+		rec.progressCloser = orig(size, quiet, description)
+		return rec
+	}
+	t.Cleanup(func() { newProgressBarFn = orig })
+	return rec
+}
+
+// assertFinishExit checks a recordingProgressCloser's exact Finish/Exit
+// counts against a successful or failed operation.
+func assertFinishExit(t *testing.T, rec *recordingProgressCloser, wantFinishes, wantExits int) {
+	t.Helper()
+	if rec.finishes != wantFinishes || rec.exits != wantExits {
+		t.Errorf("Finish/Exit calls = %d/%d, want %d/%d", rec.finishes, rec.exits, wantFinishes, wantExits)
+	}
+}
+
 // TestTransferProgressFinishesOnlyAfterOperationSuccess covers
-// "Success and failure bar lifecycle": every transfer helper's
-// rendered stderr output must show a completion marker ("100%") when
-// the operation succeeds, and never when it fails - including after
-// every input byte has already been consumed - and a raw transfer
-// must wait for both backend commit and finalization before it can
-// ever show one.
+// "Success and failure bar lifecycle": every transfer helper must
+// call Finish exactly once on success and Exit exactly once on
+// failure - including after every input byte has already been
+// consumed, and for a raw transfer that must wait for both backend
+// commit and finalization before it can ever finish.
 func TestTransferProgressFinishesOnlyAfterOperationSuccess(t *testing.T) {
 	t.Run("upload success", func(t *testing.T) {
 		svc, _ := withTestFileService(t)
@@ -1066,6 +1135,7 @@ func TestTransferProgressFinishesOnlyAfterOperationSuccess(t *testing.T) {
 		fileService = svc
 		defer func() { fileService = prev }()
 
+		rec := withRecordingProgress(t)
 		out := captureStderr(t, func() {
 			if err := uploadFile(context.Background(), "unittest/finish-upload-ok.bin", src, int64(len(data)), service.UploadParams{DataShards: 4, ParityShards: 2, BlockSize: 16}, false); err != nil {
 				t.Fatalf("uploadFile: %v", err)
@@ -1074,6 +1144,7 @@ func TestTransferProgressFinishesOnlyAfterOperationSuccess(t *testing.T) {
 		if !strings.Contains(out, "100%") {
 			t.Errorf("expected a completion marker after a successful upload, got: %q", out)
 		}
+		assertFinishExit(t, rec, 1, 0)
 	})
 
 	t.Run("upload failure after all bytes consumed", func(t *testing.T) {
@@ -1103,6 +1174,7 @@ func TestTransferProgressFinishesOnlyAfterOperationSuccess(t *testing.T) {
 		}
 		defer src.Close()
 
+		rec := withRecordingProgress(t)
 		out := captureStderr(t, func() {
 			if err := uploadFile(context.Background(), "unittest/finish-upload-fail.bin", src, int64(len(data)), service.UploadParams{DataShards: 4, ParityShards: 2, BlockSize: 16}, false); err == nil {
 				t.Fatal("expected an error from a metadata publication failure")
@@ -1111,6 +1183,7 @@ func TestTransferProgressFinishesOnlyAfterOperationSuccess(t *testing.T) {
 		if strings.Contains(out, "100%") {
 			t.Errorf("progress displayed completion despite a failed upload, got: %q", out)
 		}
+		assertFinishExit(t, rec, 0, 1)
 	})
 
 	t.Run("download success", func(t *testing.T) {
@@ -1131,6 +1204,7 @@ func TestTransferProgressFinishesOnlyAfterOperationSuccess(t *testing.T) {
 		src.Close()
 
 		outputPath := filepath.Join(t.TempDir(), "out.bin")
+		rec := withRecordingProgress(t)
 		out := captureStderr(t, func() {
 			if err := downloadToFile(context.Background(), key, outputPath, false); err != nil {
 				t.Fatalf("downloadToFile: %v", err)
@@ -1139,11 +1213,13 @@ func TestTransferProgressFinishesOnlyAfterOperationSuccess(t *testing.T) {
 		if !strings.Contains(out, "100%") {
 			t.Errorf("expected a completion marker after a successful download, got: %q", out)
 		}
+		assertFinishExit(t, rec, 1, 0)
 	})
 
 	t.Run("download failure", func(t *testing.T) {
 		withTestFileService(t)
 		outputPath := filepath.Join(t.TempDir(), "out.bin")
+		rec := withRecordingProgress(t)
 		out := captureStderr(t, func() {
 			if err := downloadToFile(context.Background(), "unittest/does-not-exist.bin", outputPath, false); err == nil {
 				t.Fatal("expected an error downloading a key with no metadata")
@@ -1152,6 +1228,7 @@ func TestTransferProgressFinishesOnlyAfterOperationSuccess(t *testing.T) {
 		if strings.Contains(out, "100%") {
 			t.Errorf("progress displayed completion despite a failed download, got: %q", out)
 		}
+		assertFinishExit(t, rec, 0, 1)
 	})
 
 	t.Run("raw transfer waits for backend commit and finalization", func(t *testing.T) {
@@ -1177,6 +1254,7 @@ func TestTransferProgressFinishesOnlyAfterOperationSuccess(t *testing.T) {
 			return f.Close()
 		}}
 
+		rec := withRecordingProgress(t)
 		var downloadErr error
 		out := captureStderr(t, func() {
 			downloadErr = runDownloadRaw(context.Background(), downloader, "gs://bucket/key", outputPath, false, "")
@@ -1187,6 +1265,30 @@ func TestTransferProgressFinishesOnlyAfterOperationSuccess(t *testing.T) {
 		if strings.Contains(out, "100%") {
 			t.Errorf("progress displayed completion despite a finalization failure after backend commit, got: %q", out)
 		}
+		assertFinishExit(t, rec, 0, 1)
+	})
+
+	t.Run("raw transfer success", func(t *testing.T) {
+		outDir := t.TempDir()
+		outputPath := filepath.Join(outDir, "out.bin")
+		downloader := &fakeRawDownloader{fn: func(_ context.Context, _, _ string, dest io.WriterAt, _ objectstore.RepositoryType, _ string) error {
+			_, err := dest.WriteAt([]byte("all the bytes"), 0)
+			return err
+		}}
+
+		rec := withRecordingProgress(t)
+		var downloadErr error
+		captureStderr(t, func() {
+			downloadErr = runDownloadRaw(context.Background(), downloader, "gs://bucket/key", outputPath, false, "")
+		})
+		if downloadErr != nil {
+			t.Fatalf("runDownloadRaw: %v", downloadErr)
+		}
+		// The raw download bar is an unknown-total spinner, which never
+		// prints "100%" even on success - Finish/Exit counts are the
+		// only way to tell a correct completion from a mutant that
+		// calls Finish on failure (or skips it on success).
+		assertFinishExit(t, rec, 1, 0)
 	})
 }
 

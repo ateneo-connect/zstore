@@ -62,6 +62,13 @@ func newProgressBar(size int64, quiet bool, description string) progressCloser {
 	return newGatedProgress(progressbar.DefaultBytes(size, description), size)
 }
 
+// newProgressBarFn is newProgressBar through an indirection every
+// transfer helper below calls instead of the function directly, so a
+// test can substitute a recording progressCloser and assert exactly
+// when Finish/Exit are called, independent of the real renderer's
+// text output.
+var newProgressBarFn = newProgressBar
+
 // gatedProgress wraps a real progress renderer (bar) with a display
 // ceiling: however many bytes Write receives, the renderer's own
 // current-byte count never advances past 99% of the known total, so
@@ -302,7 +309,7 @@ var uploadCmd = &cobra.Command{
 // reaching 100% - on any failure, including one left by an exhausted
 // retry limit.
 func uploadFile(ctx context.Context, key string, src *os.File, size int64, p service.UploadParams, quiet bool) error {
-	bar := newProgressBar(size, quiet, "uploading")
+	bar := newProgressBarFn(size, quiet, "uploading")
 	p.Progress = bar
 
 	if err := fileService.UploadFile(ctx, key, src, p); err != nil {
@@ -368,7 +375,7 @@ var uploadRawCmd = &cobra.Command{
 			fmt.Fprintf(os.Stderr, "Error stating file: %v\n", err)
 			os.Exit(1)
 		}
-		bar := newProgressBar(stat.Size(), quiet, "uploading")
+		bar := newProgressBarFn(stat.Size(), quiet, "uploading")
 		var src io.Reader = file
 		if bar != nil {
 			src = io.TeeReader(file, bar)
@@ -493,7 +500,7 @@ func stageDownload(outputPath string, transfer func(f *os.File) error) (err erro
 // hash-mismatch, or finalization error is never followed by a bar
 // reading 100%.
 func downloadToFile(ctx context.Context, key, outputPath string, quiet bool) error {
-	bar := newProgressBar(-1, quiet, "downloading")
+	bar := newProgressBarFn(-1, quiet, "downloading")
 
 	err := stageDownload(outputPath, func(f *os.File) error {
 		return fileService.DownloadFile(ctx, key, f, bar)
@@ -604,7 +611,7 @@ func runDownloadRaw(ctx context.Context, downloader rawDownloader, rawURL, outpu
 	// The object's size isn't known here without an extra backend
 	// call, so this is a byte-count spinner, same as the erasure-
 	// coded download's bar before DownloadFile learns the size.
-	bar := newProgressBar(-1, quiet, "downloading")
+	bar := newProgressBarFn(-1, quiet, "downloading")
 
 	err = stageDownload(outputPath, func(f *os.File) error {
 		var dest io.WriterAt = f
