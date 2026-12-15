@@ -15,6 +15,7 @@ import (
 	zerrors "github.com/zzenonn/zstore/internal/errors"
 	"github.com/zzenonn/zstore/internal/placement"
 	"github.com/zzenonn/zstore/internal/repository/objectstore/memstore"
+	"github.com/zzenonn/zstore/internal/striping"
 )
 
 // closeCountingReadCloser counts its own Close calls.
@@ -245,69 +246,61 @@ func TestDownloadRejectsNonpositiveAndOverflowingMetadata(t *testing.T) {
 	}
 }
 
-// TestDownloadRejectsAggregateBufferBudgetExcess covers "Representable
-// but excessive buffer request": metadata whose aggregate block-
-// buffer requirement exceeds 256 MiB must be rejected, naming the
-// requested bytes and the limit, before the decoder is constructed or
-// any shard opened.
-func TestDownloadRejectsAggregateBufferBudgetExcess(t *testing.T) {
-	cases := []struct {
-		name                     string
-		dataShards, parityShards int
-		blockSize                int64
-	}{
-		{"128+128 shards, 2 MiB blocks", 128, 128, 2 * 1024 * 1024},
-		{"1+1 shards, block size 4294967295", 1, 1, 4294967295},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
-			ctx := context.Background()
-			key := "unittest/buffer-budget-excess.bin"
-			meta := validDownloadMeta(key)
-			meta.DataShards, meta.ParityShards, meta.BlockSize = c.dataShards, c.parityShards, c.blockSize
-			if _, err := fileService.metadataRepo.CreateMetadata(ctx, meta); err != nil {
-				t.Fatalf("CreateMetadata: %v", err)
-			}
+// TestDownloadAcceptsLargeValidCodingShape covers "Large valid coding
+// shape is accepted": metadata within the preflight bounds requesting
+// 128 data plus 128 parity shards with 2 MiB blocks (512 MiB of block
+// buffers) must pass preflight and reach decoder construction with no
+// --memory-limit set, since download imposes no fixed cap on that
+// memory. The test exercises exactly the preflight checks
+// DownloadFile runs before it ever opens a shard - validateShardBounds,
+// the positive-OriginalSize check, strategy resolution, and
+// striping.NewDecoder - without calling DownloadFile itself, so it
+// never allocates the 512 MiB of block buffers striping.Decoder.Decode
+// would hold.
+func TestDownloadAcceptsLargeValidCodingShape(t *testing.T) {
+	const dataShards, parityShards = 128, 128
+	const blockSize = 2 * 1024 * 1024 // 512 MiB of block buffers in total.
 
-			var out bytes.Buffer
-			err := fileService.DownloadFile(ctx, key, &out, nil)
-			if err == nil {
-				t.Fatal("expected an error for a buffer budget that exceeds 256 MiB")
-			}
-			if !strings.Contains(err.Error(), "256") {
-				t.Errorf("expected the error to name the 256 MiB budget, got: %v", err)
-			}
-			for name, store := range stores {
-				if calls := store.OpenReaderCalls(); calls != 0 {
-					t.Errorf("bucket %s: OpenReader called %d times, want 0", name, calls)
-				}
-			}
-		})
+	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
+	ctx := context.Background()
+	key := "unittest/large-valid-shape.bin"
+	meta := validDownloadMeta(key)
+	meta.DataShards, meta.ParityShards, meta.BlockSize = dataShards, parityShards, blockSize
+	if _, err := fileService.metadataRepo.CreateMetadata(ctx, meta); err != nil {
+		t.Fatalf("CreateMetadata: %v", err)
+	}
+	stored, err := fileService.metadataRepo.GetMetadata(ctx, meta.Prefix, meta.FileName)
+	if err != nil {
+		t.Fatalf("GetMetadata: %v", err)
+	}
+
+	if err := validateShardBounds(stored.DataShards, stored.ParityShards, stored.BlockSize); err != nil {
+		t.Fatalf("validateShardBounds: unexpected error for a large but in-bounds shape: %v", err)
+	}
+	if stored.OriginalSize <= 0 {
+		t.Fatalf("test setup bug: OriginalSize must be positive, got %d", stored.OriginalSize)
+	}
+	if _, err := fileService.resolveStrategy(stored.PlacementStrategy); err != nil {
+		t.Fatalf("resolveStrategy: unexpected error: %v", err)
+	}
+	if _, err := striping.NewDecoder(stored.DataShards, stored.ParityShards, int(stored.BlockSize)); err != nil {
+		t.Fatalf("NewDecoder: unexpected error constructing a decoder for a large but in-bounds shape: %v", err)
+	}
+
+	for name, store := range stores {
+		if calls := store.OpenReaderCalls(); calls != 0 {
+			t.Errorf("bucket %s: OpenReader called %d times, want 0", name, calls)
+		}
 	}
 }
 
-// TestDownloadBufferBudgetBoundaryAndReuse covers "Inclusive boundary
-// and reconstruction reuse": the exact 256 MiB boundary must pass the
-// checked preflight calculation, one block byte over it must fail,
-// and a small download that reconstructs missing shards across many
-// stripes must still succeed (striping.Decoder reuses its backing
-// buffers across stripes rather than allocating fresh ones; see
-// decoder.go).
-func TestDownloadBufferBudgetBoundaryAndReuse(t *testing.T) {
-	const total = 256
-	const boundaryBlockSize = downloadBlockBufferBudget / total // exactly 1 MiB
-
-	if err := validateDownloadBufferBudget(128, 128, boundaryBlockSize); err != nil {
-		t.Errorf("exact 256 MiB boundary: unexpected error: %v", err)
-	}
-	if err := validateDownloadBufferBudget(128, 128, boundaryBlockSize+1); err == nil {
-		t.Error("256 MiB + one block byte: expected an error, got nil")
-	}
-
-	// A small object reconstructed across many stripes with one
-	// missing shard - exercising real reconstruction, not just the
-	// preflight arithmetic above.
+// TestDownloadReconstructionReusesBuffers covers "Reconstruction
+// reuses buffers": a small download that reconstructs missing shards
+// across many stripes must still succeed, with striping.Decoder.Decode
+// reusing its per-stripe backing buffers across stripes (see
+// decoder.go) rather than allocating a fresh block-sized copy per
+// stripe.
+func TestDownloadReconstructionReusesBuffers(t *testing.T) {
 	ctx := context.Background()
 	storeA := memstore.New("a", "s3")
 	storeB := memstore.New("b", "s3")
@@ -316,7 +309,7 @@ func TestDownloadBufferBudgetBoundaryAndReuse(t *testing.T) {
 	uploadSvc := newFileServiceWithStores(t, metadataRepo, map[string]*memstore.Store{"a": storeA, "b": storeB, "c": storeC})
 
 	data := makeTestData(64 * 16 * 10) // many stripes at BlockSize=16, DataShards=4
-	key := "unittest/buffer-budget-reuse.bin"
+	key := "unittest/reconstruction-reuses-buffers.bin"
 	if err := uploadSvc.UploadFile(ctx, key, tempFileWithData(t, data), testParams()); err != nil {
 		t.Fatalf("UploadFile: %v", err)
 	}
@@ -399,53 +392,5 @@ func TestDeleteRejectsInvalidCodingMetadataBeforeMutation(t *testing.T) {
 				t.Errorf("expected metadata to be retained (no metadata-delete call), GetMetadata: %v", err)
 			}
 		})
-	}
-}
-
-// TestDeleteDoesNotApplyDownloadBufferBudget covers "Large valid
-// objects remain deletable": a format-2 object whose valid coding
-// fields would exceed download's 256 MiB buffer budget must still be
-// fully deletable, since delete never allocates a download buffer.
-func TestDeleteDoesNotApplyDownloadBufferBudget(t *testing.T) {
-	fileService, stores := newTestFileService(t, "bucket-a", "bucket-b", "bucket-c")
-	ctx := context.Background()
-	key := "unittest/delete-large-valid.bin"
-	meta := validDownloadMeta(key)
-	// Valid per validateShardBounds, but its download buffer
-	// requirement (256 shards x 2 MiB blocks = 512 MiB) exceeds the
-	// 256 MiB download budget - which must not block deletion.
-	meta.DataShards, meta.ParityShards, meta.BlockSize = 128, 128, 2*1024*1024
-	meta.Buckets = []domain.BucketRef{
-		{BucketName: "bucket-a", StorageType: "s3"},
-		{BucketName: "bucket-b", StorageType: "s3"},
-		{BucketName: "bucket-c", StorageType: "s3"},
-	}
-	if err := validateDownloadBufferBudget(meta.DataShards, meta.ParityShards, meta.BlockSize); err == nil {
-		t.Fatal("test setup bug: expected this shape to exceed the download buffer budget")
-	}
-
-	total := meta.DataShards + meta.ParityShards
-	seed := placement.SeedFromUploadID(meta.UploadID)
-	for shard := 0; shard < total; shard++ {
-		store, shardKey := shardStoreAndKey(t, fileService, stores, meta, shard)
-		if store == nil {
-			t.Fatalf("shard %d: no store resolved (seed=%d)", shard, seed)
-		}
-		store.Put(shardKey, []byte("shard data"))
-	}
-	if _, err := fileService.metadataRepo.CreateMetadata(ctx, meta); err != nil {
-		t.Fatalf("CreateMetadata: %v", err)
-	}
-
-	if err := fileService.DeleteFile(ctx, key); err != nil {
-		t.Fatalf("DeleteFile: %v", err)
-	}
-	for name, store := range stores {
-		if store.Len() != 0 {
-			t.Errorf("bucket %s: has %d objects after delete, want 0", name, store.Len())
-		}
-	}
-	if _, err := fileService.metadataRepo.GetMetadata(ctx, meta.Prefix, meta.FileName); err == nil {
-		t.Error("expected metadata to be gone after delete")
 	}
 }

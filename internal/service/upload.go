@@ -80,9 +80,9 @@ const (
 // different, validly-shaped value by chance. Called on the upload,
 // download, and delete paths. It does not bound the memory NewDecoder
 // or reedsolomon.New then allocate - at the limits here (256 shards, 4
-// GiB blocks) that is still on the order of 1 TiB; download's own
-// aggregate block-buffer budget (see validateDownloadBufferBudget)
-// bounds that separately, and does not apply to delete.
+// GiB blocks) that is still on the order of 1 TiB; download imposes no
+// fixed cap on that block-buffer memory, so an operator who needs one
+// sets the optional --memory-limit soft runtime target instead.
 func validateShardBounds(dataShards, parityShards int, blockSize int64) error {
 	if dataShards < 1 || dataShards > maxShardCount {
 		return fmt.Errorf("data shards %d must be between 1 and %d", dataShards, maxShardCount)
