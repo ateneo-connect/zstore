@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -295,32 +297,61 @@ func TestDownloadAcceptsLargeValidCodingShape(t *testing.T) {
 }
 
 // TestDownloadReconstructionReusesBuffers covers "Reconstruction
-// reuses buffers": a small download that reconstructs missing shards
-// across many stripes must still succeed, with striping.Decoder.Decode
-// reusing its per-stripe backing buffers across stripes (see
-// decoder.go) rather than allocating a fresh block-sized copy per
-// stripe.
+// reuses buffers": striping.Decoder.Decode must reuse its per-stripe
+// backing buffers across stripes (see decoder.go) rather than
+// allocate a fresh block-sized copy per stripe. A decoder that
+// allocated per stripe would make total allocation scale with the
+// stripe count; one that reuses its buffers allocates them once, so
+// running 10 times as many stripes costs far less than 10 times the
+// bytes allocated. dest is io.Discard, not a buffer that itself grows
+// with the output, so the measurement isolates the decoder's own
+// allocation rather than the sink's.
 func TestDownloadReconstructionReusesBuffers(t *testing.T) {
 	ctx := context.Background()
-	storeA := memstore.New("a", "s3")
-	storeB := memstore.New("b", "s3")
-	storeC := memstore.New("c", "gcs")
-	metadataRepo := newMemMetadataRepo()
-	uploadSvc := newFileServiceWithStores(t, metadataRepo, map[string]*memstore.Store{"a": storeA, "b": storeB, "c": storeC})
+	// blockSize is large enough that the backing buffers it sizes
+	// dominate total allocation, so a per-stripe allocation shows up
+	// clearly against the small, roughly stripe-count-independent
+	// overhead of reedsolomon's own per-call bookkeeping - while n and
+	// 10n stay small enough to keep this test's data (blockSize *
+	// dataShards * 10n, here 25 MiB) well within local test-data
+	// limits even under -race.
+	const blockSize = 64 * 1024
+	const dataShards = 4
 
-	data := makeTestData(64 * 16 * 10) // many stripes at BlockSize=16, DataShards=4
-	key := "unittest/reconstruction-reuses-buffers.bin"
-	if err := uploadSvc.UploadFile(ctx, key, tempFileWithData(t, data), testParams()); err != nil {
-		t.Fatalf("UploadFile: %v", err)
+	measureAlloc := func(t *testing.T, stripes int) uint64 {
+		storeA := memstore.New("a", "s3")
+		storeB := memstore.New("b", "s3")
+		storeC := memstore.New("c", "gcs")
+		metadataRepo := newMemMetadataRepo()
+		uploadSvc := newFileServiceWithStores(t, metadataRepo, map[string]*memstore.Store{"a": storeA, "b": storeB, "c": storeC})
+
+		data := makeTestData(blockSize * dataShards * stripes)
+		key := fmt.Sprintf("unittest/reconstruction-reuses-buffers-%d.bin", stripes)
+		params := testParams()
+		params.BlockSize = blockSize
+		if err := uploadSvc.UploadFile(ctx, key, tempFileWithData(t, data), params); err != nil {
+			t.Fatalf("UploadFile (%d stripes): %v", stripes, err)
+		}
+
+		readSvc := newFileServiceWithStores(t, metadataRepo, map[string]*memstore.Store{"a": storeA, "c": storeC}) // b missing: reconstructed via parity
+
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		if err := readSvc.DownloadFile(ctx, key, io.Discard, nil); err != nil {
+			t.Fatalf("DownloadFile with one bucket missing across %d stripes: %v", stripes, err)
+		}
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
 	}
 
-	readSvc := newFileServiceWithStores(t, metadataRepo, map[string]*memstore.Store{"a": storeA, "c": storeC}) // b missing: reconstructed via parity
-	var out bytes.Buffer
-	if err := readSvc.DownloadFile(ctx, key, &out, nil); err != nil {
-		t.Fatalf("DownloadFile with one bucket missing across many stripes: %v", err)
-	}
-	if !bytes.Equal(out.Bytes(), data) {
-		t.Fatal("round trip mismatch reconstructing across many stripes")
+	const n = 10
+	allocN := measureAlloc(t, n)
+	alloc10N := measureAlloc(t, 10*n)
+	t.Logf("bytes allocated by DownloadFile: %d at %d stripes, %d at %d stripes", allocN, n, alloc10N, 10*n)
+
+	if ratio := float64(alloc10N) / float64(allocN); ratio > 4 {
+		t.Errorf("allocation grew %.1fx from %d to %d stripes (%d -> %d bytes), want well under the 10x stripe-count growth a per-stripe allocation would cause: reconstruction is not reusing its backing buffers", ratio, n, 10*n, allocN, alloc10N)
 	}
 }
 
