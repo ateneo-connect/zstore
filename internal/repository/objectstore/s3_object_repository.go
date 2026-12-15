@@ -2,15 +2,25 @@ package objectstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	log "github.com/sirupsen/logrus"
 )
+
+// multipartAbortTimeout bounds the detached cleanup context used to
+// abort a failed multipart upload: this budget is independent of the
+// transfer's own cancellation and retry budgets. A var, not a const,
+// so tests can shorten it instead of waiting out the real 60 seconds.
+var multipartAbortTimeout = 60 * time.Second
 
 // uploadPartSize and uploadConcurrency tune every S3 repository's
 // multipart uploader. Fixed, not a flag: cmd used to set these once via
@@ -37,11 +47,15 @@ func (r *S3ObjectRepository) GetStorageType() string {
 	return "s3"
 }
 
-// Upload uploads an object file to S3
+// Upload uploads an object file to S3. LeavePartsOnError disables the
+// manager's own canceled-context abort (which would otherwise race a
+// transfer cancellation and sometimes lose), in favor of the explicit,
+// independently-deadlined abort in abortFailedMultipart below.
 func (r *S3ObjectRepository) Upload(ctx context.Context, key string, reader io.Reader) (string, error) {
 	uploader := manager.NewUploader(r.client, func(u *manager.Uploader) {
 		u.PartSize = uploadPartSize
 		u.Concurrency = uploadConcurrency
+		u.LeavePartsOnError = true
 	})
 
 	input := &s3.PutObjectInput{
@@ -52,9 +66,49 @@ func (r *S3ObjectRepository) Upload(ctx context.Context, key string, reader io.R
 
 	_, err := uploader.Upload(ctx, input)
 	if err != nil {
+		r.abortFailedMultipart(ctx, key, err)
 		return "", err
 	}
 	return r.bucketName + "/" + key, nil
+}
+
+// abortFailedMultipart attempts to clean up a failed multipart upload
+// identified in uploadErr, using a context detached from ctx's
+// cancellation (context.WithoutCancel) with its own 60-second
+// deadline, so neither caller cancellation nor a sibling shard's
+// failure can prevent the abort - by the time the manager has
+// returned uploadErr, it has already joined every part-upload worker,
+// so no part upload can still be in flight to race this. uploadErr
+// carries a known upload ID only for a multipart transfer that
+// actually got as far as CreateMultipartUpload: a single-PutObject
+// upload, or a multipart one that failed before that point, has
+// nothing to abort, and this does nothing for either. NoSuchUpload
+// counts as already cleaned up; any other abort failure is logged
+// (naming the bucket, key, and upload ID) without replacing the
+// original transfer error, which is what the caller still returns.
+func (r *S3ObjectRepository) abortFailedMultipart(ctx context.Context, key string, uploadErr error) {
+	var multiErr manager.MultiUploadFailure
+	if !errors.As(uploadErr, &multiErr) {
+		return
+	}
+	uploadID := multiErr.UploadID()
+
+	abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), multipartAbortTimeout)
+	defer cancel()
+
+	_, err := r.client.AbortMultipartUpload(abortCtx, &s3.AbortMultipartUploadInput{
+		Bucket:   aws.String(r.bucketName),
+		Key:      aws.String(key),
+		UploadId: aws.String(uploadID),
+	})
+	if err == nil {
+		return
+	}
+	var noSuchUpload *types.NoSuchUpload
+	if errors.As(err, &noSuchUpload) {
+		return
+	}
+	log.Warnf("failed to abort multipart upload %s for %s/%s: %v", uploadID, r.bucketName, key, err)
 }
 
 // Download downloads an object file from S3

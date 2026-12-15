@@ -21,7 +21,8 @@ Required on each S3 bucket used for shard storage:
         "s3:GetObject",
         "s3:DeleteObject",
         "s3:ListBucket",
-        "s3:GetBucketLocation"
+        "s3:GetBucketLocation",
+        "s3:AbortMultipartUpload"
       ],
       "Resource": [
         "arn:aws:s3:::YOUR-BUCKET-NAME",
@@ -36,6 +37,9 @@ Required on each S3 bucket used for shard storage:
 - `GetObject` — download shards (also uses `HeadObject` for progress bars)
 - `DeleteObject` — delete individual shards
 - `ListBucket` — `DeletePrefix` lists objects before deleting them
+- `AbortMultipartUpload` — clean up a shard's multipart upload when it fails or is canceled after a real part was sent, so no billable incomplete upload is left behind
+
+Cloud acceptance testing for this cleanup additionally wants `s3:ListMultipartUploads` and `s3:ListParts` (test-only; not required for normal operation), to confirm no incomplete upload remains after a canceled or failed transfer.
 
 ### DynamoDB Permissions
 
@@ -120,7 +124,8 @@ A single policy covering all zstore operations:
         "s3:GetObject",
         "s3:DeleteObject",
         "s3:ListBucket",
-        "s3:GetBucketLocation"
+        "s3:GetBucketLocation",
+        "s3:AbortMultipartUpload"
       ],
       "Resource": [
         "arn:aws:s3:::YOUR-BUCKET-NAME",

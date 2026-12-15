@@ -1,0 +1,507 @@
+package objectstore
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+)
+
+// newTestS3Client builds an *s3.Client whose requests all go to a local
+// httptest server instead of real AWS, with no SDK retries, so test
+// assertions about "exactly one call" are reliable.
+func newTestS3Client(t *testing.T, handler http.Handler) (*s3.Client, *httptest.Server) {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	client := s3.NewFromConfig(aws.Config{
+		Region:      "us-east-1",
+		Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""),
+		Retryer:     func() aws.Retryer { return aws.NopRetryer{} },
+	}, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(srv.URL)
+		o.UsePathStyle = true
+	})
+	return client, srv
+}
+
+// bigPayload returns n bytes big enough to force the S3 manager's
+// multipart path (n must exceed uploadPartSize, 5 MiB) rather than a
+// single PutObject.
+func bigPayload(n int) []byte {
+	data := make([]byte, n)
+	for i := range data {
+		data[i] = byte(i % 256)
+	}
+	return data
+}
+
+// multipartHandlerConfig drives fakeMultipartHandler's responses.
+type multipartHandlerConfig struct {
+	t *testing.T
+
+	mu                sync.Mutex
+	createCalls       int
+	uploadPartCalls   int
+	completeCalls     int
+	abortRequests     []abortRequest
+	putObjectCalls    int
+	failUploadPartNum int // fail this part number (1-indexed); 0 = never fail
+
+	// onPartFailure, if set, is called synchronously (outside the lock)
+	// right before the server responds to the failing part, so a test
+	// can deterministically act (e.g. cancel the caller's context)
+	// before the manager even sees the failure.
+	onPartFailure func()
+
+	// abortStatus/abortCode/abortDelay customize AbortMultipartUpload's
+	// response; abortStatus 0 means "respond success (204)".
+	abortStatus int
+	abortCode   string
+	abortDelay  time.Duration
+}
+
+type abortRequest struct {
+	uploadID   string
+	receivedAt time.Time
+}
+
+const fakeUploadID = "test-upload-id-1"
+
+// fakeMultipartHandler serves just enough of S3's REST-XML multipart
+// protocol - CreateMultipartUpload, UploadPart, CompleteMultipartUpload,
+// AbortMultipartUpload, and a plain PutObject fallback for payloads
+// under one part - for the manager.Uploader to drive a real multipart
+// transfer against a local server.
+func fakeMultipartHandler(cfg *multipartHandlerConfig) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch {
+		case r.Method == http.MethodPost && q.Has("uploads"):
+			cfg.mu.Lock()
+			cfg.createCalls++
+			cfg.mu.Unlock()
+			bucket, key := bucketAndKeyFromPath(r.URL.Path)
+			w.Header().Set("Content-Type", "application/xml")
+			fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>%s</Bucket><Key>%s</Key><UploadId>%s</UploadId></InitiateMultipartUploadResult>`,
+				bucket, key, fakeUploadID)
+			return
+
+		case r.Method == http.MethodPut && q.Get("partNumber") != "" && q.Get("uploadId") != "":
+			cfg.mu.Lock()
+			cfg.uploadPartCalls++
+			n := cfg.uploadPartCalls
+			fail := cfg.failUploadPartNum != 0 && n == cfg.failUploadPartNum
+			cfg.mu.Unlock()
+			io.Copy(io.Discard, r.Body)
+			if fail {
+				if cfg.onPartFailure != nil {
+					cfg.onPartFailure()
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+				fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code><Message>simulated part failure</Message></Error>`)
+				return
+			}
+			w.Header().Set("ETag", `"etag"`)
+			w.WriteHeader(http.StatusOK)
+			return
+
+		case r.Method == http.MethodPost && q.Get("uploadId") != "":
+			cfg.mu.Lock()
+			cfg.completeCalls++
+			cfg.mu.Unlock()
+			io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/xml")
+			fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><Location>http://example.com</Location><Bucket>b</Bucket><Key>k</Key><ETag>"final"</ETag></CompleteMultipartUploadResult>`)
+			return
+
+		case r.Method == http.MethodDelete && q.Get("uploadId") != "":
+			cfg.mu.Lock()
+			cfg.abortRequests = append(cfg.abortRequests, abortRequest{
+				uploadID:   q.Get("uploadId"),
+				receivedAt: time.Now(),
+			})
+			status, code, delay := cfg.abortStatus, cfg.abortCode, cfg.abortDelay
+			cfg.mu.Unlock()
+
+			if delay > 0 {
+				select {
+				case <-time.After(delay):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			if status == 0 {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			w.WriteHeader(status)
+			fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>%s</Code><Message>simulated</Message></Error>`, code)
+			return
+
+		case r.Method == http.MethodPut:
+			cfg.mu.Lock()
+			cfg.putObjectCalls++
+			cfg.mu.Unlock()
+			io.Copy(io.Discard, r.Body)
+			w.Header().Set("ETag", `"etag"`)
+			w.WriteHeader(http.StatusOK)
+			return
+
+		default:
+			cfg.t.Fatalf("fakeMultipartHandler: unhandled request %s %s", r.Method, r.URL.String())
+		}
+	}
+}
+
+// bucketAndKeyFromPath extracts (bucket, key) from a path-style S3
+// request path "/bucket/key...", for echoing them back in XML
+// responses that require it (the SDK does not validate these values).
+func bucketAndKeyFromPath(path string) (string, string) {
+	trimmed := strings.TrimPrefix(path, "/")
+	parts := strings.SplitN(trimmed, "/", 2)
+	if len(parts) < 2 {
+		return parts[0], ""
+	}
+	return parts[0], parts[1]
+}
+
+// TestS3MultipartFailureAbortsKnownUpload covers "Failed part upload":
+// once a part fails after CreateMultipartUpload has returned an
+// upload ID, the repository must abort exactly that upload with a
+// live cleanup context before returning the original failure.
+func TestS3MultipartFailureAbortsKnownUpload(t *testing.T) {
+	cfg := &multipartHandlerConfig{t: t, failUploadPartNum: 1}
+	client, _ := newTestS3Client(t, fakeMultipartHandler(cfg))
+	repo := NewS3ObjectRepository(client, "test-bucket")
+
+	_, err := repo.Upload(context.Background(), "test-key", strings.NewReader(string(bigPayload(6*1024*1024))))
+	if err == nil {
+		t.Fatal("expected an error from a failing part upload")
+	}
+
+	cfg.mu.Lock()
+	defer cfg.mu.Unlock()
+	if len(cfg.abortRequests) != 1 {
+		t.Fatalf("AbortMultipartUpload called %d times, want exactly 1", len(cfg.abortRequests))
+	}
+	if cfg.abortRequests[0].uploadID != fakeUploadID {
+		t.Errorf("abort uploadId = %q, want %q", cfg.abortRequests[0].uploadID, fakeUploadID)
+	}
+}
+
+// TestS3MultipartAbortSurvivesTransferCancellation covers "Attempt
+// cancellation": aborting a multipart upload whose transfer context
+// was already canceled must still receive a live, uncanceled context
+// for the original upload ID - if abort inherited the already-canceled
+// context instead, the request would never even reach the server.
+func TestS3MultipartAbortSurvivesTransferCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cfg := &multipartHandlerConfig{t: t, failUploadPartNum: 1, onPartFailure: cancel}
+	client, _ := newTestS3Client(t, fakeMultipartHandler(cfg))
+	repo := NewS3ObjectRepository(client, "test-bucket")
+
+	_, err := repo.Upload(ctx, "test-key", strings.NewReader(string(bigPayload(6*1024*1024))))
+	if err == nil {
+		t.Fatal("expected an error from a failing part upload")
+	}
+	if ctx.Err() == nil {
+		t.Fatal("test setup bug: ctx was not actually canceled")
+	}
+
+	cfg.mu.Lock()
+	defer cfg.mu.Unlock()
+	if len(cfg.abortRequests) != 1 {
+		t.Fatalf("AbortMultipartUpload called %d times, want exactly 1 - the canceled transfer context must not have been used for the abort itself", len(cfg.abortRequests))
+	}
+	if cfg.abortRequests[0].uploadID != fakeUploadID {
+		t.Errorf("abort uploadId = %q, want %q", cfg.abortRequests[0].uploadID, fakeUploadID)
+	}
+}
+
+// TestS3MultipartAbortBoundsAndReportsCleanupFailure covers "Abort
+// deadline or backend error": a stall ends at the cleanup deadline,
+// and a non-absence abort failure (AccessDenied) is tolerated (logged,
+// not propagated) while NoSuchUpload counts as already cleaned up -
+// either way the original transfer error remains what Upload reports.
+func TestS3MultipartAbortBoundsAndReportsCleanupFailure(t *testing.T) {
+	t.Run("AccessDenied", func(t *testing.T) {
+		cfg := &multipartHandlerConfig{t: t, failUploadPartNum: 1, abortStatus: http.StatusForbidden, abortCode: "AccessDenied"}
+		client, _ := newTestS3Client(t, fakeMultipartHandler(cfg))
+		repo := NewS3ObjectRepository(client, "test-bucket")
+
+		_, err := repo.Upload(context.Background(), "test-key", strings.NewReader(string(bigPayload(6*1024*1024))))
+		if err == nil || strings.Contains(err.Error(), "AccessDenied") {
+			t.Fatalf("expected the original part-upload failure to be returned unchanged, got: %v", err)
+		}
+		cfg.mu.Lock()
+		defer cfg.mu.Unlock()
+		if len(cfg.abortRequests) != 1 {
+			t.Fatalf("AbortMultipartUpload called %d times, want exactly 1", len(cfg.abortRequests))
+		}
+	})
+
+	t.Run("NoSuchUpload counts as cleaned up", func(t *testing.T) {
+		cfg := &multipartHandlerConfig{t: t, failUploadPartNum: 1, abortStatus: http.StatusNotFound, abortCode: "NoSuchUpload"}
+		client, _ := newTestS3Client(t, fakeMultipartHandler(cfg))
+		repo := NewS3ObjectRepository(client, "test-bucket")
+
+		_, err := repo.Upload(context.Background(), "test-key", strings.NewReader(string(bigPayload(6*1024*1024))))
+		if err == nil {
+			t.Fatal("expected the original part-upload failure")
+		}
+		cfg.mu.Lock()
+		defer cfg.mu.Unlock()
+		if len(cfg.abortRequests) != 1 {
+			t.Fatalf("AbortMultipartUpload called %d times, want exactly 1", len(cfg.abortRequests))
+		}
+	})
+
+	t.Run("stalled abort ends at the cleanup deadline", func(t *testing.T) {
+		orig := multipartAbortTimeout
+		multipartAbortTimeout = 50 * time.Millisecond
+		t.Cleanup(func() { multipartAbortTimeout = orig })
+
+		cfg := &multipartHandlerConfig{t: t, failUploadPartNum: 1, abortDelay: 2 * time.Second}
+		client, _ := newTestS3Client(t, fakeMultipartHandler(cfg))
+		repo := NewS3ObjectRepository(client, "test-bucket")
+
+		start := time.Now()
+		_, err := repo.Upload(context.Background(), "test-key", strings.NewReader(string(bigPayload(6*1024*1024))))
+		elapsed := time.Since(start)
+
+		if err == nil {
+			t.Fatal("expected the original part-upload failure")
+		}
+		if elapsed > time.Second {
+			t.Errorf("Upload took %s to return; the stalled abort should have given up near its %s deadline", elapsed, multipartAbortTimeout)
+		}
+		cfg.mu.Lock()
+		defer cfg.mu.Unlock()
+		if len(cfg.abortRequests) != 1 {
+			t.Errorf("AbortMultipartUpload called %d times, want exactly 1 (even though it never got a timely response)", len(cfg.abortRequests))
+		}
+	})
+}
+
+// TestS3MultipartAbortSkipsCompletedAndUnstartedUploads covers "No
+// incomplete multipart upload": a successful multipart upload, a
+// single-PutObject upload, and a failure that never reached
+// CreateMultipartUpload must never trigger AbortMultipartUpload.
+func TestS3MultipartAbortSkipsCompletedAndUnstartedUploads(t *testing.T) {
+	t.Run("successful multipart upload", func(t *testing.T) {
+		cfg := &multipartHandlerConfig{t: t}
+		client, _ := newTestS3Client(t, fakeMultipartHandler(cfg))
+		repo := NewS3ObjectRepository(client, "test-bucket")
+
+		if _, err := repo.Upload(context.Background(), "test-key", strings.NewReader(string(bigPayload(6*1024*1024)))); err != nil {
+			t.Fatalf("Upload: %v", err)
+		}
+		cfg.mu.Lock()
+		defer cfg.mu.Unlock()
+		if len(cfg.abortRequests) != 0 {
+			t.Errorf("AbortMultipartUpload called for a successful upload: %d calls", len(cfg.abortRequests))
+		}
+		if cfg.completeCalls != 1 {
+			t.Errorf("CompleteMultipartUpload called %d times, want 1", cfg.completeCalls)
+		}
+	})
+
+	t.Run("single PutObject", func(t *testing.T) {
+		cfg := &multipartHandlerConfig{t: t}
+		client, _ := newTestS3Client(t, fakeMultipartHandler(cfg))
+		repo := NewS3ObjectRepository(client, "test-bucket")
+
+		if _, err := repo.Upload(context.Background(), "test-key", strings.NewReader("small body")); err != nil {
+			t.Fatalf("Upload: %v", err)
+		}
+		cfg.mu.Lock()
+		defer cfg.mu.Unlock()
+		if len(cfg.abortRequests) != 0 {
+			t.Errorf("AbortMultipartUpload called for a single-part upload: %d calls", len(cfg.abortRequests))
+		}
+		if cfg.putObjectCalls != 1 {
+			t.Errorf("PutObject called %d times, want 1", cfg.putObjectCalls)
+		}
+		if cfg.createCalls != 0 {
+			t.Errorf("CreateMultipartUpload called for a small upload: %d calls", cfg.createCalls)
+		}
+	})
+
+	t.Run("failure before an upload ID exists", func(t *testing.T) {
+		// A server that errors CreateMultipartUpload itself never hands
+		// back an upload ID, so the resulting error carries none for the
+		// manager to report via MultiUploadFailure.
+		handler := func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Query().Has("uploads") {
+				w.WriteHeader(http.StatusInternalServerError)
+				fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code><Message>simulated</Message></Error>`)
+				return
+			}
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+		abortCalled := false
+		wrapped := func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete {
+				abortCalled = true
+			}
+			handler(w, r)
+		}
+		client, _ := newTestS3Client(t, http.HandlerFunc(wrapped))
+		repo := NewS3ObjectRepository(client, "test-bucket")
+
+		if _, err := repo.Upload(context.Background(), "test-key", strings.NewReader(string(bigPayload(6*1024*1024)))); err == nil {
+			t.Fatal("expected an error when CreateMultipartUpload itself fails")
+		}
+		if abortCalled {
+			t.Error("AbortMultipartUpload called despite no upload ID ever existing")
+		}
+	})
+}
+
+// TestS3RangeRequestAndTotalRemainCompatible covers "S3 range header":
+// OpenReader must issue an inclusive byte Range for the requested
+// offset/length and parse the object's total size out of the
+// response's Content-Range header.
+func TestS3RangeRequestAndTotalRemainCompatible(t *testing.T) {
+	var gotRange string
+	body := "the twenty bytes!!!!"
+	if len(body) != 20 {
+		t.Fatalf("test setup bug: body is %d bytes, want 20", len(body))
+	}
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		gotRange = r.Header.Get("Range")
+		w.Header().Set("Content-Range", "bytes 36-55/116")
+		w.WriteHeader(http.StatusPartialContent)
+		io.WriteString(w, body)
+	}
+	client, _ := newTestS3Client(t, http.HandlerFunc(handler))
+	repo := NewS3ObjectRepository(client, "test-bucket")
+
+	rc, total, err := repo.OpenReader(context.Background(), "test-key", 36, 20)
+	if err != nil {
+		t.Fatalf("OpenReader: %v", err)
+	}
+	defer rc.Close()
+
+	if gotRange != "bytes=36-55" {
+		t.Errorf("GetObject Range header = %q, want %q", gotRange, "bytes=36-55")
+	}
+	if total != 116 {
+		t.Errorf("total = %d, want 116", total)
+	}
+	got, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if string(got) != body {
+		t.Errorf("body = %q, want %q", got, body)
+	}
+}
+
+// TestS3RangeUnknownTotalRemainsUnknown covers "Unknown total":
+// OpenReader must return total -1 when S3 supplies no Content-Range
+// header, or one whose total cannot be parsed as an int64.
+func TestS3RangeUnknownTotalRemainsUnknown(t *testing.T) {
+	cases := []struct {
+		name         string
+		contentRange string // "" means omit the header entirely
+	}{
+		{"no Content-Range header", ""},
+		{"non-numeric total", "bytes 0-9/not-a-number"},
+		{"malformed header", "not-a-content-range-header"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			handler := func(w http.ResponseWriter, r *http.Request) {
+				if c.contentRange != "" {
+					w.Header().Set("Content-Range", c.contentRange)
+				}
+				w.WriteHeader(http.StatusPartialContent)
+				io.WriteString(w, "data")
+			}
+			client, _ := newTestS3Client(t, http.HandlerFunc(handler))
+			repo := NewS3ObjectRepository(client, "test-bucket")
+
+			rc, total, err := repo.OpenReader(context.Background(), "test-key", 0, 4)
+			if err != nil {
+				t.Fatalf("OpenReader: %v", err)
+			}
+			defer rc.Close()
+			if total != -1 {
+				t.Errorf("total = %d, want -1", total)
+			}
+		})
+	}
+}
+
+// TestS3UploadRetainsMultipartTuningAndSuccessPath covers "Multipart
+// settings": an S3 upload must use part size 5242880 and concurrency
+// 3, and a successful multipart transfer must still return the
+// "<bucket>/<key>" result - the same path a failed one would instead
+// hand off to abortFailedMultipart.
+func TestS3UploadRetainsMultipartTuningAndSuccessPath(t *testing.T) {
+	if uploadPartSize != 5242880 {
+		t.Errorf("uploadPartSize = %d, want 5242880", uploadPartSize)
+	}
+	if uploadConcurrency != 3 {
+		t.Errorf("uploadConcurrency = %d, want 3", uploadConcurrency)
+	}
+
+	var partSizes []int64
+	var mu sync.Mutex
+	cfg := &multipartHandlerConfig{t: t}
+	base := fakeMultipartHandler(cfg)
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && r.URL.Query().Get("partNumber") != "" {
+			mu.Lock()
+			partSizes = append(partSizes, r.ContentLength)
+			mu.Unlock()
+		}
+		base(w, r)
+	}
+	client, _ := newTestS3Client(t, http.HandlerFunc(handler))
+	repo := NewS3ObjectRepository(client, "test-bucket")
+
+	const total = uploadPartSize + 1024*1024 // forces a second, smaller part
+	result, err := repo.Upload(context.Background(), "test-key", strings.NewReader(string(bigPayload(total))))
+	if err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if result != "test-bucket/test-key" {
+		t.Errorf("result = %q, want %q", result, "test-bucket/test-key")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(partSizes) != 2 {
+		t.Fatalf("uploaded %d parts, want 2 (one full %d-byte part and one smaller remainder)", len(partSizes), uploadPartSize)
+	}
+	// Concurrency 3 means the two parts can reach the server in either
+	// order (and in this test, usually do: the smaller one transmits
+	// over the loopback faster even when both start around the same
+	// time), so check the set of sizes rather than a fixed order.
+	wantSizes := map[int64]bool{uploadPartSize: false, 1024 * 1024: false}
+	for _, size := range partSizes {
+		if _, ok := wantSizes[size]; !ok {
+			t.Errorf("unexpected part size %d, want one of %d or %d", size, uploadPartSize, 1024*1024)
+			continue
+		}
+		wantSizes[size] = true
+	}
+	for size, seen := range wantSizes {
+		if !seen {
+			t.Errorf("never saw a part of size %d among %v", size, partSizes)
+		}
+	}
+}
