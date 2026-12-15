@@ -24,6 +24,12 @@ import (
 type fakeMigrateDynamoClient struct {
 	DynamoDBClient
 
+	// order, when non-nil, records the sequence of operation names
+	// ("describe", "untag", "delete", ...) across both this fake and a
+	// paired fakeTaggingClient, so tests can assert ordering (e.g. "no
+	// describe/untag after delete") instead of just call counts.
+	order *[]string
+
 	createTableCalls []string
 	createTableErr   error
 
@@ -69,6 +75,7 @@ func (f *fakeMigrateDynamoClient) CreateTable(ctx context.Context, params *dynam
 func (f *fakeMigrateDynamoClient) DescribeTable(ctx context.Context, params *dynamodb.DescribeTableInput, optFns ...func(*dynamodb.Options)) (*dynamodb.DescribeTableOutput, error) {
 	name := aws.ToString(params.TableName)
 	f.describeTableCalls = append(f.describeTableCalls, name)
+	f.record("describe")
 	if f.describeTableErr != nil {
 		return nil, f.describeTableErr
 	}
@@ -85,8 +92,15 @@ func (f *fakeMigrateDynamoClient) DescribeTable(ctx context.Context, params *dyn
 	}, nil
 }
 
+func (f *fakeMigrateDynamoClient) record(op string) {
+	if f.order != nil {
+		*f.order = append(*f.order, op)
+	}
+}
+
 func (f *fakeMigrateDynamoClient) DeleteTable(ctx context.Context, params *dynamodb.DeleteTableInput, optFns ...func(*dynamodb.Options)) (*dynamodb.DeleteTableOutput, error) {
 	f.deleteTableCalls = append(f.deleteTableCalls, aws.ToString(params.TableName))
+	f.record("delete")
 	if f.deleteTableErr != nil {
 		return nil, f.deleteTableErr
 	}
@@ -119,6 +133,10 @@ func (f *fakeMigrateDynamoClient) ListTagsOfResource(ctx context.Context, params
 type fakeTaggingClient struct {
 	TaggingClient
 
+	// order, when non-nil, records operations across this fake and a
+	// paired fakeMigrateDynamoClient - see its order field.
+	order *[]string
+
 	tagCalls []*resourcegroupstaggingapi.TagResourcesInput
 	tagErr   error
 	tagOut   *resourcegroupstaggingapi.TagResourcesOutput
@@ -128,8 +146,15 @@ type fakeTaggingClient struct {
 	untagOut   *resourcegroupstaggingapi.UntagResourcesOutput
 }
 
+func (f *fakeTaggingClient) record(op string) {
+	if f.order != nil {
+		*f.order = append(*f.order, op)
+	}
+}
+
 func (f *fakeTaggingClient) TagResources(ctx context.Context, params *resourcegroupstaggingapi.TagResourcesInput, optFns ...func(*resourcegroupstaggingapi.Options)) (*resourcegroupstaggingapi.TagResourcesOutput, error) {
 	f.tagCalls = append(f.tagCalls, params)
+	f.record("tag")
 	if f.tagErr != nil {
 		return nil, f.tagErr
 	}
@@ -141,6 +166,7 @@ func (f *fakeTaggingClient) TagResources(ctx context.Context, params *resourcegr
 
 func (f *fakeTaggingClient) UntagResources(ctx context.Context, params *resourcegroupstaggingapi.UntagResourcesInput, optFns ...func(*resourcegroupstaggingapi.Options)) (*resourcegroupstaggingapi.UntagResourcesOutput, error) {
 	f.untagCalls = append(f.untagCalls, params)
+	f.record("untag")
 	if f.untagErr != nil {
 		return nil, f.untagErr
 	}
@@ -408,4 +434,106 @@ func TestMigrationStateDistinguishesAbsenceFromFailure(t *testing.T) {
 			t.Fatal("isMigrationApplied: expected an error when listing tags fails, got nil")
 		}
 	})
+}
+
+// TestMigrationDownRemovesRecordBeforeDeletingTable covers "Record
+// removal precedes table deletion": rollback must describe and untag
+// the table before DeleteTable, and make no table call after it.
+func TestMigrationDownRemovesRecordBeforeDeletingTable(t *testing.T) {
+	const table = "tenant-objects"
+	const arn = "arn:aws:dynamodb:us-east-1:123456789012:table/tenant-objects"
+	var order []string
+	client := &fakeMigrateDynamoClient{
+		order:               &order,
+		describeTableTables: map[string]string{table: arn},
+		listTagsPages: map[string][]tagPage{
+			arn: {{tags: []dynamodbtypes.Tag{
+				{Key: aws.String("Migration"), Value: aws.String(migrate.ObjectMetadataVersion)},
+			}}},
+		},
+	}
+	tagging := &fakeTaggingClient{order: &order}
+	d := &DynamoDb{Client: client, TaggingClient: tagging}
+
+	if err := d.MigrateDown(context.Background(), table); err != nil {
+		t.Fatalf("MigrateDown: %v", err)
+	}
+
+	deleteIdx := -1
+	for i, op := range order {
+		if op == "delete" {
+			deleteIdx = i
+			break
+		}
+	}
+	if deleteIdx == -1 {
+		t.Fatalf("DeleteTable was never called; order = %v", order)
+	}
+	foundUntag := false
+	for i, op := range order {
+		if i < deleteIdx && op == "untag" {
+			foundUntag = true
+		}
+		if i > deleteIdx && (op == "describe" || op == "untag") {
+			t.Errorf("operation %q at position %d ran after DeleteTable; order = %v", op, i, order)
+		}
+	}
+	if !foundUntag {
+		t.Errorf("no untag ran before DeleteTable; order = %v", order)
+	}
+}
+
+// TestMigrationDownStopsWhenRecordRemovalFails covers "Removal
+// operation fails": a describe/untag error during removal must return
+// that error and DeleteTable must never run.
+func TestMigrationDownStopsWhenRecordRemovalFails(t *testing.T) {
+	const table = "tenant-objects"
+	const arn = "arn:aws:dynamodb:us-east-1:123456789012:table/tenant-objects"
+	client := &fakeMigrateDynamoClient{
+		describeTableTables: map[string]string{table: arn},
+		listTagsPages: map[string][]tagPage{
+			arn: {{tags: []dynamodbtypes.Tag{
+				{Key: aws.String("Migration"), Value: aws.String(migrate.ObjectMetadataVersion)},
+			}}},
+		},
+	}
+	tagging := &fakeTaggingClient{untagErr: errors.New("access denied")}
+	d := &DynamoDb{Client: client, TaggingClient: tagging}
+
+	if err := d.MigrateDown(context.Background(), table); err == nil {
+		t.Fatal("MigrateDown: expected an error when untagging fails, got nil")
+	}
+	if len(client.deleteTableCalls) != 0 {
+		t.Errorf("DeleteTable was called despite a removal failure: %v", client.deleteTableCalls)
+	}
+}
+
+// TestMigrationDownPropagatesDeletionFailure covers "Table deletion
+// fails after removal": a successful tag removal followed by a Down
+// failure must return a contextual deletion error, not success.
+func TestMigrationDownPropagatesDeletionFailure(t *testing.T) {
+	const table = "tenant-objects"
+	const arn = "arn:aws:dynamodb:us-east-1:123456789012:table/tenant-objects"
+	client := &fakeMigrateDynamoClient{
+		describeTableTables: map[string]string{table: arn},
+		listTagsPages: map[string][]tagPage{
+			arn: {{tags: []dynamodbtypes.Tag{
+				{Key: aws.String("Migration"), Value: aws.String(migrate.ObjectMetadataVersion)},
+			}}},
+		},
+		deleteTableErr: errors.New("table in use"),
+	}
+	tagging := &fakeTaggingClient{}
+	d := &DynamoDb{Client: client, TaggingClient: tagging}
+
+	err := d.MigrateDown(context.Background(), table)
+	if err == nil {
+		t.Fatal("MigrateDown: expected a deletion error, got nil")
+	}
+	if len(tagging.untagCalls) != 1 {
+		t.Errorf("UntagResources called %d times, want exactly 1 (removal must still have run)", len(tagging.untagCalls))
+	}
+	if !strings.Contains(err.Error(), "table in use") {
+		t.Errorf("error %q does not wrap the deletion failure", err)
+	}
 }

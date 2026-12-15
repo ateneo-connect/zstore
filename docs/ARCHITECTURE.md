@@ -78,11 +78,11 @@ Shard placement strategy. Defines the `Placer` interface (methods: `ComputePlace
 
 ### `internal/repository/db/`
 
-DynamoDB infrastructure. `db.go` creates the DynamoDB and Resource Groups Tagging API clients. `metadata_repository.go` implements CRUD operations for `ObjectMetadata` records (PutItem, GetItem, Query by prefix, DeleteItem). `migrate.go` runs the migration system using AWS Resource Groups Tagging API to track which migrations have been applied (tags on DynamoDB table resources).
+DynamoDB infrastructure. `db.go` creates the DynamoDB and Resource Groups Tagging API clients. `metadata_repository.go` implements CRUD operations for `ObjectMetadata` records (PutItem, GetItem, Query by prefix, DeleteItem). `migrate.go` runs the migration system, recording and removing `Migration`/`MigratedAt` tags on the configured table via the Resource Groups Tagging API and checking applied state by describing that exact table and paging through its own tags via DynamoDB's `ListTagsOfResource`.
 
 ### `internal/repository/migrate/`
 
-Migration definitions. Each migration implements the `Migration` interface (`Up`, `Down`, `Version`, `TableName`). Currently contains `0001_create_object_metadata.go` which creates the `object_metadata` DynamoDB table.
+Migration definitions. Each migration implements the `Migration` interface (`Up`, `Down`, `Version`, `TableName`), constructed with the configured table name (`cfg.DynamoDBTable`, default `default-table`) rather than a hardcoded one. Currently contains `0001_create_object_metadata.go`, which creates that table.
 
 ### `internal/repository/objectstore/`
 
