@@ -253,12 +253,14 @@ func TestDownloadRejectsNonpositiveAndOverflowingMetadata(t *testing.T) {
 // 128 data plus 128 parity shards with 2 MiB blocks (512 MiB of block
 // buffers) must pass preflight and reach decoder construction with no
 // --memory-limit set, since download imposes no fixed cap on that
-// memory. The test exercises exactly the preflight checks
-// DownloadFile runs before it ever opens a shard - validateShardBounds,
-// the positive-OriginalSize check, strategy resolution, and
-// striping.NewDecoder - without calling DownloadFile itself, so it
-// never allocates the 512 MiB of block buffers striping.Decoder.Decode
-// would hold.
+// memory. It drives DownloadFile itself - not a re-implementation of
+// its preflight checks - but intercepts decoder construction (see
+// newDecoder) with a recorder that returns a sentinel error instead of
+// building a real *striping.Decoder, so the test never allocates the
+// 512 MiB of block buffers a real one would hold. DownloadFile
+// returning the sentinel shows every preflight check above it passed
+// and construction was attempted with this shape; no shard is ever
+// opened, since construction fails before that.
 func TestDownloadAcceptsLargeValidCodingShape(t *testing.T) {
 	const dataShards, parityShards = 128, 128
 	const blockSize = 2 * 1024 * 1024 // 512 MiB of block buffers in total.
@@ -271,27 +273,31 @@ func TestDownloadAcceptsLargeValidCodingShape(t *testing.T) {
 	if _, err := fileService.metadataRepo.CreateMetadata(ctx, meta); err != nil {
 		t.Fatalf("CreateMetadata: %v", err)
 	}
-	stored, err := fileService.metadataRepo.GetMetadata(ctx, meta.Prefix, meta.FileName)
-	if err != nil {
-		t.Fatalf("GetMetadata: %v", err)
-	}
 
-	if err := validateShardBounds(stored.DataShards, stored.ParityShards, stored.BlockSize); err != nil {
-		t.Fatalf("validateShardBounds: unexpected error for a large but in-bounds shape: %v", err)
+	sentinel := errors.New("decoder construction reached with no fixed memory cap")
+	var gotData, gotParity, gotBlockSize, calls int
+	orig := newDecoder
+	newDecoder = func(data, parity, blockSize int) (*striping.Decoder, error) {
+		calls++
+		gotData, gotParity, gotBlockSize = data, parity, blockSize
+		return nil, sentinel
 	}
-	if stored.OriginalSize <= 0 {
-		t.Fatalf("test setup bug: OriginalSize must be positive, got %d", stored.OriginalSize)
+	t.Cleanup(func() { newDecoder = orig })
+
+	err := fileService.DownloadFile(ctx, key, io.Discard, nil)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("DownloadFile: err = %v, want the decoder-construction sentinel", err)
 	}
-	if _, err := fileService.resolveStrategy(stored.PlacementStrategy); err != nil {
-		t.Fatalf("resolveStrategy: unexpected error: %v", err)
+	if calls != 1 {
+		t.Fatalf("newDecoder called %d times, want exactly 1", calls)
 	}
-	if _, err := striping.NewDecoder(stored.DataShards, stored.ParityShards, int(stored.BlockSize)); err != nil {
-		t.Fatalf("NewDecoder: unexpected error constructing a decoder for a large but in-bounds shape: %v", err)
+	if gotData != dataShards || gotParity != parityShards || gotBlockSize != blockSize {
+		t.Errorf("newDecoder(%d, %d, %d), want (%d, %d, %d)", gotData, gotParity, gotBlockSize, dataShards, parityShards, blockSize)
 	}
 
 	for name, store := range stores {
-		if calls := store.OpenReaderCalls(); calls != 0 {
-			t.Errorf("bucket %s: OpenReader called %d times, want 0", name, calls)
+		if n := store.OpenReaderCalls(); n != 0 {
+			t.Errorf("bucket %s: OpenReader called %d times, want 0", name, n)
 		}
 	}
 }

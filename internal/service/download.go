@@ -28,6 +28,13 @@ import (
 // failureNotes.list).
 const maxNotesPerBucket = 5
 
+// newDecoder builds the stripe decoder DownloadFile uses - a
+// package-level seam so a test can intercept decoder construction
+// (to assert the preflight above it passed and construction was
+// attempted, without the decoder's buffers themselves) in place of
+// striping.NewDecoder.
+var newDecoder = striping.NewDecoder
+
 // ProgressTotal is optionally implemented by a DownloadFile progress
 // sink to learn the total byte count once it's known, from the stored
 // metadata's original size - letting a caller build its progress bar
@@ -73,7 +80,7 @@ func (s *FileService) DownloadFile(ctx context.Context, key string, dest io.Writ
 	total := meta.DataShards + meta.ParityShards
 	seed := placement.SeedFromUploadID(meta.UploadID)
 
-	dec, err := striping.NewDecoder(meta.DataShards, meta.ParityShards, int(meta.BlockSize))
+	dec, err := newDecoder(meta.DataShards, meta.ParityShards, int(meta.BlockSize))
 	if err != nil {
 		return err
 	}
