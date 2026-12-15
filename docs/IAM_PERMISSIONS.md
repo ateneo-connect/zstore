@@ -39,7 +39,7 @@ Required on each S3 bucket used for shard storage:
 
 ### DynamoDB Permissions
 
-Required on the metadata table (default: `object_metadata`):
+Required on the configured metadata table (`dynamodb_table`, default: `default-table`) - `init` and `down` always target this exact table, never a hardcoded one:
 
 ```json
 {
@@ -54,7 +54,7 @@ Required on the metadata table (default: `object_metadata`):
         "dynamodb:DeleteItem",
         "dynamodb:DescribeTable"
       ],
-      "Resource": "arn:aws:dynamodb:REGION:ACCOUNT:table/object_metadata"
+      "Resource": "arn:aws:dynamodb:REGION:ACCOUNT:table/YOUR-TABLE-NAME"
     }
   ]
 }
@@ -73,7 +73,7 @@ For running migrations (`zstore init` / `zstore down`), additional permissions a
         "dynamodb:DeleteTable",
         "dynamodb:DescribeTable"
       ],
-      "Resource": "arn:aws:dynamodb:REGION:ACCOUNT:table/object_metadata"
+      "Resource": "arn:aws:dynamodb:REGION:ACCOUNT:table/YOUR-TABLE-NAME"
     }
   ]
 }
@@ -137,7 +137,7 @@ A single policy covering all zstore operations:
         "dynamodb:DeleteTable",
         "dynamodb:DescribeTable"
       ],
-      "Resource": "arn:aws:dynamodb:REGION:ACCOUNT:table/object_metadata"
+      "Resource": "arn:aws:dynamodb:REGION:ACCOUNT:table/YOUR-TABLE-NAME"
     },
     {
       "Sid": "ZstoreTagging",
@@ -153,7 +153,7 @@ A single policy covering all zstore operations:
 }
 ```
 
-Replace `YOUR-BUCKET-NAME`, `REGION`, and `ACCOUNT` with your values. Add additional S3 bucket ARNs if using multiple buckets.
+Replace `YOUR-BUCKET-NAME`, `YOUR-TABLE-NAME`, `REGION`, and `ACCOUNT` with your values. Add additional S3 bucket ARNs if using multiple buckets.
 
 ## GCP
 

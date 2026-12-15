@@ -133,7 +133,7 @@ func runInitCommand(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	if err := dynamoDb.MigrateDb(rootCtx); err != nil {
+	if err := dynamoDb.MigrateDb(rootCtx, cfg.DynamoDBTable); err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to migrate the database: %v\n", err)
 		os.Exit(1)
 	}
@@ -149,7 +149,7 @@ func runDownCommand(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	if err := dynamoDb.MigrateDown(rootCtx); err != nil {
+	if err := dynamoDb.MigrateDown(rootCtx, cfg.DynamoDBTable); err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to roll back migrations: %v\n", err)
 		os.Exit(1)
 	}

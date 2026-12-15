@@ -31,7 +31,7 @@ type MetadataRepository struct {
 }
 
 // NewMetadataRepository initializes a new MetadataRepository.
-func NewMetadataRepository(client *dynamodb.Client, tableName string) MetadataRepository {
+func NewMetadataRepository(client dynamoDBAPI, tableName string) MetadataRepository {
 	return MetadataRepository{
 		client:    client,
 		tableName: tableName,
