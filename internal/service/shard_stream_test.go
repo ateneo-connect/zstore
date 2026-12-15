@@ -241,9 +241,13 @@ func (c *trackedReadCloser) Close() error {
 // cancellation/timeout handling.
 func newOpenTestSource(ctx context.Context, repo objectstore.ObjectRepository, stallTimeout time.Duration) *formattedShardSource {
 	want := shardHeader(4, 2, 0, 16, "upid", 100)
+	wantSize, err := shardobjectformat.ObjectSize(want)
+	if err != nil {
+		panic(err) // want is a fixed, valid-shaped header; this cannot fail
+	}
 	return &formattedShardSource{
 		ctx: ctx, repo: repo, bucketName: "bucket-a", key: "shard_0",
-		want: want, wantSize: shardobjectformat.ObjectSize(want),
+		want: want, wantSize: wantSize,
 		stallTimeout: stallTimeout,
 	}
 }

@@ -45,9 +45,48 @@ func UploadHash(uploadID string) [12]byte {
 	return out
 }
 
+// maxShardTotal is the largest representable data_shards+parity_shards
+// total: DataShards, ParityShards and ShardIndex are each one byte, so
+// a shard index runs 0..255 and a total above 256 shards would alias
+// two different shards onto the same stored index.
+const maxShardTotal = 256
+
+// checkShape validates h's coding shape - counts, block size, object
+// length, and index - independent of how h was obtained: ParseHeader
+// (after checking magic, CRC and version), MarshalBinary, Validate,
+// NewReader, NewWriter, and the exported arithmetic helpers (StripeCount,
+// ObjectSize, BlockOffset) all route through this, so a hand-built
+// Header that never went through ParseHeader cannot drive this
+// package's division or allocation with a zero or out-of-range field.
+func (h Header) checkShape() error {
+	if h.DataShards == 0 {
+		return fmt.Errorf("%w: zero data shards", zerrors.ErrBadShardHeader)
+	}
+	if h.ParityShards == 0 {
+		return fmt.Errorf("%w: zero parity shards", zerrors.ErrBadShardHeader)
+	}
+	total := int(h.DataShards) + int(h.ParityShards)
+	if total > maxShardTotal {
+		return fmt.Errorf("%w: total shards %d exceeds %d", zerrors.ErrBadShardHeader, total, maxShardTotal)
+	}
+	if int(h.ShardIndex) >= total {
+		return fmt.Errorf("%w: shard index %d out of range for %d total shards", zerrors.ErrBadShardHeader, h.ShardIndex, total)
+	}
+	if h.BlockSize == 0 {
+		return fmt.Errorf("%w: zero block size", zerrors.ErrBadShardHeader)
+	}
+	if h.ObjectLength == 0 {
+		return fmt.Errorf("%w: zero object length", zerrors.ErrBadShardHeader)
+	}
+	return nil
+}
+
 // MarshalBinary encodes h as the 36-byte big-endian header, computing the
 // trailing CRC-32C over bytes 0-31.
 func (h Header) MarshalBinary() ([]byte, error) {
+	if err := h.checkShape(); err != nil {
+		return nil, err
+	}
 	buf := make([]byte, HeaderSize)
 	copy(buf[0:4], Magic)
 	buf[4] = h.Version
@@ -62,8 +101,11 @@ func (h Header) MarshalBinary() ([]byte, error) {
 }
 
 // ParseHeader decodes a 36-byte header, checking the magic, format
-// version, object length and header CRC. It does not check the header
-// against any expected position in an object; call Validate for that.
+// version, header CRC, and coding shape (see checkShape - nonzero
+// data/parity counts, a total of at most 256, an in-range shard
+// index, a nonzero block size, and a nonzero object length). It does
+// not check the header against any expected position in an object;
+// call Validate for that.
 func ParseHeader(data []byte) (Header, error) {
 	if len(data) != HeaderSize {
 		return Header{}, fmt.Errorf("%w: header is %d bytes, want %d", zerrors.ErrBadShardHeader, len(data), HeaderSize)
@@ -90,17 +132,25 @@ func ParseHeader(data []byte) (Header, error) {
 	if h.Version != FormatVersion {
 		return Header{}, fmt.Errorf("%w: version %d, want %d", zerrors.ErrBadShardHeader, h.Version, FormatVersion)
 	}
-	if h.ObjectLength == 0 {
-		return Header{}, fmt.Errorf("%w: object length is zero", zerrors.ErrBadShardHeader)
+	if err := h.checkShape(); err != nil {
+		return Header{}, err
 	}
 	return h, nil
 }
 
 // Validate checks h, the header actually read from a shard object,
-// against want, the header expected at this shard's position. Any
+// against want, the header expected at this shard's position, after
+// confirming both have a valid coding shape (see checkShape) - want
+// may come from a caller that never ran it through ParseHeader. Any
 // mismatch means the object was stored under the wrong key, shard index
 // or upload.
 func (h Header) Validate(want Header) error {
+	if err := h.checkShape(); err != nil {
+		return err
+	}
+	if err := want.checkShape(); err != nil {
+		return err
+	}
 	switch {
 	case h.DataShards != want.DataShards:
 		return fmt.Errorf("%w: shard %d: data shards %d, want %d", zerrors.ErrBadShardHeader, want.ShardIndex, h.DataShards, want.DataShards)

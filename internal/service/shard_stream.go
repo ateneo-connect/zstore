@@ -76,15 +76,24 @@ func newShardWriter(w io.Writer, h shardobjectformat.Header) (striping.BlockWrit
 // retries the same shard at the next stripe (see Decoder.Decode).
 //
 // Every rejected block or shard is logged at warn level, naming the
-// bucket, key and stripe.
-func newShardSource(ctx context.Context, repo objectstore.ObjectRepository, bucketName, key string, want shardobjectformat.Header) striping.BlockSource {
+// bucket, key and stripe. An error here means want itself has an
+// invalid coding shape - callers validate the metadata it was built
+// from before ever reaching this point (see validateShardBounds), so
+// this is only reachable from a bug upstream, not untrusted input.
+func newShardSource(ctx context.Context, repo objectstore.ObjectRepository, bucketName, key string, want shardobjectformat.Header) (striping.BlockSource, error) {
+	wantSize, err := shardobjectformat.ObjectSize(want)
+	if err != nil {
+		return nil, err
+	}
 	s := &formattedShardSource{
 		ctx: ctx, repo: repo, bucketName: bucketName, key: key, want: want,
-		wantSize:     shardobjectformat.ObjectSize(want),
+		wantSize:     wantSize,
 		stallTimeout: readStallTimeout,
 	}
-	s.newReader()
-	return s
+	if err := s.newReader(); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 type formattedShardSource struct {
@@ -120,8 +129,17 @@ type formattedShardSource struct {
 // newReader (re)creates the Reader this source serves ReadBlock from,
 // forgetting any cached header-validation state. Used both to construct
 // the source and to retry after a non-checksum read error (see ReadBlock).
-func (s *formattedShardSource) newReader() {
-	s.reader = shardobjectformat.NewReader(s.open, s.want)
+// An error here means s.want itself has an invalid coding shape - it
+// was already validated successfully once at construction (see
+// newShardSource), so this cannot newly fail on a later call with the
+// same want.
+func (s *formattedShardSource) newReader() error {
+	reader, err := shardobjectformat.NewReader(s.open, s.want)
+	if err != nil {
+		return err
+	}
+	s.reader = reader
+	return nil
 }
 
 // openResult carries OpenReader's return values across the goroutine
@@ -257,7 +275,9 @@ func (s *formattedShardSource) ReadBlock(idx uint64, buf []byte) error {
 	if err != nil && !errors.Is(err, zerrors.ErrBlockChecksum) && s.ctx.Err() == nil {
 		log.Warnf("stripe %d: shard read failed, retrying once: bucket=%q key=%q: %v", idx, s.bucketName, s.key, err)
 		s.reader.Close()
-		s.newReader()
+		if rerr := s.newReader(); rerr != nil {
+			return rerr
+		}
 		err = s.reader.ReadBlock(idx, buf)
 	}
 	if err == nil {

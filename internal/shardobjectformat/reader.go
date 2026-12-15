@@ -41,12 +41,18 @@ type Reader struct {
 // object expected to have header want. The block count is derived from
 // want's object length and block size via StripeCount, so the reader
 // needs nothing beyond the header to know the shard object's shape.
-func NewReader(open Opener, want Header) *Reader {
+// Returns ErrBadShardHeader without performing any I/O if want's
+// coding shape is invalid.
+func NewReader(open Opener, want Header) (*Reader, error) {
+	blocks, err := StripeCount(want)
+	if err != nil {
+		return nil, err
+	}
 	return &Reader{
 		open:   open,
 		want:   want,
-		blocks: StripeCount(want),
-	}
+		blocks: blocks,
+	}, nil
 }
 
 // ReadBlock fills buf (len(buf) == want.BlockSize) with block idx,
@@ -135,7 +141,11 @@ func (r *Reader) readSequential(idx uint64, buf []byte) error {
 // at the first requested block.
 func (r *Reader) openSequentialStream(fromIdx uint64) error {
 	if !r.headerChecked && fromIdx == 0 {
-		rc, err := r.open(0, ObjectSize(r.want))
+		size, err := ObjectSize(r.want)
+		if err != nil {
+			return fmt.Errorf("shardobjectformat: shard %d: %w", r.want.ShardIndex, err)
+		}
+		rc, err := r.open(0, size)
 		if err != nil {
 			return fmt.Errorf("shardobjectformat: shard %d: open: %w", r.want.ShardIndex, err)
 		}
@@ -155,7 +165,11 @@ func (r *Reader) openSequentialStream(fromIdx uint64) error {
 		return err
 	}
 	remaining := r.blocks - fromIdx
-	rc, err := r.open(BlockOffset(r.want, fromIdx), int64(remaining)*frameSize(r.want.BlockSize))
+	offset, err := BlockOffset(r.want, fromIdx)
+	if err != nil {
+		return fmt.Errorf("shardobjectformat: shard %d: %w", r.want.ShardIndex, err)
+	}
+	rc, err := r.open(offset, int64(remaining)*frameSize(r.want.BlockSize))
 	if err != nil {
 		return fmt.Errorf("shardobjectformat: shard %d: open: %w", r.want.ShardIndex, err)
 	}
@@ -167,7 +181,11 @@ func (r *Reader) readRanged(idx uint64, buf []byte) error {
 	if err := r.ensureHeaderRanged(); err != nil {
 		return err
 	}
-	rc, err := r.open(BlockOffset(r.want, idx), frameSize(r.want.BlockSize))
+	offset, err := BlockOffset(r.want, idx)
+	if err != nil {
+		return fmt.Errorf("shardobjectformat: shard %d: block %d: %w", r.want.ShardIndex, idx, err)
+	}
+	rc, err := r.open(offset, frameSize(r.want.BlockSize))
 	if err != nil {
 		return fmt.Errorf("shardobjectformat: shard %d: block %d: open: %w", r.want.ShardIndex, idx, err)
 	}

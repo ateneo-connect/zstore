@@ -13,7 +13,10 @@ const (
 func BenchmarkWriter(b *testing.B) {
 	h := testHeader(benchBlockSize, 0, benchBlocks*4*benchBlockSize)
 	blocks := randomBlocks(benchBlocks, benchBlockSize, 1)
-	size := ObjectSize(h)
+	size, err := ObjectSize(h)
+	if err != nil {
+		b.Fatal(err)
+	}
 
 	var buf bytes.Buffer
 	buf.Grow(int(size))
@@ -46,7 +49,10 @@ func BenchmarkReader(b *testing.B) {
 	b.SetBytes(int64(len(data)))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		r := NewReader(bytesOpener(data), h)
+		r, err := NewReader(bytesOpener(data), h)
+		if err != nil {
+			b.Fatal(err)
+		}
 		for j := 0; j < benchBlocks; j++ {
 			if err := r.ReadBlock(uint64(j), buf); err != nil {
 				b.Fatal(err)

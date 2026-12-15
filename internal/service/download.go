@@ -21,6 +21,35 @@ import (
 	"github.com/zzenonn/zstore/internal/striping"
 )
 
+// downloadBlockBufferBudget is the inclusive aggregate size limit, in
+// bytes, for every shard-block buffer a download holds at once: (data
+// shards + parity shards) * block size. Reconstruction reuses those
+// same buffers (see striping.Decoder.Decode's backing slice) rather
+// than allocating additional block-sized copies, so this is the whole
+// budget, not a per-shard or per-stripe one. Fixed at 256 MiB,
+// independent of the original file length or --memory-limit: it
+// bounds the fixed per-download block-buffer footprint, not overall
+// process memory, and does not apply to delete, which never
+// allocates a download buffer.
+const downloadBlockBufferBudget = 268435456
+
+// validateDownloadBufferBudget rejects coding metadata whose aggregate
+// shard-block buffer requirement - (dataShards + parityShards) *
+// blockSize - would exceed downloadBlockBufferBudget. dataShards,
+// parityShards and blockSize must already have passed
+// validateShardBounds, bounding their product well within int64
+// range; the comparison is still done by division rather than
+// multiplication (a > b/c implies a*c > b for positive integers) so
+// this never needs to compute, let alone allocate, the oversized
+// total itself.
+func validateDownloadBufferBudget(dataShards, parityShards int, blockSize int64) error {
+	total := int64(dataShards) + int64(parityShards)
+	if blockSize > downloadBlockBufferBudget/total {
+		return fmt.Errorf("download block buffers would need %d shards x %d-byte blocks, exceeding the %d-byte (256 MiB) budget", total, blockSize, int64(downloadBlockBufferBudget))
+	}
+	return nil
+}
+
 // maxNotesPerBucket caps how many failure notes one bucket contributes to
 // a download's final error, so a badly damaged shard or a bucket behind a
 // lot of failing shards cannot blow up the error message; any notes
@@ -58,6 +87,12 @@ func (s *FileService) DownloadFile(ctx context.Context, key string, dest io.Writ
 		return fmt.Errorf("%w: %d", zerrors.ErrUnsupportedFormatVersion, meta.FormatVersion)
 	}
 	if err := validateShardBounds(meta.DataShards, meta.ParityShards, meta.BlockSize); err != nil {
+		return fmt.Errorf("stored metadata: %w", err)
+	}
+	if meta.OriginalSize <= 0 {
+		return fmt.Errorf("stored metadata: original size %d must be positive", meta.OriginalSize)
+	}
+	if err := validateDownloadBufferBudget(meta.DataShards, meta.ParityShards, meta.BlockSize); err != nil {
 		return fmt.Errorf("stored metadata: %w", err)
 	}
 	if _, err := s.resolveStrategy(meta.PlacementStrategy); err != nil {
@@ -213,7 +248,18 @@ func (s *FileService) buildShardSources(ctx context.Context, meta domain.ObjectM
 		}
 		key := domain.ShardKey(meta.Prefix, meta.FileName, meta.UploadID, shard)
 		want := shardHeader(meta.DataShards, meta.ParityShards, shard, uint32(meta.BlockSize), meta.UploadID, meta.OriginalSize)
-		inner := newShardSource(ctx, repo, bucketName, key, want)
+		inner, err := newShardSource(ctx, repo, bucketName, key, want)
+		if err != nil {
+			// want is built from meta's own fields, already validated by
+			// DownloadFile's validateShardBounds call before this is ever
+			// reached - this is unreachable in practice, not a
+			// previously-untrusted input, but is still reported the same
+			// way any other per-shard construction failure would be.
+			note := fmt.Sprintf("shard %d: %v", shard, err)
+			unavailable = append(unavailable, note)
+			srcs[shard] = missingShardSource{err: fmt.Errorf("%s", note)}
+			continue
+		}
 		srcs[shard] = &notingShardSource{inner: inner, bucketName: bucketName, notes: notes}
 	}
 	return srcs, unavailable, notes

@@ -74,7 +74,10 @@ func TestUploadFile_FramedRoundTrip_VariousSizes(t *testing.T) {
 					t.Fatalf("shard %d object missing", shard)
 				}
 				header := shardHeader(meta.DataShards, meta.ParityShards, shard, uint32(meta.BlockSize), meta.UploadID, meta.OriginalSize)
-				wantSize := shardobjectformat.ObjectSize(header)
+				wantSize, err := shardobjectformat.ObjectSize(header)
+				if err != nil {
+					t.Fatalf("ObjectSize: %v", err)
+				}
 				if int64(len(raw)) != wantSize {
 					t.Errorf("shard %d: stored size %d, want %d", shard, len(raw), wantSize)
 				}
@@ -166,7 +169,11 @@ func TestDownloadFile_RepeatedChecksumMissesInOneShard_StillSucceeds(t *testing.
 		t.Fatalf("shard object missing before corruption")
 	}
 	header := shardHeader(meta.DataShards, meta.ParityShards, 0, uint32(meta.BlockSize), meta.UploadID, meta.OriginalSize)
-	stripes := int(shardobjectformat.StripeCount(header))
+	stripeCount, err := shardobjectformat.StripeCount(header)
+	if err != nil {
+		t.Fatalf("StripeCount: %v", err)
+	}
+	stripes := int(stripeCount)
 	if stripes < 3 {
 		t.Fatalf("test needs at least 3 stripes, got %d", stripes)
 	}
@@ -212,7 +219,11 @@ func TestDownloadFile_ShardRetiresAfterMaxChecksumMisses(t *testing.T) {
 		t.Fatalf("shard object missing before corruption")
 	}
 	header := shardHeader(meta.DataShards, meta.ParityShards, 0, uint32(meta.BlockSize), meta.UploadID, meta.OriginalSize)
-	stripes := int(shardobjectformat.StripeCount(header))
+	stripeCount, err := shardobjectformat.StripeCount(header)
+	if err != nil {
+		t.Fatalf("StripeCount: %v", err)
+	}
+	stripes := int(stripeCount)
 	if stripes <= maxChecksumMisses {
 		t.Fatalf("test needs more than %d stripes, got %d", maxChecksumMisses, stripes)
 	}

@@ -71,23 +71,30 @@ const (
 
 // validateShardBounds rejects a shard configuration (upload parameters,
 // or stored metadata about to be read) that the shard object header
-// cannot represent without silently truncating or aliasing two shards
-// onto the same stored index: see maxShardCount and maxBlockSize.
-// Called on both the upload and download paths. It does not bound the
-// memory NewDecoder or reedsolomon.New then allocate - at the limits
-// here (256 shards, 4 GiB blocks) that is still on the order of 1 TiB.
+// cannot represent without silently truncating, wrapping, or aliasing
+// two shards onto the same stored index: see maxShardCount and
+// maxBlockSize. Each count is checked individually - including its
+// lower bound - before dataShards and parityShards are ever summed or
+// narrowed to the header's one-byte fields, so a corrupt or malicious
+// zero, negative, or overflow-prone count cannot silently produce a
+// different, validly-shaped value by chance. Called on the upload,
+// download, and delete paths. It does not bound the memory NewDecoder
+// or reedsolomon.New then allocate - at the limits here (256 shards, 4
+// GiB blocks) that is still on the order of 1 TiB; download's own
+// aggregate block-buffer budget (see validateDownloadBufferBudget)
+// bounds that separately, and does not apply to delete.
 func validateShardBounds(dataShards, parityShards int, blockSize int64) error {
-	if dataShards > maxShardCount {
-		return fmt.Errorf("data shards %d exceeds the maximum of %d", dataShards, maxShardCount)
+	if dataShards < 1 || dataShards > maxShardCount {
+		return fmt.Errorf("data shards %d must be between 1 and %d", dataShards, maxShardCount)
 	}
-	if parityShards > maxShardCount {
-		return fmt.Errorf("parity shards %d exceeds the maximum of %d", parityShards, maxShardCount)
+	if parityShards < 1 || parityShards > maxShardCount {
+		return fmt.Errorf("parity shards %d must be between 1 and %d", parityShards, maxShardCount)
 	}
 	if dataShards+parityShards > maxShardCount+1 {
 		return fmt.Errorf("data shards + parity shards (%d) exceeds the maximum of %d", dataShards+parityShards, maxShardCount+1)
 	}
-	if blockSize > maxBlockSize {
-		return fmt.Errorf("block size %d exceeds the maximum of %d", blockSize, maxBlockSize)
+	if blockSize < 1 || blockSize > maxBlockSize {
+		return fmt.Errorf("block size %d must be between 1 and %d", blockSize, maxBlockSize)
 	}
 	return nil
 }

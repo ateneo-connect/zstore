@@ -33,7 +33,7 @@ func FuzzReader(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		const blocks = 3
-		r := NewReader(bytesOpener(data), h)
+		r := mustNewReader(t, bytesOpener(data), h)
 		buf := make([]byte, h.BlockSize)
 
 		for i := uint64(0); i < blocks; i++ {
@@ -42,7 +42,7 @@ func FuzzReader(f *testing.F) {
 				continue
 			}
 
-			off := BlockOffset(h, i)
+			off := mustBlockOffset(t, h, i)
 			frame := frameSize(h.BlockSize)
 			if off+frame > int64(len(data)) {
 				t.Fatalf("ReadBlock(%d) succeeded but its frame at [%d:%d) is out of bounds of the %d-byte input", i, off, off+frame, len(data))

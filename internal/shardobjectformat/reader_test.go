@@ -21,11 +21,11 @@ func TestReaderRoundTrip(t *testing.T) {
 				blocks := randomBlocks(n, bs, 42)
 				data := buildObject(t, h, blocks)
 
-				if got := ObjectSize(h); got != int64(len(data)) {
+				if got := mustObjectSize(t, h); got != int64(len(data)) {
 					t.Fatalf("ObjectSize = %d, want %d", got, len(data))
 				}
 
-				r := NewReader(bytesOpener(data), h)
+				r := mustNewReader(t, bytesOpener(data), h)
 				buf := make([]byte, bs)
 				for i, want := range blocks {
 					if err := r.ReadBlock(uint64(i), buf); err != nil {
@@ -46,7 +46,7 @@ func TestReaderOutOfOrderAccess(t *testing.T) {
 	blocks := randomBlocks(n, bs, 321)
 	data := buildObject(t, h, blocks)
 
-	r := NewReader(bytesOpener(data), h)
+	r := mustNewReader(t, bytesOpener(data), h)
 	buf := make([]byte, bs)
 	for _, idx := range []int{3, 0, 4, 1, 2} {
 		if err := r.ReadBlock(uint64(idx), buf); err != nil {
@@ -69,7 +69,7 @@ func TestReaderSpareShardAccess(t *testing.T) {
 	data := buildObject(t, h, blocks)
 
 	co := &countingOpener{data: data}
-	r := NewReader(co.Open, h)
+	r := mustNewReader(t, co.Open, h)
 	buf := make([]byte, bs)
 
 	if err := r.ReadBlock(7, buf); err != nil {
@@ -84,7 +84,7 @@ func TestReaderSpareShardAccess(t *testing.T) {
 	for _, c := range co.calls {
 		if c.n == wantFrameSize {
 			frameReads++
-			if wantOff := BlockOffset(h, 7); c.off != wantOff {
+			if wantOff := mustBlockOffset(t, h, 7); c.off != wantOff {
 				t.Fatalf("frame read at offset %d, want %d", c.off, wantOff)
 			}
 		}
@@ -110,11 +110,11 @@ func TestReaderChecksumMiss_KeepsSequentialStreamOpen(t *testing.T) {
 
 	// Corrupt one byte inside block 1's frame (past its CRC prefix), so
 	// only that block's checksum fails.
-	block1Off := BlockOffset(h, 1) + 4
+	block1Off := mustBlockOffset(t, h, 1) + 4
 	data[block1Off] ^= 0xFF
 
 	co := &countingOpener{data: data}
-	r := NewReader(co.Open, h)
+	r := mustNewReader(t, co.Open, h)
 	buf := make([]byte, bs)
 
 	for idx := uint64(0); idx < uint64(n); idx++ {
@@ -156,7 +156,7 @@ func TestReaderDetectsEveryByteFlip(t *testing.T) {
 			corrupted := append([]byte{}, orig...)
 			corrupted[pos] ^= 0x01
 
-			r := NewReader(bytesOpener(corrupted), h)
+			r := mustNewReader(t, bytesOpener(corrupted), h)
 			buf := make([]byte, bs)
 
 			var readErr error
@@ -204,7 +204,7 @@ func TestReaderTruncation(t *testing.T) {
 		length := length
 		t.Run(fmt.Sprintf("len_%d", length), func(t *testing.T) {
 			truncated := full[:length]
-			r := NewReader(bytesOpener(truncated), h)
+			r := mustNewReader(t, bytesOpener(truncated), h)
 			buf := make([]byte, bs)
 
 			var err error
@@ -235,7 +235,10 @@ func TestReaderRejectsWrongHeader(t *testing.T) {
 		name   string
 		mutate func(h *Header)
 	}{
-		{"shard index", func(h *Header) { h.ShardIndex = 9 }},
+		// 2 stays in range (total shards is 4+2=6) so the mutated header
+		// is still shape-valid and only mismatches want's shard index,
+		// rather than being rejected earlier as out of range.
+		{"shard index", func(h *Header) { h.ShardIndex = 2 }},
 		{"data shards", func(h *Header) { h.DataShards++ }},
 		{"parity shards", func(h *Header) { h.ParityShards++ }},
 		{"object length", func(h *Header) { h.ObjectLength++ }},
@@ -248,7 +251,7 @@ func TestReaderRejectsWrongHeader(t *testing.T) {
 			tc.mutate(&stored)
 			data := buildObject(t, stored, blocks)
 
-			r := NewReader(bytesOpener(data), want)
+			r := mustNewReader(t, bytesOpener(data), want)
 			buf := make([]byte, bs)
 			err := r.ReadBlock(0, buf)
 			if !errors.Is(err, zerrors.ErrBadShardHeader) {
@@ -262,7 +265,7 @@ func TestReaderOutOfRange(t *testing.T) {
 	bs, n := 4, 2
 	h := testHeader(uint32(bs), 1, uint64(n)*4*uint64(bs))
 	data := buildObject(t, h, randomBlocks(n, bs, 1))
-	r := NewReader(bytesOpener(data), h)
+	r := mustNewReader(t, bytesOpener(data), h)
 	if err := r.ReadBlock(2, make([]byte, bs)); err == nil {
 		t.Fatal("ReadBlock(2) with blocks=2: want error, got nil")
 	}
@@ -272,7 +275,7 @@ func TestReaderBufferSizeMismatch(t *testing.T) {
 	bs, n := 4, 1
 	h := testHeader(uint32(bs), 1, uint64(n)*4*uint64(bs))
 	data := buildObject(t, h, randomBlocks(n, bs, 1))
-	r := NewReader(bytesOpener(data), h)
+	r := mustNewReader(t, bytesOpener(data), h)
 	if err := r.ReadBlock(0, make([]byte, bs+1)); err == nil {
 		t.Fatal("ReadBlock with oversized buffer: want error, got nil")
 	}
@@ -298,7 +301,7 @@ func (c closeTrackingReadCloser) Close() error {
 // more than once.
 func TestReaderClose(t *testing.T) {
 	bs, n := 4, 5
-	h := testHeader(uint32(bs), 6, uint64(n)*4*uint64(bs))
+	h := testHeader(uint32(bs), 5, uint64(n)*4*uint64(bs))
 	blocks := randomBlocks(n, bs, 17)
 	data := buildObject(t, h, blocks)
 
@@ -311,7 +314,7 @@ func TestReaderClose(t *testing.T) {
 		return closeTrackingReadCloser{ReadCloser: rc, closed: &closed}, nil
 	}
 
-	r := NewReader(open, h)
+	r := mustNewReader(t, open, h)
 	if err := r.Close(); err != nil {
 		t.Fatalf("Close on a Reader with nothing open: %v", err)
 	}
@@ -346,7 +349,7 @@ func TestReaderNoAllocationsInSteadyState(t *testing.T) {
 		data := buildObject(t, h, blocks)
 		buf := make([]byte, bs)
 		return testing.AllocsPerRun(5, func() {
-			r := NewReader(bytesOpener(data), h)
+			r := mustNewReader(t, bytesOpener(data), h)
 			for i := 0; i < n; i++ {
 				if err := r.ReadBlock(uint64(i), buf); err != nil {
 					t.Fatal(err)

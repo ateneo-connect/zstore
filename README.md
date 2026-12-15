@@ -175,6 +175,8 @@ Download writes to `<output-path>.partial` and renames it into place only after 
 **Memory Limit Options:**
 - `--memory-limit`: Memory limit for download operations (e.g., `512MB`, `1GB`). Prevents OOM errors using Go's `runtime/debug.SetMemoryLimit()` (Go 1.21+).
 
+Independent of `--memory-limit`, erasure-coded download also caps the combined size of every shard-block and reconstruction buffer it holds at once - `(data_shards + parity_shards) * block_size` - at 256 MiB, a fixed default with no flag. An object whose stored coding metadata would need more than that is rejected before the decoder is built or any shard is opened, naming the requested byte count. This covers only that fixed per-download block-buffer footprint (reconstruction reuses the same buffers across every stripe, not one allocation per stripe); it is not a process-wide memory ceiling and does not apply to `delete`, which never allocates a download buffer in the first place.
+
 **Download Raw Files (without erasure coding)**
 ```bash
 # Download without erasure coding (raw file) - region required for S3

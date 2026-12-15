@@ -139,6 +139,9 @@ func (s *FileService) DeleteFile(ctx context.Context, key string) error {
 	if meta.FormatVersion != domain.FormatVersion {
 		return fmt.Errorf("%w: %d", errors.ErrUnsupportedFormatVersion, meta.FormatVersion)
 	}
+	if err := validateShardBounds(meta.DataShards, meta.ParityShards, meta.BlockSize); err != nil {
+		return fmt.Errorf("stored metadata: %w", err)
+	}
 
 	if err := s.deleteShards(ctx, meta); err != nil {
 		return err

@@ -18,7 +18,14 @@ type Writer struct {
 }
 
 // NewWriter creates a Writer over w and immediately writes the header.
+// Returns ErrBadShardHeader without writing anything if h's coding
+// shape is invalid (see Header's checkShape) - validated here too, not
+// just inside MarshalBinary, so the error names the write-side entry
+// point a direct caller actually called.
 func NewWriter(w io.Writer, h Header) (*Writer, error) {
+	if err := h.checkShape(); err != nil {
+		return nil, err
+	}
 	buf, err := h.MarshalBinary()
 	if err != nil {
 		return nil, err

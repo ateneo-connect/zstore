@@ -174,3 +174,37 @@ func randomBlocks(n, blockSize int, seed int64) [][]byte {
 	}
 	return blocks
 }
+
+// mustNewReader is NewReader with t.Fatal on error, for tests whose
+// header is already known-valid and that don't themselves exercise
+// NewReader's own error return.
+func mustNewReader(t *testing.T, open Opener, want Header) *Reader {
+	t.Helper()
+	r, err := NewReader(open, want)
+	if err != nil {
+		t.Fatalf("NewReader: %v", err)
+	}
+	return r
+}
+
+// mustObjectSize is ObjectSize with t.Fatal on error, for tests whose
+// header is already known-valid.
+func mustObjectSize(t *testing.T, h Header) int64 {
+	t.Helper()
+	size, err := ObjectSize(h)
+	if err != nil {
+		t.Fatalf("ObjectSize: %v", err)
+	}
+	return size
+}
+
+// mustBlockOffset is BlockOffset with t.Fatal on error, for tests
+// whose header is already known-valid.
+func mustBlockOffset(t *testing.T, h Header, j uint64) int64 {
+	t.Helper()
+	off, err := BlockOffset(h, j)
+	if err != nil {
+		t.Fatalf("BlockOffset: %v", err)
+	}
+	return off
+}

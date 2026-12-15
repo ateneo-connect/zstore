@@ -155,12 +155,15 @@ func TestParseHeaderBadFields(t *testing.T) {
 	})
 
 	t.Run("zero object length", func(t *testing.T) {
-		zero := base
-		zero.ObjectLength = 0
-		buf, err := zero.MarshalBinary()
-		if err != nil {
-			t.Fatal(err)
-		}
+		// MarshalBinary itself now refuses to encode a zero object
+		// length (see checkShape), so this builds the raw bytes a
+		// corrupted or malicious stored object could still contain by
+		// hand: zero the field directly and recompute the header CRC
+		// over the rest, matching the "bad version" subtest's approach.
+		buf := append([]byte{}, validBuf...)
+		binary.BigEndian.PutUint64(buf[24:32], 0)
+		crc := crc32.Checksum(buf[0:32], castagnoliTable)
+		binary.BigEndian.PutUint32(buf[32:36], crc)
 		if _, err := ParseHeader(buf); !errors.Is(err, zerrors.ErrBadShardHeader) {
 			t.Fatalf("ParseHeader zero object length: err = %v, want ErrBadShardHeader", err)
 		}
