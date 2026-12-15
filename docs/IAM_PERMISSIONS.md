@@ -71,7 +71,8 @@ For running migrations (`zstore init` / `zstore down`), additional permissions a
       "Action": [
         "dynamodb:CreateTable",
         "dynamodb:DeleteTable",
-        "dynamodb:DescribeTable"
+        "dynamodb:DescribeTable",
+        "dynamodb:ListTagsOfResource"
       ],
       "Resource": "arn:aws:dynamodb:REGION:ACCOUNT:table/YOUR-TABLE-NAME"
     }
@@ -79,9 +80,11 @@ For running migrations (`zstore init` / `zstore down`), additional permissions a
 }
 ```
 
+`ListTagsOfResource` lets migration state lookup page through the configured table's own tags directly, instead of searching every tagged resource in the account for one that happens to carry a matching `Migration` tag.
+
 ### Resource Groups Tagging API Permissions
 
-Required for the migration system to track which migrations have been applied:
+Required for the migration system to record and remove the `Migration`/`MigratedAt` tags on the configured table:
 
 ```json
 {
@@ -90,7 +93,6 @@ Required for the migration system to track which migrations have been applied:
     {
       "Effect": "Allow",
       "Action": [
-        "tag:GetResources",
         "tag:TagResources",
         "tag:UntagResources"
       ],
@@ -135,7 +137,8 @@ A single policy covering all zstore operations:
         "dynamodb:DeleteItem",
         "dynamodb:CreateTable",
         "dynamodb:DeleteTable",
-        "dynamodb:DescribeTable"
+        "dynamodb:DescribeTable",
+        "dynamodb:ListTagsOfResource"
       ],
       "Resource": "arn:aws:dynamodb:REGION:ACCOUNT:table/YOUR-TABLE-NAME"
     },
@@ -143,7 +146,6 @@ A single policy covering all zstore operations:
       "Sid": "ZstoreTagging",
       "Effect": "Allow",
       "Action": [
-        "tag:GetResources",
         "tag:TagResources",
         "tag:UntagResources"
       ],
