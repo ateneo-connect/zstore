@@ -8,19 +8,22 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	dynamodbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi"
+	"github.com/zzenonn/zstore/internal/domain"
 	"github.com/zzenonn/zstore/internal/repository/db"
 	"github.com/zzenonn/zstore/internal/repository/migrate"
 )
 
 // fakeWiringDynamoClient is a minimal db.DynamoDBClient fake recording
-// every table name a migration operation targets, so this test can
-// check CLI wiring threads cfg.DynamoDBTable through to init/down
-// without needing real AWS credentials.
+// every table name a migration or metadata operation targets, so this
+// test can check CLI wiring threads cfg.DynamoDBTable through to
+// init/down and to the metadata repository, without needing real AWS
+// credentials.
 type fakeWiringDynamoClient struct {
 	db.DynamoDBClient
 
 	tableNames  []string
 	describedOK bool
+	item        map[string]dynamodbtypes.AttributeValue
 }
 
 func (f *fakeWiringDynamoClient) CreateTable(ctx context.Context, params *dynamodb.CreateTableInput, optFns ...func(*dynamodb.Options)) (*dynamodb.CreateTableOutput, error) {
@@ -53,6 +56,17 @@ func (f *fakeWiringDynamoClient) ListTagsOfResource(ctx context.Context, params 
 	return &dynamodb.ListTagsOfResourceOutput{}, nil
 }
 
+func (f *fakeWiringDynamoClient) PutItem(ctx context.Context, params *dynamodb.PutItemInput, optFns ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
+	f.tableNames = append(f.tableNames, aws.ToString(params.TableName))
+	f.item = params.Item
+	return &dynamodb.PutItemOutput{}, nil
+}
+
+func (f *fakeWiringDynamoClient) GetItem(ctx context.Context, params *dynamodb.GetItemInput, optFns ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	f.tableNames = append(f.tableNames, aws.ToString(params.TableName))
+	return &dynamodb.GetItemOutput{Item: f.item}, nil
+}
+
 type fakeWiringTaggingClient struct {
 	db.TaggingClient
 }
@@ -69,7 +83,14 @@ func (f *fakeWiringTaggingClient) UntagResources(ctx context.Context, params *re
 // lifecycle" scenario: when no --dynamodb-table override is supplied,
 // both the registered flag default and the migration/metadata-
 // repository wiring that consumes cfg.DynamoDBTable must target
-// "default-table", never the legacy hardcoded "object_metadata".
+// "default-table", never the legacy hardcoded "object_metadata". It
+// exercises runInit and runDown - the same functions
+// runInitCommand/runDownCommand call after building their real
+// db.DynamoDb - and a real MetadataRepository's GetItem/PutItem,
+// rather than calling DynamoDb's migration methods or constructing
+// (and discarding) a MetadataRepository directly: a wiring mistake
+// that hardcoded a table name anywhere in that CLI path would still
+// show up here.
 func TestMigrationWiringKeepsDefaultTable(t *testing.T) {
 	flag := rootCmd.PersistentFlags().Lookup("dynamodb-table")
 	if flag == nil {
@@ -82,24 +103,35 @@ func TestMigrationWiringKeepsDefaultTable(t *testing.T) {
 	// cfg.DynamoDBTable with no override present - exactly what
 	// initConfig and runInitCommand/runDownCommand use.
 	tableName := flag.DefValue
+	ctx := context.Background()
 
 	client := &fakeWiringDynamoClient{}
 	tagging := &fakeWiringTaggingClient{}
 	dynamoDb := &db.DynamoDb{Client: client, TaggingClient: tagging}
 
-	if err := dynamoDb.MigrateDb(context.Background(), tableName); err != nil {
-		t.Fatalf("MigrateDb: %v", err)
+	if err := runInit(ctx, dynamoDb, tableName); err != nil {
+		t.Fatalf("runInit: %v", err)
 	}
-	if err := dynamoDb.MigrateDown(context.Background(), tableName); err != nil {
-		t.Fatalf("MigrateDown: %v", err)
+	if err := runDown(ctx, dynamoDb, tableName); err != nil {
+		t.Fatalf("runDown: %v", err)
 	}
 
 	metadataRepo := db.NewMetadataRepository(client, tableName)
-	_ = metadataRepo
+	meta := domain.ObjectMetadata{
+		Prefix: "unittest", FileName: "wiring.bin", FormatVersion: domain.FormatVersion,
+		UploadID: "upid", OriginalSize: 1, FileSHA256: "sha", DataShards: 1, ParityShards: 1,
+		BlockSize: 1, PlacementStrategy: "round-robin",
+	}
+	if _, err := metadataRepo.CreateMetadata(ctx, meta); err != nil {
+		t.Fatalf("CreateMetadata: %v", err)
+	}
+	if _, err := metadataRepo.GetMetadata(ctx, meta.Prefix, meta.FileName); err != nil {
+		t.Fatalf("GetMetadata: %v", err)
+	}
 
 	for _, name := range client.tableNames {
 		if name != tableName {
-			t.Errorf("migration operation targeted %q, want %q", name, tableName)
+			t.Errorf("operation targeted %q, want %q", name, tableName)
 		}
 	}
 	if len(client.tableNames) == 0 {

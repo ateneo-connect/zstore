@@ -133,12 +133,20 @@ func runInitCommand(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	if err := dynamoDb.MigrateDb(rootCtx, cfg.DynamoDBTable); err != nil {
+	if err := runInit(rootCtx, dynamoDb, cfg.DynamoDBTable); err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to migrate the database: %v\n", err)
 		os.Exit(1)
 	}
 
 	fmt.Println("Database initialized and migrated successfully")
+}
+
+// runInit migrates tableName up on dynamoDb - factored out of
+// runInitCommand, which builds dynamoDb from real AWS credentials, so
+// a test can drive the same wiring with an injected fake client
+// instead (see cmd/migrate_test.go).
+func runInit(ctx context.Context, dynamoDb *db.DynamoDb, tableName string) error {
+	return dynamoDb.MigrateDb(ctx, tableName)
 }
 
 // runDownCommand handles database migration rollback
@@ -149,12 +157,18 @@ func runDownCommand(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	if err := dynamoDb.MigrateDown(rootCtx, cfg.DynamoDBTable); err != nil {
+	if err := runDown(rootCtx, dynamoDb, cfg.DynamoDBTable); err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to roll back migrations: %v\n", err)
 		os.Exit(1)
 	}
 
 	fmt.Println("Database migrations rolled back successfully")
+}
+
+// runDown rolls back tableName's migrations on dynamoDb - factored
+// out of runDownCommand for the same reason as runInit above.
+func runDown(ctx context.Context, dynamoDb *db.DynamoDb, tableName string) error {
+	return dynamoDb.MigrateDown(ctx, tableName)
 }
 
 func initConfig() {
