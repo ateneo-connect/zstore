@@ -57,7 +57,15 @@ func (repo *MetadataRepository) CreateMetadata(ctx context.Context, metadata dom
 	return metadata, nil
 }
 
-// GetMetadata retrieves object metadata by prefix and filename.
+// GetMetadata retrieves object metadata by prefix and filename, using
+// a strongly consistent read: once a write to this key succeeds, this
+// call is guaranteed to observe it or a later completed write, rather
+// than a stale eventually-consistent replica - load-bearing for a
+// sequential overwrite or delete that immediately follows a successful
+// write to the same key (see internal/service's upload and delete
+// paths, the only callers of this method). This does not imply
+// conditional mutation or coordination between concurrent writers; see
+// the metadata delta's deferred items for that.
 func (repo *MetadataRepository) GetMetadata(ctx context.Context, prefix, fileName string) (domain.ObjectMetadata, error) {
 	input := &dynamodb.GetItemInput{
 		TableName: aws.String(repo.tableName),
@@ -65,6 +73,7 @@ func (repo *MetadataRepository) GetMetadata(ctx context.Context, prefix, fileNam
 			"prefix":    &types.AttributeValueMemberS{Value: prefix},
 			"file_name": &types.AttributeValueMemberS{Value: fileName},
 		},
+		ConsistentRead: aws.Bool(true),
 	}
 
 	result, err := repo.client.GetItem(ctx, input)

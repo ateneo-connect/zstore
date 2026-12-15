@@ -132,7 +132,9 @@ Abstracts shard-to-bucket mapping. `ComputePlacement(buckets, seed, shard)` is t
 
 ### `MetadataRepository` (defined in `internal/service/file_service.go`)
 
-Interface for metadata CRUD. Implemented by `db.MetadataRepository`. Methods: `CreateMetadata`, `GetMetadata`, `ListMetadataByPrefix`, `UpdateMetadata`, `DeleteMetadata`.
+Interface for metadata CRUD. Implemented by `db.MetadataRepository`. Methods: `CreateMetadata`, `GetMetadata`, `ListMetadataByPrefix`, `DeleteMetadata`.
+
+`GetMetadata`'s `GetItem` always requests `ConsistentRead=true`: once a write to a key succeeds, the very next read of that key - immediately, with no wait - is guaranteed to observe it or a later completed write, instead of a replica that has not yet caught up. This is what makes upload's and delete's own immediately-sequential reads (the "existing metadata" lookup before an overwrite, and the lookup before a delete) target the record an immediately preceding write actually produced. `ListMetadataByPrefix` remains eventually consistent. Strong reads do not add conditional writes or any coordination between two genuinely concurrent writers to the same key: two uploads (or an upload racing a delete) to the same key can still overwrite each other's metadata, orphan shards, or remove the record for another upload - that remains an explicitly out-of-scope limitation, not something this read-consistency change addresses.
 
 ## Initialization Flow
 

@@ -2107,3 +2107,44 @@ func TestUploadBodyStallCallerCancellationStopsRetries(t *testing.T) {
 		t.Errorf("repository Upload called %d times, want 1 or 2 (one attempt's shards, no retry after caller cancellation)", calls)
 	}
 }
+
+// failingGetMetadataRepo wraps a *memMetadataRepo, always failing
+// GetMetadata with a fixed error - standing in for a transient
+// repository error on the prior-metadata lookup, as opposed to
+// ErrMetadataNotFound.
+type failingGetMetadataRepo struct {
+	*memMetadataRepo
+	err error
+}
+
+func (r *failingGetMetadataRepo) GetMetadata(_ context.Context, _, _ string) (domain.ObjectMetadata, error) {
+	return domain.ObjectMetadata{}, r.err
+}
+
+// TestUploadPriorMetadataReadFailureStopsTransfer covers "Existing-
+// metadata read failure": a transient error looking up the
+// destination's previous metadata must abort the upload with a
+// wrapped "check existing metadata" error before any shard is
+// created, rather than treating the failure as "no previous object"
+// and skipping overwrite cleanup.
+func TestUploadPriorMetadataReadFailureStopsTransfer(t *testing.T) {
+	registry := placement.NewBucketRegistry()
+	store := memstore.New("bucket-a", "s3")
+	if err := registry.RegisterBucket("bucket-a", store); err != nil {
+		t.Fatalf("register bucket-a: %v", err)
+	}
+	failing := &failingGetMetadataRepo{memMetadataRepo: newMemMetadataRepo(), err: fmt.Errorf("transient read error")}
+	fileService := NewFileService(registry, failing, placement.RoundRobinStrategy)
+
+	src := tempFileWithData(t, makeTestData(500))
+	err := fileService.UploadFile(context.Background(), "unittest/prior-read-fail.bin", src, testParams())
+	if err == nil {
+		t.Fatal("expected an error when the prior-metadata lookup fails")
+	}
+	if !strings.Contains(err.Error(), "check existing metadata") {
+		t.Errorf("expected the error to wrap \"check existing metadata\", got: %v", err)
+	}
+	if store.Len() != 0 {
+		t.Errorf("bucket-a has %d objects, want 0 (no shard should have been created)", store.Len())
+	}
+}
