@@ -70,16 +70,27 @@ func newStrongReadHarness(t *testing.T) *strongReadHarness {
 // shardExists reports whether shard of meta still has a real object
 // behind it, by attempting a 1-byte ranged read: a repository error
 // (NoSuchKey, ErrObjectNotExist, or any other open failure) counts as
-// "does not exist", matching real backend absence semantics.
+// "does not exist", matching real backend absence semantics. The
+// bucket is resolved the same way FileService itself does - via the
+// recorded strategy and bucket list, never shard modulo len(Buckets)
+// - since meta.Buckets.BucketName holds the logical registry key
+// (e.g. "primary"), not a per-shard slot.
 func (h *strongReadHarness) shardExists(t *testing.T, meta domain.ObjectMetadata, shard int) bool {
 	t.Helper()
-	if shard >= len(meta.Buckets) {
-		t.Fatalf("shard %d out of range for %d recorded buckets", shard, len(meta.Buckets))
+	strat, err := placement.New(meta.PlacementStrategy)
+	if err != nil {
+		t.Fatalf("placement.New(%q): %v", meta.PlacementStrategy, err)
 	}
-	bucketRef := meta.Buckets[shard%len(meta.Buckets)]
-	repo, ok := h.repos[bucketRef.BucketName]
+	names := make([]string, len(meta.Buckets))
+	for i, ref := range meta.Buckets {
+		names[i] = ref.BucketName
+	}
+	seed := placement.SeedFromUploadID(meta.UploadID)
+	bucketKey := strat.ComputePlacement(names, seed, shard)
+
+	repo, ok := h.repos[bucketKey]
 	if !ok {
-		t.Fatalf("no repository registered for recorded bucket %q", bucketRef.BucketName)
+		t.Fatalf("no repository registered for recorded bucket %q", bucketKey)
 	}
 	key := domain.ShardKey(meta.Prefix, meta.FileName, meta.UploadID, shard)
 	rc, _, err := repo.OpenReader(context.Background(), key, 0, 1)
