@@ -86,7 +86,9 @@ Migration definitions. Each migration implements the `Migration` interface (`Up`
 
 ### `internal/repository/objectstore/`
 
-Storage backend implementations. Defines the `ObjectRepository` interface (`Upload`, `Download`, `OpenReader`, `Delete`, `DeletePrefix`, `GetBucketName`, `GetStorageType`). Contains `S3ObjectRepository` (uses AWS S3 Manager for multipart uploads/downloads, `GetObject`+`Range` for `OpenReader`, reporting the object's total size from the `Content-Range` header of that same request) and `GCSObjectRepository` (uses Google Cloud Storage client, `NewRangeReader` for `OpenReader`, total size from the returned reader's `Size()`). Also contains `ObjectRepositoryFactory` which creates the appropriate repository based on provider type, with S3 client caching by region.
+Storage backend implementations. Defines the `ObjectRepository` interface (`Upload`, `Download`, `OpenReader`, `Delete`, `DeletePrefix`, `GetBucketName`, `GetStorageType`). Contains `S3ObjectRepository` (uses AWS S3 Manager for multipart uploads/downloads, `GetObject`+`Range` for `OpenReader`, reporting the object's total size from the `Content-Range` header of that same request, and explicitly aborting a failed multipart upload with a detached context - see `abortFailedMultipart`) and `GCSObjectRepository` (uses Google Cloud Storage client, `NewRangeReader` for `OpenReader`, total size from the returned reader's `Size()`). Also contains `ObjectRepositoryFactory` which creates the appropriate repository based on provider type, with S3 client caching by region.
+
+`upload_watchdog.go` defines the shared upload-only request-body inactivity guard both repositories' `Upload` methods use: `newUploadWatchdogContext` derives a cancelable context carrying a watchdog value, and `uploadWatchdogTransport` (installed via `NewUploadGuardedTransport`, used by both the S3 and GCS HTTP clients) looks for that value on every outgoing request, timing body reads only for the ones that carry it. A request without it - any non-upload operation - passes through unaffected.
 
 #### `internal/repository/objectstore/memstore/`
 

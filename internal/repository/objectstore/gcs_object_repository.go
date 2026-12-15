@@ -7,6 +7,7 @@ import (
 
 	"cloud.google.com/go/storage"
 	log "github.com/sirupsen/logrus"
+	zerrors "github.com/zzenonn/zstore/internal/errors"
 )
 
 // GCSObjectRepository implements ObjectRepository for Google Cloud Storage
@@ -24,18 +25,24 @@ type gcsWriter interface {
 	Close() error
 }
 
-// Upload uploads an object to GCS
+// Upload uploads an object to GCS. guardedCtx carries the watchdog
+// value uploadWatchdogTransport looks for on every authenticated HTTP
+// request this call issues (see newUploadWatchdogContext); canceling
+// it stops this call without touching the caller's own ctx.
 func (r *GCSObjectRepository) Upload(ctx context.Context, key string, reader io.Reader) (string, error) {
 	log.Debugf("Uploading to GCS: gs://%s/%s", r.bucketName, key)
 
 	bucket := r.client.Bucket(r.bucketName)
 	obj := bucket.Object(key)
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	writer := obj.NewWriter(ctx)
+	guardedCtx, cancel := newUploadWatchdogContext(ctx)
+	defer cancel(nil)
+	writer := obj.NewWriter(guardedCtx)
 
-	if err := uploadViaWriter(writer, reader, cancel); err != nil {
+	if err := uploadViaWriter(writer, reader, func() { cancel(nil) }); err != nil {
+		if isUploadBodyStall(guardedCtx) {
+			return "", fmt.Errorf("%w: %w", zerrors.ErrUploadBodyStalled, err)
+		}
 		return "", err
 	}
 
@@ -46,7 +53,7 @@ func (r *GCSObjectRepository) Upload(ctx context.Context, key string, reader io.
 // returning writer.Close's error - the SDK's real result for the write -
 // instead of discarding it. On a copy error it cancels rather than closing,
 // so no partial object is committed.
-func uploadViaWriter(writer gcsWriter, reader io.Reader, cancel context.CancelFunc) error {
+func uploadViaWriter(writer gcsWriter, reader io.Reader, cancel func()) error {
 	if _, err := io.Copy(writer, reader); err != nil {
 		cancel()
 		return fmt.Errorf("failed to upload to GCS: %w", err)

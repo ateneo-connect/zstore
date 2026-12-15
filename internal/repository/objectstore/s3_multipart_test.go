@@ -28,6 +28,7 @@ func newTestS3Client(t *testing.T, handler http.Handler) (*s3.Client, *httptest.
 		Region:      "us-east-1",
 		Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""),
 		Retryer:     func() aws.Retryer { return aws.NopRetryer{} },
+		HTTPClient:  &http.Client{Transport: NewUploadGuardedTransport()},
 	}, func(o *s3.Options) {
 		o.BaseEndpoint = aws.String(srv.URL)
 		o.UsePathStyle = true

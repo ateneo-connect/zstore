@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	log "github.com/sirupsen/logrus"
+	zerrors "github.com/zzenonn/zstore/internal/errors"
 )
 
 // multipartAbortTimeout bounds the detached cleanup context used to
@@ -64,9 +65,19 @@ func (r *S3ObjectRepository) Upload(ctx context.Context, key string, reader io.R
 		Body:   reader,
 	}
 
-	_, err := uploader.Upload(ctx, input)
+	// guardedCtx carries the watchdog value uploadWatchdogTransport
+	// looks for on every request this call issues (see
+	// newUploadWatchdogContext); canceling it stops the manager's
+	// retries for this call without touching the caller's own ctx.
+	guardedCtx, cancel := newUploadWatchdogContext(ctx)
+	defer cancel(nil)
+
+	_, err := uploader.Upload(guardedCtx, input)
 	if err != nil {
 		r.abortFailedMultipart(ctx, key, err)
+		if isUploadBodyStall(guardedCtx) {
+			return "", fmt.Errorf("%w: %w", zerrors.ErrUploadBodyStalled, err)
+		}
 		return "", err
 	}
 	return r.bucketName + "/" + key, nil

@@ -233,6 +233,8 @@ Download writes to `<output-path>.partial` and renames it into place only after 
 
 A handful of things that used to be flags are now fixed defaults: the stripe block size (1 MiB), the shard upload retry limit (3 attempts), and the failed-upload cleanup timeout (60s). An upload that still fails after exhausting its retries on some shard reports the error (naming the shard and bucket) and writes no metadata; shards already written for that upload are deleted best-effort in the background.
 
+Each shard upload (to S3 or GCS) is also bounded by a 60-second request-body inactivity timer, a fixed default: if the HTTP transport goes 60 seconds without reading any further bytes from the request body - including after the body has been fully sent but before response headers arrive - that shard's upload is canceled and reported as a retryable stall, counting as one of the 3 attempts above. This measures bytes the transport has actually read from the body, not bytes the remote peer has acknowledged, and resets on every such read, however the source happens to chunk them; a slow but steadily progressing upload has no overall time limit. Cleanup of a canceled multipart upload (see below) runs on its own independent 60-second budget, separate from both this timer and the upload's own retry budget.
+
 ### Download Options
 - `--memory-limit`: Soft memory target for the operation (e.g., `512MB`, `1GB`). Sets a soft Go heap limit via `runtime/debug.SetMemoryLimit()`; does not cap allocations.
 

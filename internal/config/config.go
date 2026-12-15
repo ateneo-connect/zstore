@@ -177,16 +177,18 @@ func loadAWSConfig() (aws.Config, string, error) {
 }
 
 // loadGCSClient loads Google Cloud Storage client, with
-// objectstore.NewTimeoutTransport's dial/TLS/response-header timeouts
-// (see the service package's C3 fix) so a server that stops responding
-// fails the request instead of hanging it. transporthttp.NewTransport
-// wraps that transport with the SDK's normal credential discovery
-// (Application Default Credentials, etc.) - passing a plain *http.Client
-// via option.WithHTTPClient instead would skip authentication entirely,
-// since the SDK then assumes the given client already handles it.
+// objectstore.NewUploadGuardedTransport's dial/TLS/response-header
+// timeouts (see the service package's C3 fix) so a server that stops
+// responding fails the request instead of hanging it, plus the shared
+// upload-inactivity watchdog (P11) on the upload path specifically.
+// transporthttp.NewTransport wraps that transport with the SDK's
+// normal credential discovery (Application Default Credentials,
+// etc.) - passing a plain *http.Client via option.WithHTTPClient
+// instead would skip authentication entirely, since the SDK then
+// assumes the given client already handles it.
 func loadGCSClient() (*storage.Client, error) {
 	ctx := context.Background()
-	rt, err := transporthttp.NewTransport(ctx, objectstore.NewTimeoutTransport())
+	rt, err := transporthttp.NewTransport(ctx, objectstore.NewUploadGuardedTransport())
 	if err != nil {
 		return nil, fmt.Errorf("unable to configure GCS transport: %v", err)
 	}

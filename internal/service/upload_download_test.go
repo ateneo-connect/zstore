@@ -2049,3 +2049,61 @@ func TestUploadRejectsInvalidNormalizedKeysBeforeIO(t *testing.T) {
 		})
 	}
 }
+
+// blockUntilCanceledRepo stands in for a repository Upload stuck in a
+// body stall: it blocks until ctx is done and returns ctx.Err(),
+// without ever actually reading rd. calls counts every Upload
+// invocation, so a test can confirm the caller's cancellation stopped
+// the whole-upload retry loop instead of starting a second attempt.
+type blockUntilCanceledRepo struct {
+	*memstore.Store
+	calls int32
+}
+
+func (r *blockUntilCanceledRepo) Upload(ctx context.Context, key string, rd io.Reader) (string, error) {
+	atomic.AddInt32(&r.calls, 1)
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+// TestUploadBodyStallCallerCancellationStopsRetries covers "Caller
+// cancellation wins": if the caller cancels while a repository Upload
+// is blocked (standing in for a body stall still short of its own
+// inactivity deadline), UploadFile must return the caller's context
+// error promptly, with no second (retry) attempt.
+func TestUploadBodyStallCallerCancellationStopsRetries(t *testing.T) {
+	registry := placement.NewBucketRegistry()
+	blocking := &blockUntilCanceledRepo{Store: memstore.New("bucket-a", "s3")}
+	if err := registry.RegisterBucket("bucket-a", blocking); err != nil {
+		t.Fatalf("register bucket-a: %v", err)
+	}
+	fileService := NewFileService(registry, newMemMetadataRepo(), placement.RoundRobinStrategy)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+
+	src := tempFileWithData(t, makeTestData(700))
+	start := time.Now()
+	err := fileService.UploadFile(ctx, "unittest/stall-cancel.bin", src, UploadParams{DataShards: 1, ParityShards: 1, BlockSize: 16})
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("expected an error for a context cancelled during an in-flight attempt")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("expected the error to wrap context.Canceled, got: %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("UploadFile took %s to return after cancellation; want a prompt return with no retry", elapsed)
+	}
+	// At most one whole-upload attempt's worth of shard calls (1 data +
+	// 1 parity, both routed to the only registered bucket): a retried
+	// attempt would call Upload again for a new upload_id's shards,
+	// pushing this past 2.
+	if calls := atomic.LoadInt32(&blocking.calls); calls < 1 || calls > 2 {
+		t.Errorf("repository Upload called %d times, want 1 or 2 (one attempt's shards, no retry after caller cancellation)", calls)
+	}
+}

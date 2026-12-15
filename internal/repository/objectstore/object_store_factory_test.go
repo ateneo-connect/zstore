@@ -34,8 +34,9 @@ func TestNewTimeoutTransport_CarriesConfiguredTimeouts(t *testing.T) {
 }
 
 // TestGetS3Client_CarriesTimeoutTransport covers C3's other half: every
-// S3 client the factory builds must use NewTimeoutTransport, not the
-// SDK's untimed default.
+// S3 client the factory builds must use NewTimeoutTransport (wrapped
+// in the shared upload watchdog - see NewUploadGuardedTransport), not
+// the SDK's untimed default.
 func TestGetS3Client_CarriesTimeoutTransport(t *testing.T) {
 	f := NewObjectRepositoryFactory(aws.Config{}, nil)
 	client, err := f.getS3Client("us-east-1")
@@ -46,9 +47,13 @@ func TestGetS3Client_CarriesTimeoutTransport(t *testing.T) {
 	if !ok {
 		t.Fatalf("HTTPClient is %T, want *http.Client", client.Options().HTTPClient)
 	}
-	tr, ok := httpClient.Transport.(*http.Transport)
+	guarded, ok := httpClient.Transport.(*uploadWatchdogTransport)
 	if !ok {
-		t.Fatalf("Transport is %T, want *http.Transport", httpClient.Transport)
+		t.Fatalf("Transport is %T, want *uploadWatchdogTransport", httpClient.Transport)
+	}
+	tr, ok := guarded.base.(*http.Transport)
+	if !ok {
+		t.Fatalf("underlying transport is %T, want *http.Transport", guarded.base)
 	}
 	if tr.ResponseHeaderTimeout != responseHeaderTimeout {
 		t.Errorf("S3 client's ResponseHeaderTimeout = %s, want %s", tr.ResponseHeaderTimeout, responseHeaderTimeout)

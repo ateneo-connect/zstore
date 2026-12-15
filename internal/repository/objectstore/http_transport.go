@@ -33,9 +33,10 @@ func NewTimeoutTransport() *http.Transport {
 	return t
 }
 
-// NewTimeoutHTTPClient returns an *http.Client using NewTimeoutTransport,
-// for callers (the GCS client constructor) that take a whole *http.Client
-// rather than just a transport.
+// NewTimeoutHTTPClient returns an *http.Client using
+// NewUploadGuardedTransport (dial/TLS/response-header timeouts plus
+// the shared upload-inactivity watchdog), for callers that take a
+// whole *http.Client rather than just a transport.
 func NewTimeoutHTTPClient() *http.Client {
-	return &http.Client{Transport: NewTimeoutTransport()}
+	return &http.Client{Transport: NewUploadGuardedTransport()}
 }
