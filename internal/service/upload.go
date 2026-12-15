@@ -94,11 +94,15 @@ func validateShardBounds(dataShards, parityShards int, blockSize int64) error {
 
 // validateObjectKey rejects a key domain.SplitKey would turn into a
 // nonsensical prefix/fileName pair: one that is empty once cleaned, or
-// whose final path element is ".", ".." or "/" - SplitKey (path.Dir plus
-// path.Base) does not reject any of these itself, so e.g. "a/.." would
-// otherwise silently become fileName "..". A key whose cleaned form
+// whose cleaned final path element is ".", ".." or "/" - a root-only or
+// directory-only key with nothing left to name. It cleans with the same
+// path.Clean domain.SplitKey itself uses, so this validates exactly the
+// key that will be decomposed and stored. A key whose cleaned form
 // simply collapses a doubled slash (e.g. "a//b" -> "a/b") is left alone:
-// that is an alias for the clean key, not an invalid one.
+// that is an alias for the clean key, not an invalid one. A key ending
+// in "." or ".." that still resolves to a nonempty basename (e.g.
+// "a/." -> prefix ".", fileName "a") is also left alone: see
+// domain.SplitKey and the "Dot-ending aliases" scenario.
 func validateObjectKey(key string) error {
 	cleaned := path.Clean(key)
 	if cleaned == "" {

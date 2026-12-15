@@ -1922,3 +1922,130 @@ func TestUploadDownload_DownloadIgnoresConfiguredStrategy(t *testing.T) {
 		t.Fatal("content mismatch downloading with a different configured strategy")
 	}
 }
+
+// TestObjectKeyRepeatedSlashAliasRoundTrip covers the "Repeated slash
+// alias" scenario: 300 bytes uploaded under "a//b" must be downloadable
+// under "a/b", with both keys identifying the same metadata record.
+func TestObjectKeyRepeatedSlashAliasRoundTrip(t *testing.T) {
+	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b")
+	ctx := context.Background()
+
+	data := makeTestData(300)
+	if err := fileService.UploadFile(ctx, "a//b", tempFileWithData(t, data), testParams()); err != nil {
+		t.Fatalf("UploadFile(%q): %v", "a//b", err)
+	}
+
+	var out bytes.Buffer
+	if err := fileService.DownloadFile(ctx, "a/b", &out, nil); err != nil {
+		t.Fatalf("DownloadFile(%q): %v", "a/b", err)
+	}
+	if !bytes.Equal(out.Bytes(), data) {
+		t.Fatal("round trip mismatch: \"a//b\" did not alias \"a/b\"")
+	}
+
+	metaSlash, err := fileService.metadataRepo.GetMetadata(ctx, dirOf("a/b"), baseOf("a/b"))
+	if err != nil {
+		t.Fatalf("GetMetadata(%q): %v", "a/b", err)
+	}
+	if metaSlash.Prefix != "a" || metaSlash.FileName != "b" {
+		t.Errorf("stored record = (%q, %q), want (\"a\", \"b\")", metaSlash.Prefix, metaSlash.FileName)
+	}
+}
+
+// TestObjectKeyDotEndingAliasesShareLifecycle covers the "Dot-ending
+// aliases use the cleaned object" scenario: an object uploaded under
+// "a/." or "a/b/.." is stored as prefix "." and filename "a", can be
+// downloaded, overwritten and deleted through "a", and appears in the
+// root listing - without ever creating a filename "." or "..".
+func TestObjectKeyDotEndingAliasesShareLifecycle(t *testing.T) {
+	for _, alias := range []string{"a/.", "a/b/.."} {
+		t.Run(alias, func(t *testing.T) {
+			fileService, _ := newTestFileService(t, "bucket-a", "bucket-b")
+			ctx := context.Background()
+
+			data := makeTestData(300)
+			if err := fileService.UploadFile(ctx, alias, tempFileWithData(t, data), testParams()); err != nil {
+				t.Fatalf("UploadFile(%q): %v", alias, err)
+			}
+
+			meta, err := fileService.metadataRepo.GetMetadata(ctx, domain.RootPrefix, "a")
+			if err != nil {
+				t.Fatalf("GetMetadata(%q, \"a\"): %v", domain.RootPrefix, err)
+			}
+			if meta.Prefix != domain.RootPrefix || meta.FileName != "a" {
+				t.Fatalf("stored record = (%q, %q), want (%q, \"a\")", meta.Prefix, meta.FileName, domain.RootPrefix)
+			}
+
+			// Downloadable through "a".
+			var out bytes.Buffer
+			if err := fileService.DownloadFile(ctx, "a", &out, nil); err != nil {
+				t.Fatalf("DownloadFile(\"a\") after uploading %q: %v", alias, err)
+			}
+			if !bytes.Equal(out.Bytes(), data) {
+				t.Fatal("round trip mismatch downloading through \"a\"")
+			}
+
+			// Overwritable through "a".
+			data2 := makeTestData(400)
+			if err := fileService.UploadFile(ctx, "a", tempFileWithData(t, data2), testParams()); err != nil {
+				t.Fatalf("overwrite UploadFile(\"a\"): %v", err)
+			}
+			out.Reset()
+			if err := fileService.DownloadFile(ctx, "a", &out, nil); err != nil {
+				t.Fatalf("DownloadFile(\"a\") after overwrite: %v", err)
+			}
+			if !bytes.Equal(out.Bytes(), data2) {
+				t.Fatal("round trip mismatch after overwriting through \"a\"")
+			}
+
+			// Listed at the root prefix as "a", never "." or "..".
+			metas, err := fileService.ListFiles(ctx, domain.RootPrefix)
+			if err != nil {
+				t.Fatalf("ListFiles: %v", err)
+			}
+			var found bool
+			for _, m := range metas {
+				if m.FileName == "." || m.FileName == ".." {
+					t.Fatalf("listing contains a filename %q, which must never be created", m.FileName)
+				}
+				if m.Prefix == domain.RootPrefix && m.FileName == "a" {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("expected \"a\" to be listed at the root prefix, got: %+v", metas)
+			}
+
+			// Deletable through the alias.
+			if err := fileService.DeleteFile(ctx, alias); err != nil {
+				t.Fatalf("DeleteFile(%q): %v", alias, err)
+			}
+			if _, err := fileService.metadataRepo.GetMetadata(ctx, domain.RootPrefix, "a"); err == nil {
+				t.Error("expected metadata to be gone after deleting through the alias")
+			}
+		})
+	}
+}
+
+// TestUploadRejectsInvalidNormalizedKeysBeforeIO covers the "Invalid
+// upload keys" scenario directly against FileService.UploadFile: every
+// key whose normalized basename is ".", ".." or "/" must be rejected
+// with ErrInvalidObjectKey naming the original input, before any
+// metadata lookup or shard transfer.
+func TestUploadRejectsInvalidNormalizedKeysBeforeIO(t *testing.T) {
+	fileService, _ := newTestFileService(t, "bucket-a", "bucket-b")
+	ctx := context.Background()
+
+	for _, key := range []string{"", "/", "a/..", ".", ".."} {
+		t.Run(key, func(t *testing.T) {
+			src := tempFileWithData(t, makeTestData(200))
+			err := fileService.UploadFile(ctx, key, src, testParams())
+			if !errors.Is(err, zerrors.ErrInvalidObjectKey) {
+				t.Fatalf("UploadFile(%q): got %v, want ErrInvalidObjectKey", key, err)
+			}
+			if !strings.Contains(err.Error(), key) {
+				t.Errorf("UploadFile(%q): error %q does not name the original input", key, err)
+			}
+		})
+	}
+}

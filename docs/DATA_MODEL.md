@@ -89,11 +89,13 @@ The following keys are derived:
 | Value | Source | Example |
 |-------|--------|---------|
 | Full key | Parsed from `zs://` URL | `data/photos/photo.jpg` |
-| Prefix (PK) | `filepath.Dir(key)` | `data/photos` |
-| FileName (SK) | `filepath.Base(key)` | `photo.jpg` |
+| Prefix (PK) | `domain.SplitKey(key)` (`path.Dir` of the normalized key) | `data/photos` |
+| FileName (SK) | `domain.SplitKey(key)` (`path.Base` of the normalized key) | `photo.jpg` |
 | Shard object key | `domain.ShardKey(prefix, fileName, uploadID, shard)` | `data/photos/photo.jpg/<upload_id>/shard_0` |
 
 Shard keys are never stored - every caller (upload, download, delete) derives them the same way from the metadata fields that are stored.
+
+`domain.SplitKey` always uses `path` (`/`-separated) semantics, never the host's `filepath`, and normalizes the key with `path.Clean` before splitting it. This makes several input keys aliases for the same stored record: repeated slashes (`a//b` and `a/b`), and a key ending in `.` or `..` (`a/.` and `a/b/..` both store as prefix `.`, file name `a` - the directory entry `a` itself, never a literal file named `.` or `..`). Upload rejects a key whose normalized basename is `.`, `..` or `/` (nothing left to name) with `ErrInvalidObjectKey` before any metadata lookup; existing records written before this normalization was added are not automatically renamed.
 
 ## Example DynamoDB Item
 
