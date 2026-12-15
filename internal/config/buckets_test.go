@@ -121,3 +121,47 @@ buckets:
 		t.Errorf("partial.Region = %q, want the explicit empty string to be preserved", partial.Region)
 	}
 }
+
+// TestBucketDefinitionsAbsentKeyAndStringValue covers "Absent buckets
+// key and string-valued buckets": an absent "buckets" key must still
+// yield the default bucket set (setDefaults' map, not an error), and
+// a "buckets" value supplied as a plain string - as viper.AutomaticEnv
+// would read it from an environment variable - must fail loading with
+// an error naming the "buckets" setting.
+func TestBucketDefinitionsAbsentKeyAndStringValue(t *testing.T) {
+	t.Run("absent key yields the default bucket set", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+		setDefaults()
+
+		buckets, err := parseBuckets()
+		if err != nil {
+			t.Fatalf("parseBuckets(): %v", err)
+		}
+		def, ok := buckets["default-bucket"]
+		if !ok {
+			t.Fatalf(`expected the default bucket set, "default-bucket" missing from %+v`, buckets)
+		}
+		if def.BucketName != "default-bucket" || def.Platform != "s3" {
+			t.Errorf("default bucket = %+v, want the default shape", def)
+		}
+	})
+
+	t.Run("string-valued buckets fails and names the setting", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+		setDefaults()
+		// viper.Set mirrors how an environment variable (read via
+		// viper.AutomaticEnv) overrides the default: both replace
+		// "buckets" with a plain string rather than a map.
+		viper.Set("buckets", "not-a-map")
+
+		_, err := parseBuckets()
+		if err == nil {
+			t.Fatal("parseBuckets(): expected an error, got nil")
+		}
+		if !strings.Contains(err.Error(), `"buckets"`) {
+			t.Errorf(`parseBuckets() error %q does not name the "buckets" setting`, err)
+		}
+	})
+}
