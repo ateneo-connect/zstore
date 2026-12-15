@@ -74,6 +74,7 @@ type multipartHandlerConfig struct {
 
 type abortRequest struct {
 	uploadID   string
+	path       string
 	receivedAt time.Time
 }
 
@@ -130,6 +131,7 @@ func fakeMultipartHandler(cfg *multipartHandlerConfig) http.HandlerFunc {
 			cfg.mu.Lock()
 			cfg.abortRequests = append(cfg.abortRequests, abortRequest{
 				uploadID:   q.Get("uploadId"),
+				path:       r.URL.Path,
 				receivedAt: time.Now(),
 			})
 			status, code, delay := cfg.abortStatus, cfg.abortCode, cfg.abortDelay
@@ -199,6 +201,9 @@ func TestS3MultipartFailureAbortsKnownUpload(t *testing.T) {
 	if cfg.abortRequests[0].uploadID != fakeUploadID {
 		t.Errorf("abort uploadId = %q, want %q", cfg.abortRequests[0].uploadID, fakeUploadID)
 	}
+	if wantPath := "/test-bucket/test-key"; cfg.abortRequests[0].path != wantPath {
+		t.Errorf("abort request path = %q, want %q (exactly the failed upload's bucket and key)", cfg.abortRequests[0].path, wantPath)
+	}
 }
 
 // TestS3MultipartAbortSurvivesTransferCancellation covers "Attempt
@@ -232,8 +237,10 @@ func TestS3MultipartAbortSurvivesTransferCancellation(t *testing.T) {
 
 // TestS3MultipartAbortBoundsAndReportsCleanupFailure covers "Abort
 // deadline or backend error": a stall ends at the cleanup deadline,
-// and a non-absence abort failure (AccessDenied) is tolerated (logged,
-// not propagated) while NoSuchUpload counts as already cleaned up -
+// and a non-absence abort failure (AccessDenied) is joined into the
+// returned error (errors.Join, so both are errors.Is/As-matchable)
+// rather than only logged, while NoSuchUpload counts as already
+// cleaned up -
 // either way the original transfer error remains what Upload reports.
 func TestS3MultipartAbortBoundsAndReportsCleanupFailure(t *testing.T) {
 	t.Run("AccessDenied", func(t *testing.T) {
@@ -242,8 +249,18 @@ func TestS3MultipartAbortBoundsAndReportsCleanupFailure(t *testing.T) {
 		repo := NewS3ObjectRepository(client, "test-bucket")
 
 		_, err := repo.Upload(context.Background(), "test-key", strings.NewReader(string(bigPayload(6*1024*1024))))
-		if err == nil || strings.Contains(err.Error(), "AccessDenied") {
-			t.Fatalf("expected the original part-upload failure to be returned unchanged, got: %v", err)
+		if err == nil {
+			t.Fatal("expected an error from a failing part upload")
+		}
+		if !strings.Contains(err.Error(), "simulated part failure") {
+			t.Errorf("expected the original transfer error to remain present (joined, not replaced), got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "AccessDenied") || !strings.Contains(err.Error(), fakeUploadID) {
+			t.Errorf("expected the AccessDenied cleanup failure, naming the upload id, to be joined into the returned error, got: %v", err)
+		}
+		branches, ok := err.(interface{ Unwrap() []error })
+		if !ok || len(branches.Unwrap()) != 2 {
+			t.Errorf("expected err to be an errors.Join of exactly the transfer error and the abort error, got: %v", err)
 		}
 		cfg.mu.Lock()
 		defer cfg.mu.Unlock()

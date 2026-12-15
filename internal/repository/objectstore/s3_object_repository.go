@@ -74,7 +74,9 @@ func (r *S3ObjectRepository) Upload(ctx context.Context, key string, reader io.R
 
 	_, err := uploader.Upload(guardedCtx, input)
 	if err != nil {
-		r.abortFailedMultipart(ctx, key, err)
+		if abortErr := r.abortFailedMultipart(ctx, key, err); abortErr != nil {
+			err = errors.Join(err, abortErr)
+		}
 		if isUploadBodyStall(guardedCtx) {
 			return "", fmt.Errorf("%w: %w", zerrors.ErrUploadBodyStalled, err)
 		}
@@ -93,14 +95,16 @@ func (r *S3ObjectRepository) Upload(ctx context.Context, key string, reader io.R
 // carries a known upload ID only for a multipart transfer that
 // actually got as far as CreateMultipartUpload: a single-PutObject
 // upload, or a multipart one that failed before that point, has
-// nothing to abort, and this does nothing for either. NoSuchUpload
-// counts as already cleaned up; any other abort failure is logged
-// (naming the bucket, key, and upload ID) without replacing the
-// original transfer error, which is what the caller still returns.
-func (r *S3ObjectRepository) abortFailedMultipart(ctx context.Context, key string, uploadErr error) {
+// nothing to abort, and this does nothing for either, returning nil.
+// NoSuchUpload also counts as already cleaned up and returns nil; any
+// other abort failure is both logged (naming the bucket, key, and
+// upload ID) and returned, so the caller can join it with the
+// original transfer error (errors.Is-matchable) instead of only
+// logging a failure the caller never sees.
+func (r *S3ObjectRepository) abortFailedMultipart(ctx context.Context, key string, uploadErr error) error {
 	var multiErr manager.MultiUploadFailure
 	if !errors.As(uploadErr, &multiErr) {
-		return
+		return nil
 	}
 	uploadID := multiErr.UploadID()
 
@@ -113,13 +117,14 @@ func (r *S3ObjectRepository) abortFailedMultipart(ctx context.Context, key strin
 		UploadId: aws.String(uploadID),
 	})
 	if err == nil {
-		return
+		return nil
 	}
 	var noSuchUpload *types.NoSuchUpload
 	if errors.As(err, &noSuchUpload) {
-		return
+		return nil
 	}
 	log.Warnf("failed to abort multipart upload %s for %s/%s: %v", uploadID, r.bucketName, key, err)
+	return fmt.Errorf("abort multipart upload %s for %s/%s: %w", uploadID, r.bucketName, key, err)
 }
 
 // Download downloads an object file from S3
