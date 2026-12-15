@@ -73,6 +73,8 @@ buckets:
     region: us-west-2  # Required for S3 buckets
 ```
 
+`buckets` must be a map of bucket definitions, and each bucket definition a map; `bucket_name`, `platform`, and `region`, if present at all (including explicitly `null`), must be strings. A malformed `buckets` value, bucket entry, or field fails configuration loading outright, naming the offending setting or bucket - it never silently drops that bucket or falls back to a default for a field you did set. Omitting a field entirely still defaults it: `bucket_name` to the map key, `platform` to `s3`, `region` to `""`.
+
 ### 2. Environment Setup
 
 ```bash

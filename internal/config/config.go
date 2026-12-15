@@ -73,7 +73,10 @@ func LoadConfig(configPath string, rootCmd *cobra.Command) (*Config, error) {
 		return nil, err
 	}
 
-	buckets := parseBuckets()
+	buckets, err := parseBuckets()
+	if err != nil {
+		return nil, err
+	}
 
 	return &Config{
 		LogLevel:          viper.GetString("log_level"),
@@ -194,35 +197,70 @@ func loadGCSClient() (*storage.Client, error) {
 	return client, nil
 }
 
-// parseBuckets parses bucket configuration from Viper
-func parseBuckets() map[string]BucketConfig {
-	bucketsMap := make(map[string]BucketConfig)
-	bucketsRaw := viper.GetStringMap("buckets")
+// parseBuckets parses the "buckets" setting from Viper's effective raw
+// value (not GetStringMap, which would coerce an invalid shape into a
+// map before this function ever sees it), rejecting any shape or field
+// type that doesn't match the expected "map of bucket definitions,
+// each a map of strings" before any default is applied - so a
+// misconfigured bucket, or the whole setting, fails configuration
+// loading instead of silently vanishing from (or warping) the
+// returned set.
+func parseBuckets() (map[string]BucketConfig, error) {
+	raw := viper.Get("buckets")
+	rawBuckets, ok := raw.(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("invalid \"buckets\" setting: expected a map of bucket definitions, got %T", raw)
+	}
 
-	for key, value := range bucketsRaw {
-		if bucketMap, ok := value.(map[string]interface{}); ok {
-			bucketsMap[key] = BucketConfig{
-				BucketName: getString(bucketMap, "bucket_name", key),
-				Platform:   getString(bucketMap, "platform", "s3"),
-				Region:     getString(bucketMap, "region", ""),
-			}
+	buckets := make(map[string]BucketConfig, len(rawBuckets))
+	for key, value := range rawBuckets {
+		bucketMap, ok := value.(map[string]interface{})
+		if !ok {
+			return nil, fmt.Errorf("invalid bucket %q: expected a map, got %T", key, value)
+		}
+
+		bucketName, err := bucketStringField(key, bucketMap, "bucket_name", key)
+		if err != nil {
+			return nil, err
+		}
+		platform, err := bucketStringField(key, bucketMap, "platform", "s3")
+		if err != nil {
+			return nil, err
+		}
+		region, err := bucketStringField(key, bucketMap, "region", "")
+		if err != nil {
+			return nil, err
+		}
+
+		buckets[key] = BucketConfig{
+			BucketName: bucketName,
+			Platform:   platform,
+			Region:     region,
 		}
 	}
 
-	return bucketsMap
+	return buckets, nil
+}
+
+// bucketStringField reads one field of a bucket definition. An absent
+// field (the key is not present in m at all) defaults to
+// defaultValue; a present field - including an explicit null, which
+// Viper represents as a present key with a nil value, distinct from
+// the key being absent - must be a string, even an empty one, or
+// parseBuckets fails naming this exact bucket and field.
+func bucketStringField(bucketKey string, m map[string]interface{}, field, defaultValue string) (string, error) {
+	value, present := m[field]
+	if !present {
+		return defaultValue, nil
+	}
+	s, ok := value.(string)
+	if !ok {
+		return "", fmt.Errorf("invalid bucket %q field %q: expected a string, got %T", bucketKey, field, value)
+	}
+	return s, nil
 }
 
 // SetConfigValue sets a configuration value (used for CLI flags)
 func SetConfigValue(key string, value interface{}) {
 	viper.Set(key, value)
-}
-
-// getString safely extracts string value from map with default
-func getString(m map[string]interface{}, key, defaultValue string) string {
-	if value, exists := m[key]; exists {
-		if str, ok := value.(string); ok {
-			return str
-		}
-	}
-	return defaultValue
 }
