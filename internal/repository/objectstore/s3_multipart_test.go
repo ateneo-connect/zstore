@@ -300,6 +300,15 @@ func TestS3MultipartAbortBoundsAndReportsCleanupFailure(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected the original part-upload failure")
 		}
+		if !strings.Contains(err.Error(), "simulated part failure") {
+			t.Errorf("expected the original transfer error to remain present, got: %v", err)
+		}
+		if errors.Is(err, ErrCleanupFailed) {
+			t.Errorf("NoSuchUpload must count as cleaned up - no ErrCleanupFailed marker should be manufactured, got: %v", err)
+		}
+		if errors.Is(err, ErrPermanent) {
+			t.Errorf("a plain internal-error part failure must not be classified permanent, got: %v", err)
+		}
 		cfg.mu.Lock()
 		defer cfg.mu.Unlock()
 		if len(cfg.abortRequests) != 1 {
