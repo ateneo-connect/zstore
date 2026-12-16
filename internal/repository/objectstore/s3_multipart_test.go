@@ -418,6 +418,46 @@ func TestS3MultipartAbortSkipsCompletedAndUnstartedUploads(t *testing.T) {
 	})
 }
 
+// TestS3TransferViewStaysPermanentThroughDeniedAbort covers "Cleanup
+// traversal retains transfer siblings" and "Nested cleanup does not
+// hide a permanent transfer cause" end to end through a real
+// S3ObjectRepository.Upload: a part denied with AccessDenied (making
+// the transfer permanent), whose own multipart abort is also denied,
+// produces PermanentError{MultipartUploadError{Join(cleanup,
+// transfer)}} - TransferErrorView of the classified error, not just
+// the classified error itself, must still carry ErrPermanent once the
+// cleanup branch is excluded.
+func TestS3TransferViewStaysPermanentThroughDeniedAbort(t *testing.T) {
+	cfg := &multipartHandlerConfig{t: t, abortStatus: http.StatusForbidden, abortCode: "AccessDenied"}
+	base := fakeMultipartHandler(cfg)
+	h := func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.Method == http.MethodPut && q.Get("partNumber") == "1" {
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>part denied</Message></Error>`))
+			return
+		}
+		base(w, r)
+	}
+	client, _ := newTestS3Client(t, http.HandlerFunc(h))
+	repo := NewS3ObjectRepository(client, "test-bucket")
+
+	_, err := repo.Upload(context.Background(), "test-key", nonSeekableReader{bytes.NewReader(bigPayload(uploadPartSize*2 + 10))})
+	if err == nil {
+		t.Fatal("expected failure")
+	}
+	if !errors.Is(err, ErrCleanupFailed) {
+		t.Fatalf("expected a cleanup marker from the denied abort, got: %v", err)
+	}
+	if !errors.Is(err, ErrPermanent) {
+		t.Fatalf("expected the classified error itself to carry ErrPermanent, got: %v", err)
+	}
+	view := TransferErrorView(err)
+	if !errors.Is(view, ErrPermanent) {
+		t.Errorf("TransferErrorView lost the permanent marker above the filtered cleanup branch: %v", view)
+	}
+}
+
 // TestS3RangeRequestAndTotalRemainCompatible covers "S3 range header":
 // OpenReader must issue an inclusive byte Range for the requested
 // offset/length and parse the object's total size out of the

@@ -121,6 +121,28 @@ func TestTransferErrorWalkSkipsOnlyCleanupBranches(t *testing.T) {
 		}
 	})
 
+	t.Run("permanent marker directly above a join", func(t *testing.T) {
+		// Unlike "wrapper above the join preserves its own marker"
+		// (where the marker sits on one branch, inside the join, with
+		// a plain wrapper above it), the permanent marker here wraps
+		// the join itself directly - the shape a repository's
+		// returned error actually takes when the SDK wraps
+		// errors.Join(abortErr, transferErr) in its own single-cause
+		// type and classification then marks the whole thing
+		// permanent (see TestS3TransferViewStaysPermanentThroughDeniedAbort).
+		err := MarkPermanent(errors.Join(transferCause, MarkCleanupFailed(cleanupCause)))
+		view := TransferErrorView(err)
+		if !errors.Is(view, ErrPermanent) {
+			t.Errorf("view lost the permanent marker directly above the join: %v", view)
+		}
+		if !errors.Is(view, transferCause) {
+			t.Errorf("view lost the transfer cause: %v", view)
+		}
+		if errors.Is(view, ErrCleanupFailed) {
+			t.Errorf("view retained the cleanup branch: %v", view)
+		}
+	})
+
 	t.Run("permanent wrapper directly around a cleanup-only cause", func(t *testing.T) {
 		// Synthetic: a permanent marker whose entire cause is a cleanup
 		// failure. The permanent marker's own branch still disappears
