@@ -268,6 +268,35 @@ func TestS3TransferMultipartLimitIsPermanent(t *testing.T) {
 			}
 		})
 	}
+
+	// Negative: a transient (non-part-limit) UploadPart failure on a
+	// key that itself contains the SDK's part-limit wording must stay
+	// unmarked. The part-limit rule must match that wording only on
+	// the leaf node that actually carries it, never on some ancestor's
+	// aggregate Error() text - which also contains every request URL
+	// (so the object key) and, once abort also fails, the cleanup
+	// branch's own text (which names the key too).
+	for _, c := range []struct {
+		name        string
+		abortStatus int
+	}{{"abort succeeds", 0}, {"abort denied", http.StatusForbidden}} {
+		t.Run("key contains MaxUploadParts but the failure is transient/"+c.name, func(t *testing.T) {
+			const key = "notes/MaxUploadParts.txt"
+			h := &abortOutcomeS3Handler{abortStatus: c.abortStatus}
+			repo := newAbortOutcomeS3Repo(t, h)
+
+			_, err := repo.Upload(context.Background(), key, strings.NewReader(string(bigPayload(6*1024*1024))))
+			if err == nil {
+				t.Fatal("expected a network failure")
+			}
+			if got := atomic.LoadInt32(&h.aborts); got != 1 {
+				t.Fatalf("AbortMultipartUpload called %d times, want exactly 1", got)
+			}
+			if errors.Is(err, ErrPermanent) {
+				t.Errorf("the key's own text must not add a permanent decision to a transient failure: %v", err)
+			}
+		})
+	}
 }
 
 // TestNetworkFailureStaysRetryableWhenAbortDenied covers the "Retry
