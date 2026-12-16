@@ -185,10 +185,14 @@ func loadAWSConfig() (aws.Config, string, error) {
 // normal credential discovery (Application Default Credentials,
 // etc.) - passing a plain *http.Client via option.WithHTTPClient
 // instead would skip authentication entirely, since the SDK then
-// assumes the given client already handles it.
+// assumes the given client already handles it. option.WithScopes
+// passes the storage scope explicitly: unlike storage.NewClient
+// called directly, transporthttp.NewTransport does not supply it on
+// its own, and a token request with no scope is rejected by Google
+// with "invalid_scope".
 func loadGCSClient() (*storage.Client, error) {
 	ctx := context.Background()
-	rt, err := transporthttp.NewTransport(ctx, objectstore.NewUploadGuardedTransport())
+	rt, err := transporthttp.NewTransport(ctx, objectstore.NewUploadGuardedTransport(), option.WithScopes(storage.ScopeFullControl))
 	if err != nil {
 		return nil, fmt.Errorf("unable to configure GCS transport: %v", err)
 	}
