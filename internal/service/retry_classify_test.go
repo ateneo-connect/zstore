@@ -218,6 +218,11 @@ func TestTransferRetryClassificationPreservesNestedTransferCause(t *testing.T) {
 // cancellation retains its meaning": a transfer stall marker wrapping
 // cancellation and a cleanup-marked failure stays retryable with a
 // live caller, but caller cancellation itself still takes priority.
+// It also covers "Cleanup-only trees and cleanup-local markers"
+// directly: a cleanup-local stall marker must never override an
+// actually-canceled or actually-permanent transfer, so the stall
+// check (like the permanent check) must consult only the cleanup-free
+// transfer view, never the unfiltered error.
 func TestTransferRetryClassificationPreservesStallMarker(t *testing.T) {
 	stallWithCleanup := fmt.Errorf("%w: %w", zerrors.ErrUploadBodyStalled,
 		errors.Join(context.Canceled, objectstore.MarkCleanupFailed(errors.New("abort denied"))))
@@ -230,5 +235,17 @@ func TestTransferRetryClassificationPreservesStallMarker(t *testing.T) {
 	cancel()
 	if isRetryableUploadError(canceledCtx, stallWithCleanup) {
 		t.Error("caller cancellation must take priority over a stall marker")
+	}
+
+	canceledTransfer := fmt.Errorf("transfer: %w", context.Canceled)
+	cleanupStall := objectstore.MarkCleanupFailed(fmt.Errorf("%w: abort stalled", zerrors.ErrUploadBodyStalled))
+	if isRetryableUploadError(context.Background(), errors.Join(canceledTransfer, cleanupStall)) {
+		t.Error("a cleanup-local stall marker must not override an actually-canceled transfer")
+	}
+
+	permanentTransfer := objectstore.MarkPermanent(errors.New("permanent transfer failure"))
+	cleanupPermanent := objectstore.MarkCleanupFailed(objectstore.MarkPermanent(errors.New("simulated AccessDenied on abort")))
+	if isRetryableUploadError(context.Background(), errors.Join(permanentTransfer, cleanupPermanent)) {
+		t.Error("a cleanup-local permanent marker must not override an actually-permanent transfer")
 	}
 }
