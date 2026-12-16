@@ -114,3 +114,40 @@ func TransferErrorView(err error) error {
 	}
 	return err
 }
+
+// AnyTransferNode reports whether any node of err's tree, excluding
+// every *CleanupError subtree (the same pruning rule as
+// TransferErrorView), satisfies match. It walks and tests each node
+// directly - the original wrapper values, never a reconstructed
+// substitute - so a caller can test for its own provider-specific
+// wrapper type (e.g. with a plain type assertion) without that type's
+// identity being lost the way it would be if some sibling of an
+// unrelated wrapper got pruned and the wrapper itself had to be
+// reconstructed generically. match must not call errors.As/errors.Is
+// with a target that could itself match something inside a cleanup
+// branch of a deeper, not-yet-visited node; AnyTransferNode already
+// excludes those branches as it walks, so match only ever needs to
+// test the single node it is given.
+func AnyTransferNode(err error, match func(error) bool) bool {
+	if err == nil {
+		return false
+	}
+	if _, ok := err.(*CleanupError); ok {
+		return false
+	}
+	if match(err) {
+		return true
+	}
+	if j, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, b := range j.Unwrap() {
+			if AnyTransferNode(b, match) {
+				return true
+			}
+		}
+		return false
+	}
+	if w, ok := err.(interface{ Unwrap() error }); ok {
+		return AnyTransferNode(w.Unwrap(), match)
+	}
+	return false
+}

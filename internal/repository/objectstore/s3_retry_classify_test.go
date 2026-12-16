@@ -136,42 +136,75 @@ func TestS3UploadClassificationIgnoresCleanupFailures(t *testing.T) {
 // TestS3TransferMultipartLimitIsPermanent covers "Multipart part limit
 // is permanent": an unknown-length S3 upload that exceeds a small
 // test-only part limit must be classified permanent, using the SDK's
-// actual MaxUploadParts wording rather than an invented typed error.
+// actual MaxUploadParts wording rather than an invented typed error -
+// whether or not the resulting multipart abort itself succeeds. A
+// denied abort still carries ErrCleanupFailed and the UploadID, but
+// must never change the permanent classification: cleanup failing
+// must never turn a part-limit failure retryable (see the "Repository
+// cleanup failure marking" requirement).
 func TestS3TransferMultipartLimitIsPermanent(t *testing.T) {
-	cfg := &multipartHandlerConfig{t: t}
-	client, _ := newTestS3Client(t, fakeMultipartHandler(cfg))
+	for _, c := range []struct {
+		name        string
+		abortStatus int
+		abortCode   string
+	}{
+		{"abort succeeds", 0, ""},
+		{"abort denied", http.StatusForbidden, "AccessDenied"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := &multipartHandlerConfig{t: t, abortStatus: c.abortStatus, abortCode: c.abortCode}
+			client, _ := newTestS3Client(t, fakeMultipartHandler(cfg))
 
-	// A tiny part size with the default 10,000-part limit would need an
-	// enormous payload; instead, drive transfermanager directly with
-	// the same abort adapter the repository uses, but a part limit of
-	// 2 - the third part then exceeds it.
-	adapter := &s3AbortAdapter{Client: client, originalCtx: context.Background(), bucket: "test-bucket", key: "test-key"}
-	tm := transfermanager.New(adapter, func(o *transfermanager.Options) {
-		o.PartSizeBytes = uploadPartSize
-		o.Concurrency = uploadConcurrency
-		o.MultipartUploadThreshold = uploadMultipartThreshold
-		o.MaxUploadParts = 2
-		o.FailTimeout = multipartAbortTimeout
-	})
+			// A tiny part size with the default 10,000-part limit would
+			// need an enormous payload; instead, drive transfermanager
+			// directly with the same abort adapter the repository
+			// uses, but a part limit of 2 - the third part then
+			// exceeds it.
+			adapter := &s3AbortAdapter{Client: client, originalCtx: context.Background(), bucket: "test-bucket", key: "test-key"}
+			tm := transfermanager.New(adapter, func(o *transfermanager.Options) {
+				o.PartSizeBytes = uploadPartSize
+				o.Concurrency = uploadConcurrency
+				o.MultipartUploadThreshold = uploadMultipartThreshold
+				o.MaxUploadParts = 2
+				o.FailTimeout = multipartAbortTimeout
+			})
 
-	// Non-seekable: a known (seekable) size would let transfermanager
-	// auto-raise the part size to fit within MaxUploadParts instead of
-	// ever exceeding it (see design decision 2's size-based upsizing).
-	payload := bigPayload(uploadPartSize*3 + 1024)
-	_, err := tm.UploadObject(context.Background(), &transfermanager.UploadObjectInput{
-		Bucket: aws.String("test-bucket"),
-		Key:    aws.String("test-key"),
-		Body:   nonSeekableReader{bytes.NewReader(payload)},
-	})
-	if err == nil {
-		t.Fatal("expected a MaxUploadParts failure")
-	}
-	classified := classifyS3Error(err)
-	if !errors.Is(classified, ErrPermanent) {
-		t.Errorf("expected ErrPermanent for a MaxUploadParts failure, got: %v", classified)
-	}
-	if !strings.Contains(classified.Error(), "MaxUploadParts") {
-		t.Errorf("expected the SDK's MaxUploadParts wording to remain in the error, got: %v", classified)
+			// Non-seekable: a known (seekable) size would let
+			// transfermanager auto-raise the part size to fit within
+			// MaxUploadParts instead of ever exceeding it (see design
+			// decision 2's size-based upsizing).
+			payload := bigPayload(uploadPartSize*3 + 1024)
+			_, err := tm.UploadObject(context.Background(), &transfermanager.UploadObjectInput{
+				Bucket: aws.String("test-bucket"),
+				Key:    aws.String("test-key"),
+				Body:   nonSeekableReader{bytes.NewReader(payload)},
+			})
+			if err == nil {
+				t.Fatal("expected a MaxUploadParts failure")
+			}
+			classified := classifyS3Error(err)
+			if !errors.Is(classified, ErrPermanent) {
+				t.Errorf("expected ErrPermanent for a MaxUploadParts failure (abort outcome: %s), got: %v", c.name, classified)
+			}
+			if !strings.Contains(classified.Error(), "MaxUploadParts") {
+				t.Errorf("expected the SDK's MaxUploadParts wording to remain in the error, got: %v", classified)
+			}
+			if c.abortStatus != 0 {
+				if !errors.Is(classified, ErrCleanupFailed) {
+					t.Errorf("expected ErrCleanupFailed on a denied abort, got: %v", classified)
+				}
+				var mu transfermanager.MultipartUploadError
+				if !errors.As(classified, &mu) || mu.UploadID() != fakeUploadID {
+					t.Errorf("expected the UploadID to remain discoverable, got: %v", classified)
+				}
+			}
+			cfg.mu.Lock()
+			n := len(cfg.abortRequests)
+			cfg.mu.Unlock()
+			if n != 1 {
+				t.Errorf("AbortMultipartUpload called %d times, want exactly 1", n)
+			}
+		})
 	}
 }
 
