@@ -43,7 +43,7 @@ func (r *GCSObjectRepository) Upload(ctx context.Context, key string, reader io.
 		if isUploadBodyStall(guardedCtx) {
 			return "", fmt.Errorf("%w: %w", zerrors.ErrUploadBodyStalled, err)
 		}
-		return "", err
+		return "", classifyGCSError(err)
 	}
 
 	return fmt.Sprintf("%s/%s", r.bucketName, key), nil
@@ -73,13 +73,13 @@ func (r *GCSObjectRepository) Download(ctx context.Context, key string, dest io.
 
 	reader, err := obj.NewReader(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to create GCS reader: %w", err)
+		return classifyGCSError(fmt.Errorf("failed to create GCS reader: %w", err))
 	}
 	defer reader.Close()
 
 	data, err := io.ReadAll(reader)
 	if err != nil {
-		return fmt.Errorf("failed to read from GCS: %w", err)
+		return classifyGCSError(fmt.Errorf("failed to read from GCS: %w", err))
 	}
 
 	// Write to destination at offset 0
@@ -94,16 +94,18 @@ func (r *GCSObjectRepository) Download(ctx context.Context, key string, dest io.
 
 // OpenReader opens a ranged read of length bytes starting at offset in the
 // GCS object at key. The object's full size comes from the returned
-// reader's Size method, which GCS reports regardless of the requested
-// range, so no separate attribute lookup is needed.
+// reader's Attrs.Size field, which GCS reports regardless of the
+// requested range, so no separate attribute lookup is needed; the
+// deprecated Reader.Size method is not used (see "Reader.Attrs.Size"
+// deprecation notice on Reader.Size).
 func (r *GCSObjectRepository) OpenReader(ctx context.Context, key string, offset, length int64) (io.ReadCloser, int64, error) {
 	bucket := r.client.Bucket(r.bucketName)
 	obj := bucket.Object(key)
 	reader, err := obj.NewRangeReader(ctx, offset, length)
 	if err != nil {
-		return nil, -1, fmt.Errorf("failed to open GCS range reader: %w", err)
+		return nil, -1, classifyGCSError(fmt.Errorf("failed to open GCS range reader: %w", err))
 	}
-	return reader, reader.Size(), nil
+	return reader, reader.Attrs.Size, nil
 }
 
 // Delete deletes an object from GCS
@@ -113,7 +115,7 @@ func (r *GCSObjectRepository) Delete(ctx context.Context, key string) error {
 
 	err := obj.Delete(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to delete from GCS: %w", err)
+		return classifyGCSError(fmt.Errorf("failed to delete from GCS: %w", err))
 	}
 
 	return nil

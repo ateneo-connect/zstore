@@ -1,0 +1,259 @@
+package objectstore
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
+)
+
+func responseError(status int) error {
+	return &smithyhttp.ResponseError{
+		Response: &smithyhttp.Response{Response: &http.Response{StatusCode: status}},
+		Err:      errors.New("http error"),
+	}
+}
+
+// TestS3UploadErrorClassification covers "Permanent S3 API codes" and
+// "S3 status and transport classification": every S3 non-retryable API
+// code, HTTP status precedence, and unknown/network failures, moved
+// from service's TestIsRetryableUploadError and expanded to all eleven
+// codes.
+func TestS3UploadErrorClassification(t *testing.T) {
+	cases := []struct {
+		name      string
+		err       error
+		permanent bool
+	}{
+		{"access denied", &smithy.GenericAPIError{Code: "AccessDenied"}, true},
+		{"all access disabled", &smithy.GenericAPIError{Code: "AllAccessDisabled"}, true},
+		{"invalid access key id", &smithy.GenericAPIError{Code: "InvalidAccessKeyId"}, true},
+		{"signature does not match", &smithy.GenericAPIError{Code: "SignatureDoesNotMatch"}, true},
+		{"no such bucket", &smithy.GenericAPIError{Code: "NoSuchBucket"}, true},
+		{"no such key", &smithy.GenericAPIError{Code: "NoSuchKey"}, true},
+		{"invalid bucket name", &smithy.GenericAPIError{Code: "InvalidBucketName"}, true},
+		{"invalid request", &smithy.GenericAPIError{Code: "InvalidRequest"}, true},
+		{"invalid argument", &smithy.GenericAPIError{Code: "InvalidArgument"}, true},
+		{"malformed xml", &smithy.GenericAPIError{Code: "MalformedXML"}, true},
+		{"entity too large", &smithy.GenericAPIError{Code: "EntityTooLarge"}, true},
+		{"wrapped access denied", fmt.Errorf("shard 2: bucket %q: %w", "b", &smithy.GenericAPIError{Code: "AccessDenied"}), true},
+		{"unknown API code falls through to default", &smithy.GenericAPIError{Code: "SomeUnknownCode"}, false},
+		{"throttled (429)", responseError(http.StatusTooManyRequests), false},
+		{"request timeout (408)", responseError(http.StatusRequestTimeout), false},
+		{"bad request (400)", responseError(http.StatusBadRequest), true},
+		{"forbidden (403)", responseError(http.StatusForbidden), true},
+		{"not found (404)", responseError(http.StatusNotFound), true},
+		{"server error (500)", responseError(http.StatusInternalServerError), false},
+		{"service unavailable (503)", responseError(http.StatusServiceUnavailable), false},
+		{"plain network-ish error", errors.New("connection reset by peer"), false},
+		{"known code takes precedence over status", errors.Join(&smithy.GenericAPIError{Code: "AccessDenied"}, responseError(http.StatusTooManyRequests)), true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := isPermanentS3(c.err); got != c.permanent {
+				t.Errorf("isPermanentS3(%v) = %v, want %v", c.err, got, c.permanent)
+			}
+			classified := classifyS3Error(c.err)
+			if got := errors.Is(classified, ErrPermanent); got != c.permanent {
+				t.Errorf("classifyS3Error(%v): errors.Is(_, ErrPermanent) = %v, want %v", c.err, got, c.permanent)
+			}
+			if !errors.Is(classified, c.err) {
+				t.Errorf("classifyS3Error(%v) lost the original cause: %v", c.err, classified)
+			}
+		})
+	}
+}
+
+// TestS3UploadErrorClassificationPreservesWrappedCauses covers "Wrapped
+// S3 transfer diagnostics": classification through operation/multipart/
+// joined wrappers must retain stall/cancellation causes and SDK error
+// identity.
+func TestS3UploadErrorClassificationPreservesWrappedCauses(t *testing.T) {
+	cause := &smithy.GenericAPIError{Code: "AccessDenied"}
+	wrapped := fmt.Errorf("op: %w", fmt.Errorf("multipart: %w", cause))
+	classified := classifyS3Error(wrapped)
+	if !errors.Is(classified, ErrPermanent) {
+		t.Errorf("expected ErrPermanent through nested wrapping, got: %v", classified)
+	}
+	var target *smithy.GenericAPIError
+	if !errors.As(classified, &target) || target != cause {
+		t.Errorf("expected the original *smithy.GenericAPIError to remain discoverable via errors.As, got: %v", classified)
+	}
+}
+
+// TestS3UploadClassificationIgnoresCleanupFailures covers "Cleanup
+// traversal retains transfer siblings" and the denied/canceled/
+// deadlined cleanup cases: a cleanup branch, in either join order, must
+// never affect transfer classification, including when the transfer
+// itself is permanent.
+func TestS3UploadClassificationIgnoresCleanupFailures(t *testing.T) {
+	transientTransfer := errors.New("transient network failure")
+	permanentTransfer := &smithy.GenericAPIError{Code: "AccessDenied"}
+
+	for _, cleanupCause := range []error{
+		errors.New("AccessDenied"),
+		context.Canceled,
+		context.DeadlineExceeded,
+	} {
+		for _, transfer := range []error{transientTransfer, permanentTransfer} {
+			wantPermanent := transfer == error(permanentTransfer)
+			for _, order := range []string{"transfer-first", "cleanup-first"} {
+				t.Run(fmt.Sprintf("%v/%s/%s", transfer, cleanupCause, order), func(t *testing.T) {
+					var joined error
+					if order == "transfer-first" {
+						joined = errors.Join(transfer, MarkCleanupFailed(cleanupCause))
+					} else {
+						joined = errors.Join(MarkCleanupFailed(cleanupCause), transfer)
+					}
+					classified := classifyS3Error(joined)
+					if got := errors.Is(classified, ErrPermanent); got != wantPermanent {
+						t.Errorf("errors.Is(_, ErrPermanent) = %v, want %v", got, wantPermanent)
+					}
+					if !errors.Is(classified, ErrCleanupFailed) {
+						t.Errorf("expected the cleanup branch to remain discoverable: %v", classified)
+					}
+					if !errors.Is(classified, transfer) {
+						t.Errorf("expected the transfer cause to remain discoverable: %v", classified)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestS3TransferMultipartLimitIsPermanent covers "Multipart part limit
+// is permanent": an unknown-length S3 upload that exceeds a small
+// test-only part limit must be classified permanent, using the SDK's
+// actual MaxUploadParts wording rather than an invented typed error.
+func TestS3TransferMultipartLimitIsPermanent(t *testing.T) {
+	cfg := &multipartHandlerConfig{t: t}
+	client, _ := newTestS3Client(t, fakeMultipartHandler(cfg))
+
+	// A tiny part size with the default 10,000-part limit would need an
+	// enormous payload; instead, drive transfermanager directly with
+	// the same abort adapter the repository uses, but a part limit of
+	// 2 - the third part then exceeds it.
+	adapter := &s3AbortAdapter{Client: client, originalCtx: context.Background(), bucket: "test-bucket", key: "test-key"}
+	tm := transfermanager.New(adapter, func(o *transfermanager.Options) {
+		o.PartSizeBytes = uploadPartSize
+		o.Concurrency = uploadConcurrency
+		o.MultipartUploadThreshold = uploadMultipartThreshold
+		o.MaxUploadParts = 2
+		o.FailTimeout = multipartAbortTimeout
+	})
+
+	// Non-seekable: a known (seekable) size would let transfermanager
+	// auto-raise the part size to fit within MaxUploadParts instead of
+	// ever exceeding it (see design decision 2's size-based upsizing).
+	payload := bigPayload(uploadPartSize*3 + 1024)
+	_, err := tm.UploadObject(context.Background(), &transfermanager.UploadObjectInput{
+		Bucket: aws.String("test-bucket"),
+		Key:    aws.String("test-key"),
+		Body:   nonSeekableReader{bytes.NewReader(payload)},
+	})
+	if err == nil {
+		t.Fatal("expected a MaxUploadParts failure")
+	}
+	classified := classifyS3Error(err)
+	if !errors.Is(classified, ErrPermanent) {
+		t.Errorf("expected ErrPermanent for a MaxUploadParts failure, got: %v", classified)
+	}
+	if !strings.Contains(classified.Error(), "MaxUploadParts") {
+		t.Errorf("expected the SDK's MaxUploadParts wording to remain in the error, got: %v", classified)
+	}
+}
+
+// TestNetworkFailureStaysRetryableWhenAbortDenied covers the "Retry
+// classification" scenario end to end through a real
+// S3ObjectRepository.Upload: a transient network failure during
+// UploadPart must stay retryable whatever happens to the best-effort
+// cleanup abort afterward, including an AccessDenied abort failure
+// that S3ObjectRepository.Upload joins into the returned error. Retry
+// classification (via TransferErrorView) must depend only on the
+// transfer error.
+func TestNetworkFailureStaysRetryableWhenAbortDenied(t *testing.T) {
+	for _, c := range []struct {
+		name        string
+		abortStatus int
+	}{{"abort succeeds", 0}, {"abort denied", http.StatusForbidden}} {
+		t.Run(c.name, func(t *testing.T) {
+			h := &abortOutcomeS3Handler{abortStatus: c.abortStatus}
+			repo := newAbortOutcomeS3Repo(t, h)
+			payload := bigPayload(6 * 1024 * 1024) // > 5 MiB part: multipart
+
+			_, err := repo.Upload(context.Background(), "k", strings.NewReader(string(payload)))
+			if err == nil {
+				t.Fatal("expected a network failure")
+			}
+			if got := atomic.LoadInt32(&h.aborts); got != 1 {
+				t.Fatalf("AbortMultipartUpload called %d times, want exactly 1", got)
+			}
+			if errors.Is(err, ErrPermanent) {
+				t.Errorf("a network failure must never be marked permanent, got: %v", err)
+			}
+			if c.abortStatus != 0 && !errors.Is(err, ErrCleanupFailed) {
+				t.Errorf("a denied abort must be marked ErrCleanupFailed, got: %v", err)
+			}
+		})
+	}
+}
+
+// abortOutcomeS3Handler serves CreateMultipartUpload, kills the
+// connection on every UploadPart (a network error: no HTTP response at
+// all), and answers AbortMultipartUpload with abortStatus (0 means 204
+// No Content; anything else is served as an S3 error, e.g. AccessDenied
+// when a caller lacks s3:AbortMultipartUpload).
+type abortOutcomeS3Handler struct {
+	aborts      int32
+	abortStatus int
+}
+
+func (h *abortOutcomeS3Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	switch {
+	case r.Method == http.MethodPost && q.Has("uploads"):
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>b</Bucket><Key>k</Key><UploadId>up-1</UploadId></InitiateMultipartUploadResult>`)
+	case r.Method == http.MethodPut && q.Get("partNumber") != "":
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			conn.Close() // connection reset: a network error, not an S3 API error
+		}
+	case r.Method == http.MethodDelete && q.Get("uploadId") != "":
+		atomic.AddInt32(&h.aborts, 1)
+		if h.abortStatus == 0 {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.WriteHeader(h.abortStatus)
+		fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>no s3:AbortMultipartUpload</Message></Error>`)
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func newAbortOutcomeS3Repo(t *testing.T, h http.Handler) *S3ObjectRepository {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	client := s3.NewFromConfig(aws.Config{
+		Region:      "us-east-1",
+		Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""),
+		Retryer:     func() aws.Retryer { return aws.NopRetryer{} },
+		HTTPClient:  &http.Client{Transport: NewUploadGuardedTransport()},
+	}, func(o *s3.Options) { o.BaseEndpoint = aws.String(srv.URL); o.UsePathStyle = true })
+	repo := NewS3ObjectRepository(client, "bucket-a")
+	return &repo
+}

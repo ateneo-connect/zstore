@@ -10,7 +10,8 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
+	tmtypes "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	log "github.com/sirupsen/logrus"
@@ -23,13 +24,30 @@ import (
 // so tests can shorten it instead of waiting out the real 60 seconds.
 var multipartAbortTimeout = 60 * time.Second
 
-// uploadPartSize and uploadConcurrency tune every S3 repository's
-// multipart uploader. Fixed, not a flag: cmd used to set these once via
-// SetUploadTuning right after construction, but nothing in this
-// codebase ever configured a different value.
+// uploadPartSize, uploadConcurrency, uploadMultipartThreshold and
+// uploadMaxParts tune every S3 repository's transfer-manager uploader.
+// Fixed, not a flag: cmd used to set these once via SetUploadTuning
+// right after construction, but nothing in this codebase ever
+// configured a different value. uploadMultipartThreshold matches
+// uploadPartSize exactly, so a seekable body of exactly that many
+// bytes takes the multipart path rather than a single PutObject - see
+// the "Upload threshold boundary" scenario.
 const (
-	uploadPartSize    = 5 * 1024 * 1024
-	uploadConcurrency = 3
+	uploadPartSize           = 5 * 1024 * 1024
+	uploadConcurrency        = 3
+	uploadMultipartThreshold = 5 * 1024 * 1024
+	uploadMaxParts           = 10000
+)
+
+// downloadPartSize, downloadConcurrency and downloadBodyMaxRetries tune
+// every S3 repository's raw WriterAt download: ranges mode, 5 MiB
+// ranges, up to five concurrent range requests, and four total attempts
+// per failing response body (the initial attempt plus three retries),
+// matching this repository's previous download budget.
+const (
+	downloadPartSize       = 5 * 1024 * 1024
+	downloadConcurrency    = 5
+	downloadBodyMaxRetries = 4
 )
 
 // S3ObjectRepository manages S3 interactions for objects.
@@ -48,100 +66,137 @@ func (r *S3ObjectRepository) GetStorageType() string {
 	return "s3"
 }
 
-// Upload uploads an object file to S3. LeavePartsOnError disables the
-// manager's own canceled-context abort (which would otherwise race a
-// transfer cancellation and sometimes lose), in favor of the explicit,
-// independently-deadlined abort in abortFailedMultipart below.
+// Upload uploads an object to S3 using transfermanager's UploadObject,
+// built on a per-call abort adapter (see s3AbortAdapter) so a failed
+// multipart upload's cleanup keeps its own independent deadline and
+// cause reporting instead of racing transfer cancellation. The returned
+// error is classified at this boundary (see classifyS3Error): a
+// non-retryable API code, HTTP status, or part-limit failure is marked
+// ErrPermanent, and a cleanup failure is marked ErrCleanupFailed,
+// without affecting the transfer classification.
+//
+// Every part is buffered, including for a seekable reader: transfermanager
+// does not reuse the old manager's unbuffered io.NewSectionReader path for
+// ReaderAt+Seeker bodies, so a quiet whole-file *os.File upload now costs
+// roughly (uploadConcurrency+1)*uploadPartSize of pooled memory per shard,
+// not zero. A seekable body of exactly uploadMultipartThreshold bytes takes
+// the multipart path (one create/complete pair plus one part), the same as
+// any larger body - only a body strictly under the threshold uses a single
+// PutObject. An unknown-length (non-seekable) reader still fails once it
+// would need more than uploadMaxParts parts, i.e. above
+// uploadMaxParts*uploadPartSize bytes (~48.8 GiB at these settings); this
+// migration does not change that ceiling (zstore issue #24).
 func (r *S3ObjectRepository) Upload(ctx context.Context, key string, reader io.Reader) (string, error) {
-	uploader := manager.NewUploader(r.client, func(u *manager.Uploader) {
-		u.PartSize = uploadPartSize
-		u.Concurrency = uploadConcurrency
-		u.LeavePartsOnError = true
-	})
-
-	input := &s3.PutObjectInput{
-		Bucket: aws.String(r.bucketName),
-		Key:    aws.String(key),
-		Body:   reader,
-	}
-
-	// guardedCtx carries the watchdog value uploadWatchdogTransport
-	// looks for on every request this call issues (see
-	// newUploadWatchdogContext); canceling it stops the manager's
-	// retries for this call without touching the caller's own ctx.
 	guardedCtx, cancel := newUploadWatchdogContext(ctx)
 	defer cancel(nil)
 
-	_, err := uploader.Upload(guardedCtx, input)
+	adapter := &s3AbortAdapter{Client: r.client, originalCtx: ctx, bucket: r.bucketName, key: key}
+	tm := transfermanager.New(adapter, func(o *transfermanager.Options) {
+		o.PartSizeBytes = uploadPartSize
+		o.Concurrency = uploadConcurrency
+		o.MultipartUploadThreshold = uploadMultipartThreshold
+		o.MaxUploadParts = uploadMaxParts
+		o.FailTimeout = multipartAbortTimeout
+		o.RequestChecksumCalculation = r.client.Options().RequestChecksumCalculation
+	})
+
+	_, err := tm.UploadObject(guardedCtx, &transfermanager.UploadObjectInput{
+		Bucket: aws.String(r.bucketName),
+		Key:    aws.String(key),
+		Body:   reader,
+	})
 	if err != nil {
-		if abortErr := r.abortFailedMultipart(ctx, key, err); abortErr != nil {
-			// Wrapped with ErrMultipartAbortFailed so retry
-			// classification can find and skip this branch: whether the
-			// abort succeeded must never change whether the transfer
-			// error above is retried.
-			err = errors.Join(err, fmt.Errorf("%w: %w", zerrors.ErrMultipartAbortFailed, abortErr))
-		}
 		if isUploadBodyStall(guardedCtx) {
-			return "", fmt.Errorf("%w: %w", zerrors.ErrUploadBodyStalled, err)
+			err = fmt.Errorf("%w: %w", zerrors.ErrUploadBodyStalled, err)
 		}
-		return "", err
+		return "", classifyS3Error(err)
 	}
 	return r.bucketName + "/" + key, nil
 }
 
-// abortFailedMultipart attempts to clean up a failed multipart upload
-// identified in uploadErr, using a context detached from ctx's
-// cancellation (context.WithoutCancel) with its own 60-second
-// deadline, so neither caller cancellation nor a sibling shard's
-// failure can prevent the abort - by the time the manager has
-// returned uploadErr, it has already joined every part-upload worker,
-// so no part upload can still be in flight to race this. uploadErr
-// carries a known upload ID only for a multipart transfer that
-// actually got as far as CreateMultipartUpload: a single-PutObject
-// upload, or a multipart one that failed before that point, has
-// nothing to abort, and this does nothing for either, returning nil.
-// NoSuchUpload also counts as already cleaned up and returns nil; any
-// other abort failure is both logged (naming the bucket, key, and
-// upload ID) and returned, so the caller can join it with the
-// original transfer error (errors.Is-matchable) instead of only
-// logging a failure the caller never sees.
-func (r *S3ObjectRepository) abortFailedMultipart(ctx context.Context, key string, uploadErr error) error {
-	var multiErr manager.MultiUploadFailure
-	if !errors.As(uploadErr, &multiErr) {
-		return nil
-	}
-	uploadID := multiErr.UploadID()
+// s3AbortAdapter forwards every S3APIClient call transfermanager's
+// uploader issues to the real client unchanged, except
+// AbortMultipartUpload: on a failed or canceled multipart transfer,
+// transfermanager calls AbortMultipartUpload itself once, after every
+// part worker has returned (see decision 3 in the change's design).
+// This adapter is the one place that cleanup is adapted to this
+// repository's independent-deadline, NoSuchUpload-normalizing contract:
+//   - originalCtx, captured before the transfer's own guardedCtx wraps
+//     it, is the context cleanup actually uses - detached from the
+//     transfer's cancellation via context.WithoutCancel and bounded by
+//     its own multipartAbortTimeout deadline, so neither caller
+//     cancellation nor a sibling shard's failure can prevent the abort,
+//     and a stalled backend cannot hold cleanup open indefinitely.
+//   - A successful abort, or NoSuchUpload, is reported as success: no
+//     cleanup-failure marker is manufactured for either case.
+//   - Any other abort failure is logged (naming the bucket, key, and
+//     upload ID) and returned wrapped in CleanupError, so
+//     transfermanager's own errors.Join(abortErr, transferErr) - which
+//     it performs unconditionally - carries a marker retry
+//     classification can find and skip, without ever affecting the
+//     transfer error it is joined with.
+//
+// There is exactly one abort operation per failed multipart transfer:
+// this adapter never calls AbortMultipartUpload itself, and nothing
+// else in this repository calls it a second time after
+// transfermanager's own call returns.
+type s3AbortAdapter struct {
+	*s3.Client
+	originalCtx context.Context
+	bucket, key string
+}
 
-	abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), multipartAbortTimeout)
+func (a *s3AbortAdapter) AbortMultipartUpload(_ context.Context, in *s3.AbortMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error) {
+	abortCtx, cancel := context.WithTimeout(context.WithoutCancel(a.originalCtx), multipartAbortTimeout)
 	defer cancel()
 
-	_, err := r.client.AbortMultipartUpload(abortCtx, &s3.AbortMultipartUploadInput{
+	out, err := a.Client.AbortMultipartUpload(abortCtx, in, optFns...)
+	if err == nil {
+		return out, nil
+	}
+	var noSuchUpload *types.NoSuchUpload
+	if errors.As(err, &noSuchUpload) {
+		return out, nil
+	}
+	uploadID := aws.ToString(in.UploadId)
+	log.Warnf("failed to abort multipart upload %s for %s/%s: %v", uploadID, a.bucket, a.key, err)
+	return out, MarkCleanupFailed(fmt.Errorf("abort multipart upload %s for %s/%s: %w", uploadID, a.bucket, a.key, err))
+}
+
+// Download downloads an object from S3 using transfermanager's
+// DownloadObject in ranges mode: 5 MiB ranges, concurrency 5, and four
+// total attempts per failing response body, matching this repository's
+// previous raw-download budget. dest is never closed here - transfer
+// manager's async writer only ever writes to it, through a bounded
+// worker pool, and every write queued before a failure or cancellation
+// is joined before this returns, so no write reaches dest after this
+// method does.
+//
+// transfermanager's errReadingBody wraps a body-read failure without an
+// Unwrap, which can hide the caller's own cancellation cause: if ctx was
+// canceled and that cause is not already part of the returned error,
+// it is joined in so the caller's cancellation remains
+// errors.Is-matchable.
+func (r *S3ObjectRepository) Download(ctx context.Context, key string, dest io.WriterAt) error {
+	tm := transfermanager.New(r.client, func(o *transfermanager.Options) {
+		o.GetObjectType = tmtypes.GetObjectRanges
+		o.PartSizeBytes = downloadPartSize
+		o.Concurrency = downloadConcurrency
+		o.PartBodyMaxRetries = downloadBodyMaxRetries
+	})
+
+	_, err := tm.DownloadObject(ctx, &transfermanager.DownloadObjectInput{
 		Bucket:   aws.String(r.bucketName),
 		Key:      aws.String(key),
-		UploadId: aws.String(uploadID),
+		WriterAt: dest,
 	})
 	if err == nil {
 		return nil
 	}
-	var noSuchUpload *types.NoSuchUpload
-	if errors.As(err, &noSuchUpload) {
-		return nil
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+		err = errors.Join(err, ctxErr)
 	}
-	log.Warnf("failed to abort multipart upload %s for %s/%s: %v", uploadID, r.bucketName, key, err)
-	return fmt.Errorf("abort multipart upload %s for %s/%s: %w", uploadID, r.bucketName, key, err)
-}
-
-// Download downloads an object file from S3
-// TODO: Handle large files that exceed available memory. Current implementation
-// pre-allocates entire file size in memory which will fail for very large objects.
-// Consider: size limit check, temp file fallback, or hybrid approach (small files in memory, large files to temp file)
-func (r *S3ObjectRepository) Download(ctx context.Context, key string, dest io.WriterAt) error {
-	downloader := manager.NewDownloader(r.client)
-	_, err := downloader.Download(ctx, dest, &s3.GetObjectInput{
-		Bucket: aws.String(r.bucketName),
-		Key:    aws.String(key),
-	})
-	return err
+	return classifyS3Error(err)
 }
 
 // OpenReader opens a ranged read of length bytes starting at offset in the
@@ -156,7 +211,7 @@ func (r *S3ObjectRepository) OpenReader(ctx context.Context, key string, offset,
 		Range:  aws.String(rangeHeader),
 	})
 	if err != nil {
-		return nil, -1, err
+		return nil, -1, classifyS3Error(err)
 	}
 	return out.Body, contentRangeTotal(out.ContentRange), nil
 }
@@ -185,7 +240,7 @@ func (r *S3ObjectRepository) Delete(ctx context.Context, key string) error {
 		Bucket: aws.String(r.bucketName),
 		Key:    aws.String(key),
 	})
-	return err
+	return classifyS3Error(err)
 }
 
 // DeletePrefix removes all objects with the given prefix from S3. prefix
@@ -204,7 +259,7 @@ func (r *S3ObjectRepository) DeletePrefix(ctx context.Context, prefix string) er
 	for {
 		result, err := r.client.ListObjectsV2(ctx, listInput)
 		if err != nil {
-			return err
+			return classifyS3Error(err)
 		}
 
 		// Delete objects using existing Delete function

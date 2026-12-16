@@ -6,26 +6,23 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/aws/smithy-go"
-	smithyhttp "github.com/aws/smithy-go/transport/http"
 	zerrors "github.com/zzenonn/zstore/internal/errors"
 	"github.com/zzenonn/zstore/internal/placement"
+	"github.com/zzenonn/zstore/internal/repository/objectstore"
 	"github.com/zzenonn/zstore/internal/repository/objectstore/memstore"
-	"google.golang.org/api/googleapi"
 )
 
-func responseError(status int) error {
-	return &smithyhttp.ResponseError{
-		Response: &smithyhttp.Response{Response: &http.Response{StatusCode: status}},
-		Err:      errors.New("http error"),
-	}
-}
-
+// TestIsRetryableUploadError covers "Permanent versus transient errors"
+// and the stall/cancellation cases using only neutral markers and
+// standard-library wrappers: provider rows (S3 API codes/HTTP status,
+// GCS status) moved to TestS3UploadErrorClassification and
+// TestGCSUploadErrorClassification in internal/repository/objectstore,
+// where the repository that actually produces those shapes now
+// classifies them.
 func TestIsRetryableUploadError(t *testing.T) {
 	cases := []struct {
 		name string
@@ -36,26 +33,11 @@ func TestIsRetryableUploadError(t *testing.T) {
 		{"caller cancellation", context.Canceled, false},
 		{"deadline exceeded (not the caller's)", context.DeadlineExceeded, true},
 		{"wrapped cancellation", fmt.Errorf("shard 0: %w", context.Canceled), false},
-		{"access denied", &smithy.GenericAPIError{Code: "AccessDenied"}, false},
-		{"no such bucket", &smithy.GenericAPIError{Code: "NoSuchBucket"}, false},
-		{"invalid request", &smithy.GenericAPIError{Code: "InvalidRequest"}, false},
-		{"wrapped access denied", fmt.Errorf("shard 2: bucket %q: %w", "b", &smithy.GenericAPIError{Code: "AccessDenied"}), false},
-		{"too many parts", errors.New("exceeded total allowed S3 limit MaxUploadParts (10000). Adjust PartSize to fit in this limit"), false},
-		{"throttled (429)", responseError(http.StatusTooManyRequests), true},
-		{"request timeout (408)", responseError(http.StatusRequestTimeout), true},
-		{"bad request (400)", responseError(http.StatusBadRequest), false},
-		{"forbidden (403)", responseError(http.StatusForbidden), false},
-		{"server error (500)", responseError(http.StatusInternalServerError), true},
-		{"service unavailable (503)", responseError(http.StatusServiceUnavailable), true},
-		{"gcs forbidden", &googleapi.Error{Code: 403}, false},
-		{"gcs not found", &googleapi.Error{Code: 404}, false},
-		{"gcs server error", &googleapi.Error{Code: 500}, true},
+		{"neutral permanent marker", objectstore.MarkPermanent(errors.New("simulated access denied")), false},
+		{"wrapped neutral permanent marker", fmt.Errorf("shard 2: bucket %q: %w", "b", objectstore.MarkPermanent(errors.New("simulated access denied"))), false},
 		{"plain network-ish error", errors.New("connection reset by peer"), true},
 		{"stall error", fmt.Errorf("shard 3: write stalled for 1m0s"), true},
-		{"upload body stall wrapping the SDK's own cancellation", fmt.Errorf("%w: %w", zerrors.ErrUploadBodyStalled,
-			&smithy.OperationError{ServiceID: "S3", OperationName: "PutObject", Err: &smithy.CanceledError{Err: context.Canceled}}), true},
-		{"smithy OperationError wrapping a 403", &smithy.OperationError{ServiceID: "S3", OperationName: "PutObject", Err: responseError(http.StatusForbidden)}, false},
-		{"smithy OperationError wrapping a 500", &smithy.OperationError{ServiceID: "S3", OperationName: "PutObject", Err: responseError(http.StatusInternalServerError)}, true},
+		{"upload body stall wrapping cancellation", fmt.Errorf("%w: %w", zerrors.ErrUploadBodyStalled, context.Canceled), true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -102,7 +84,7 @@ func TestGoldfish_DialTimeoutIsRetryable(t *testing.T) {
 
 // stallingRepo always returns the exact error shape a repository's
 // Upload returns on a watchdog expiry: ErrUploadBodyStalled wrapping
-// the SDK's own cancellation error, which also matches
+// the transfer's own cancellation cause, which also matches
 // context.Canceled - see TestIsRetryableUploadError's "upload body
 // stall" case.
 type stallingRepo struct {
@@ -113,8 +95,7 @@ type stallingRepo struct {
 func (r *stallingRepo) Upload(ctx context.Context, key string, rd io.Reader) (string, error) {
 	atomic.AddInt32(&r.calls, 1)
 	io.Copy(io.Discard, rd)
-	sdkErr := &smithy.OperationError{ServiceID: "S3", OperationName: "PutObject", Err: &smithy.CanceledError{Err: context.Canceled}}
-	return "", fmt.Errorf("%w: %w", zerrors.ErrUploadBodyStalled, sdkErr)
+	return "", fmt.Errorf("%w: %w", zerrors.ErrUploadBodyStalled, context.Canceled)
 }
 
 // TestUploadStallWithLiveCallerIsRetried covers "Stall with a live
@@ -144,5 +125,85 @@ func TestUploadStallWithLiveCallerIsRetried(t *testing.T) {
 	// instead of ending the upload on its first failure.
 	if calls := atomic.LoadInt32(&repo.calls); calls <= 2 {
 		t.Errorf("repository Upload called %d times, want more than 2: only one attempt ran; a live-caller stall must be retried (uploadRetryLimit=%d)", calls, uploadRetryLimit)
+	}
+}
+
+// TestTransferRetryClassificationUsesOnlyNeutralMarkers covers
+// "Permanent versus transient errors" end to end through the neutral
+// classifier: a repository-marked permanent failure stops retries, and
+// an unmarked failure (even one that looks like a provider error by
+// coincidence of text) stays retryable.
+func TestTransferRetryClassificationUsesOnlyNeutralMarkers(t *testing.T) {
+	live := context.Background()
+	if isRetryableUploadError(live, objectstore.MarkPermanent(errors.New("boom"))) {
+		t.Error("a repository-marked permanent error must not be retryable")
+	}
+	if !isRetryableUploadError(live, errors.New("AccessDenied: looks like an S3 error but carries no marker")) {
+		t.Error("an error with no neutral marker must stay retryable regardless of its text")
+	}
+}
+
+// TestTransferRetryClassificationCleanupOnlyDefaultsToRetry covers
+// "Cleanup-only trees and cleanup-local markers": when every branch of
+// an error is cleanup-marked, its empty transfer view must default to
+// retryable with a live caller.
+func TestTransferRetryClassificationCleanupOnlyDefaultsToRetry(t *testing.T) {
+	err := objectstore.MarkCleanupFailed(errors.New("abort denied"))
+	if !isRetryableUploadError(context.Background(), err) {
+		t.Errorf("a cleanup-only error must default to retryable, got non-retryable for %v", err)
+	}
+}
+
+// TestTransferRetryClassificationIgnoresCleanupCancellation covers
+// "Cleanup cancellation cannot cancel the transfer classification": a
+// transient transfer error joined with a cleanup-marked cancellation or
+// deadline error must still classify as retryable with a live caller.
+func TestTransferRetryClassificationIgnoresCleanupCancellation(t *testing.T) {
+	transferCause := errors.New("transient network failure")
+	for _, cleanupCause := range []error{context.Canceled, context.DeadlineExceeded} {
+		err := errors.Join(transferCause, objectstore.MarkCleanupFailed(cleanupCause))
+		if !isRetryableUploadError(context.Background(), err) {
+			t.Errorf("cleanup-local %v must not stop retries for a transient transfer error, got non-retryable for %v", cleanupCause, err)
+		}
+	}
+}
+
+// TestTransferRetryClassificationPreservesNestedTransferCause covers
+// "Nested cleanup does not hide a permanent transfer cause": a
+// permanent-marked transfer error nested alongside a cleanup-marked
+// transient error, under both single-cause and joined wrappers, and in
+// both branch orders, must still stop retries.
+func TestTransferRetryClassificationPreservesNestedTransferCause(t *testing.T) {
+	permanentTransfer := objectstore.MarkPermanent(errors.New("permanent transfer failure"))
+	cleanupTransient := objectstore.MarkCleanupFailed(errors.New("cleanup is merely transient"))
+
+	cases := []error{
+		errors.Join(permanentTransfer, cleanupTransient),
+		errors.Join(cleanupTransient, permanentTransfer),
+		fmt.Errorf("shard 0: %w", errors.Join(permanentTransfer, cleanupTransient)),
+	}
+	for i, err := range cases {
+		if isRetryableUploadError(context.Background(), err) {
+			t.Errorf("case %d: a nested permanent transfer cause must stop retries, got retryable for %v", i, err)
+		}
+	}
+}
+
+// TestTransferRetryClassificationPreservesStallMarker covers "Watchdog
+// cancellation retains its meaning": a transfer stall marker wrapping
+// cancellation and a cleanup-marked failure stays retryable with a
+// live caller, but caller cancellation itself still takes priority.
+func TestTransferRetryClassificationPreservesStallMarker(t *testing.T) {
+	stallWithCleanup := fmt.Errorf("%w: %w", zerrors.ErrUploadBodyStalled,
+		errors.Join(context.Canceled, objectstore.MarkCleanupFailed(errors.New("abort denied"))))
+
+	if !isRetryableUploadError(context.Background(), stallWithCleanup) {
+		t.Errorf("a stall marker must stay retryable with a live caller, got non-retryable for %v", stallWithCleanup)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if isRetryableUploadError(canceledCtx, stallWithCleanup) {
+		t.Error("caller cancellation must take priority over a stall marker")
 	}
 }
