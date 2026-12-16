@@ -535,6 +535,14 @@ func TestS3RangeUnknownTotalRemainsUnknown(t *testing.T) {
 	}
 }
 
+// concurrencyGateGraceWindow is how long enter holds every call after
+// the target count is reached, before releasing any of them: an extra
+// worker beyond target - the exact condition these tests exist to
+// catch - needs time to also call enter and bump peak before release,
+// or it is only sometimes observed (closing the barrier the instant
+// the target-th call arrives races an extra worker's own arrival).
+const concurrencyGateGraceWindow = 200 * time.Millisecond
+
 // concurrencyGate lets a test server observe the true peak number of
 // simultaneously in-flight calls, rather than relying on chance
 // request timing: every call blocks in enter until at least target
@@ -542,13 +550,16 @@ func TestS3RangeUnknownTotalRemainsUnknown(t *testing.T) {
 // is caught deterministically (peak never reaches target) and a pool
 // exactly target wide is also caught deterministically (peak reaches
 // target but, if the pool is actually that size, never exceeds it).
-// Once the barrier opens, every call - including ones that arrive
-// afterward - returns from enter immediately.
+// Once target is reached, the barrier still holds every call for
+// concurrencyGateGraceWindow before opening, so a worker beyond
+// target reliably has time to arrive and be counted too. Once the
+// barrier opens, every call - including ones that arrive afterward -
+// returns from enter immediately.
 type concurrencyGate struct {
 	mu            sync.Mutex
 	current, peak int
 	target        int
-	opened        bool
+	openOnce      sync.Once
 	ch            chan struct{}
 }
 
@@ -562,19 +573,22 @@ func (g *concurrencyGate) enter() {
 	if g.current > g.peak {
 		g.peak = g.current
 	}
-	open := g.current >= g.target && !g.opened
-	if open {
-		g.opened = true
-	}
+	reached := g.current >= g.target
 	g.mu.Unlock()
-	if open {
-		close(g.ch)
+
+	if reached {
+		g.openOnce.Do(func() {
+			go func() {
+				time.Sleep(concurrencyGateGraceWindow)
+				close(g.ch)
+			}()
+		})
 	}
 	// A worker pool narrower than target would otherwise block every
-	// call forever (nothing else would ever arrive to open the
-	// barrier): bound the wait so a too-narrow pool fails the test's
-	// peak assertion promptly instead of hanging until the suite's own
-	// timeout.
+	// call forever (nothing else would ever arrive to reach target and
+	// start the grace window): bound the wait so a too-narrow pool
+	// fails the test's peak assertion promptly instead of hanging
+	// until the suite's own timeout.
 	select {
 	case <-g.ch:
 	case <-time.After(5 * time.Second):

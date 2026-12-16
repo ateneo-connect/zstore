@@ -18,21 +18,32 @@ import (
 	"github.com/zzenonn/zstore/internal/service"
 )
 
+// rawConcurrencyGateGraceWindow is how long enter holds every call
+// after the target count is reached, before releasing any of them: an
+// extra worker beyond target needs time to also call enter and bump
+// peak before release, or it is only sometimes observed (closing the
+// barrier the instant the target-th call arrives races an extra
+// worker's own arrival).
+const rawConcurrencyGateGraceWindow = 200 * time.Millisecond
+
 // rawConcurrencyGate lets a test server observe the true peak number
 // of simultaneously in-flight calls, rather than relying on chance
 // request timing: every call blocks in enter until at least target
 // calls are in flight together, so a worker pool narrower than target
 // is caught deterministically (peak never reaches target) and a pool
 // exactly target wide is also caught deterministically (peak reaches
-// target but, if the pool really is that size, never exceeds it). A
-// pool narrower than target would otherwise block every call forever;
-// the timeout bounds that instead of hanging until the suite's own
+// target but, if the pool really is that size, never exceeds it). Once
+// target is reached, the barrier still holds every call for
+// rawConcurrencyGateGraceWindow before opening, so a worker beyond
+// target reliably has time to arrive and be counted too. A pool
+// narrower than target would otherwise block every call forever; the
+// timeout bounds that instead of hanging until the suite's own
 // timeout.
 type rawConcurrencyGate struct {
 	mu            sync.Mutex
 	current, peak int
 	target        int
-	opened        bool
+	openOnce      sync.Once
 	ch            chan struct{}
 }
 
@@ -46,13 +57,16 @@ func (g *rawConcurrencyGate) enter() {
 	if g.current > g.peak {
 		g.peak = g.current
 	}
-	open := g.current >= g.target && !g.opened
-	if open {
-		g.opened = true
-	}
+	reached := g.current >= g.target
 	g.mu.Unlock()
-	if open {
-		close(g.ch)
+
+	if reached {
+		g.openOnce.Do(func() {
+			go func() {
+				time.Sleep(rawConcurrencyGateGraceWindow)
+				close(g.ch)
+			}()
+		})
 	}
 	select {
 	case <-g.ch:
