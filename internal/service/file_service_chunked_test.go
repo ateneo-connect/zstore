@@ -21,6 +21,7 @@ type memRepo struct {
 	bucketName  string
 	storageType string
 	objects     map[string][]byte
+	downloads   int // number of Download calls since the last reset
 }
 
 func newMemRepo(bucketName, storageType string) *memRepo {
@@ -44,6 +45,7 @@ func (r *memRepo) Upload(_ context.Context, key string, reader io.Reader, _ bool
 
 func (r *memRepo) Download(_ context.Context, key string, dest io.WriterAt, _ bool) error {
 	r.mu.Lock()
+	r.downloads++
 	data := cloneBytes(r.objects[key])
 	r.mu.Unlock()
 	if data == nil {
@@ -69,6 +71,18 @@ func (r *memRepo) DeletePrefix(_ context.Context, prefix string) error {
 		}
 	}
 	return nil
+}
+
+func (r *memRepo) resetDownloads() {
+	r.mu.Lock()
+	r.downloads = 0
+	r.mu.Unlock()
+}
+
+func (r *memRepo) downloadCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.downloads
 }
 
 func (r *memRepo) GetBucketName() string  { return r.bucketName }
@@ -500,5 +514,79 @@ func TestDownloadFile_NotFound(t *testing.T) {
 	err := fileService.DownloadFile(ctx, "nonexistent/file.bin", &buf, true, true, true)
 	if err == nil {
 		t.Fatal("expected error for non-existent file, got nil")
+	}
+}
+
+// A chunked download must fetch only as many shards per chunk as it needs, not
+// all k+m (issue #11).
+func TestDownloadFileChunked_StopsAtDataShards(t *testing.T) {
+	fileService, placer := newTestFileService(t)
+	ctx := context.Background()
+
+	data := makeTestData(2048)
+	key := "unittest/download-chunked.bin"
+	if err := fileService.UploadFileChunked(ctx, key, bytes.NewReader(data), true, 4, 2, 3, 500, ChunkMethodFixed); err != nil {
+		t.Fatalf("UploadFileChunked failed: %v", err)
+	}
+
+	meta, err := fileService.metadataRepo.GetMetadata(ctx, dirOf(key), baseOf(key))
+	if err != nil {
+		t.Fatalf("GetMetadata failed: %v", err)
+	}
+	if len(meta.Chunks) == 0 {
+		t.Fatal("expected chunks in metadata")
+	}
+
+	var counters []*memRepo
+	for _, bucket := range placer.ListBuckets() {
+		repo, err := placer.GetRepositoryForBucket(bucket)
+		if err != nil {
+			t.Fatalf("get repo for bucket %q: %v", bucket, err)
+		}
+		mem, ok := repo.(*memRepo)
+		if !ok {
+			t.Fatalf("unexpected repository type %T", repo)
+		}
+		mem.resetDownloads()
+		counters = append(counters, mem)
+	}
+
+	var out bytes.Buffer
+	if err := fileService.DownloadFile(ctx, key, &out, true, false, true); err != nil {
+		t.Fatalf("DownloadFile failed: %v", err)
+	}
+	if !bytes.Equal(out.Bytes(), data) {
+		t.Fatalf("chunked download mismatch: got %d bytes, want %d", out.Len(), len(data))
+	}
+
+	total := 0
+	for _, mem := range counters {
+		total += mem.downloadCount()
+	}
+	want := 4 * len(meta.Chunks) // k shards per chunk, m parity shards are spare
+	if total > want {
+		t.Fatalf("chunked download fetched %d shards for %d chunks; want at most %d (k per chunk)", total, len(meta.Chunks), want)
+	}
+}
+
+// A chunked download must stop when the caller's context is cancelled instead of
+// starting its own context.Background() (issue #11).
+func TestDownloadFileChunked_HonoursCallerContext(t *testing.T) {
+	fileService, _ := newTestFileService(t)
+	ctx := context.Background()
+
+	data := makeTestData(1024)
+	key := "unittest/download-chunked-cancelled.bin"
+	if err := fileService.UploadFileChunked(ctx, key, bytes.NewReader(data), true, 4, 2, 3, 500, ChunkMethodFixed); err != nil {
+		t.Fatalf("UploadFileChunked failed: %v", err)
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	var out bytes.Buffer
+	err := fileService.DownloadFile(cancelled, key, &out, true, false, true)
+	if err == nil {
+		t.Fatalf("DownloadFile succeeded with an already-cancelled context, wrote %d bytes", out.Len())
 	}
 }
