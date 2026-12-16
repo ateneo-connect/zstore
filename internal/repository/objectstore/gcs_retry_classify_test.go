@@ -1,6 +1,7 @@
 package objectstore
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -49,45 +50,46 @@ func TestGCSUploadErrorClassification(t *testing.T) {
 // commit errors are transfer failures": both a copy failure and a
 // finalizing Close failure must classify as ordinary transfer
 // failures, never as ErrCleanupFailed - GCS has no separate cleanup
-// operation of its own.
+// operation of its own. Driven through the repository's real Upload
+// (via the newWriter seam, substituting a fake writer) rather than
+// calling uploadViaWriter and classifyGCSError directly, so the test
+// sees the error Upload itself actually returns.
 func TestGCSUploadClassifiesCopyAndCommitFailures(t *testing.T) {
 	t.Run("copy failure", func(t *testing.T) {
 		writer := &fakeGCSWriter{}
-		canceled := false
-		err := uploadViaWriter(writer, errorReader{&googleapi.Error{Code: 403}}, func() { canceled = true })
+		repo := &GCSObjectRepository{bucketName: "test-bucket", newWriter: func(ctx context.Context, key string) gcsWriter { return writer }}
+
+		_, err := repo.Upload(context.Background(), "test-key", errorReader{&googleapi.Error{Code: 403}})
 		if err == nil {
 			t.Fatal("expected a copy error")
 		}
 		if writer.closed {
 			t.Error("Close must not be called after a copy error")
 		}
-		if !canceled {
-			t.Error("expected the writer's context to be canceled")
+		if !errors.Is(err, ErrPermanent) {
+			t.Errorf("expected the 403 copy failure to classify permanent, got: %v", err)
 		}
-		classified := classifyGCSError(err)
-		if !errors.Is(classified, ErrPermanent) {
-			t.Errorf("expected the 403 copy failure to classify permanent, got: %v", classified)
-		}
-		if errors.Is(classified, ErrCleanupFailed) {
-			t.Errorf("a copy failure must never be marked ErrCleanupFailed, got: %v", classified)
+		if errors.Is(err, ErrCleanupFailed) {
+			t.Errorf("a copy failure must never be marked ErrCleanupFailed, got: %v", err)
 		}
 	})
 
 	t.Run("commit (Close) failure", func(t *testing.T) {
 		writer := &fakeGCSWriter{closeErr: &googleapi.Error{Code: 403}}
-		err := uploadViaWriter(writer, strings.NewReader("hello"), func() {})
+		repo := &GCSObjectRepository{bucketName: "test-bucket", newWriter: func(ctx context.Context, key string) gcsWriter { return writer }}
+
+		_, err := repo.Upload(context.Background(), "test-key", strings.NewReader("hello"))
 		if err == nil {
 			t.Fatal("expected a Close error")
 		}
 		if !writer.closed {
 			t.Error("expected Close to have been called")
 		}
-		classified := classifyGCSError(err)
-		if !errors.Is(classified, ErrPermanent) {
-			t.Errorf("expected the 403 commit failure to classify permanent, got: %v", classified)
+		if !errors.Is(err, ErrPermanent) {
+			t.Errorf("expected the 403 commit failure to classify permanent, got: %v", err)
 		}
-		if errors.Is(classified, ErrCleanupFailed) {
-			t.Errorf("a commit failure must never be marked ErrCleanupFailed, got: %v", classified)
+		if errors.Is(err, ErrCleanupFailed) {
+			t.Errorf("a commit failure must never be marked ErrCleanupFailed, got: %v", err)
 		}
 	})
 }

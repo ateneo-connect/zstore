@@ -14,6 +14,15 @@ import (
 type GCSObjectRepository struct {
 	client     *storage.Client
 	bucketName string
+
+	// newWriter, if non-nil, replaces the real SDK writer construction
+	// in Upload. NewGCSObjectRepository never sets it: production
+	// Upload always uses the real *storage.Writer from
+	// bucket.Object(key).NewWriter. Tests set it directly (this type
+	// is unexported, so only package-internal tests can) to drive
+	// Upload's own classification against a fake writer - seeing the
+	// error Upload actually returns - without a real GCS connection.
+	newWriter func(ctx context.Context, key string) gcsWriter
 }
 
 // gcsWriter is the part of *storage.Writer that uploadViaWriter needs. The
@@ -25,6 +34,16 @@ type gcsWriter interface {
 	Close() error
 }
 
+// openWriter returns the writer Upload sends reader through: the real
+// SDK writer, unless newWriter has been set to substitute a fake one.
+func (r *GCSObjectRepository) openWriter(ctx context.Context, key string) gcsWriter {
+	if r.newWriter != nil {
+		return r.newWriter(ctx, key)
+	}
+	bucket := r.client.Bucket(r.bucketName)
+	return bucket.Object(key).NewWriter(ctx)
+}
+
 // Upload uploads an object to GCS. guardedCtx carries the watchdog
 // value uploadWatchdogTransport looks for on every authenticated HTTP
 // request this call issues (see newUploadWatchdogContext); canceling
@@ -32,12 +51,9 @@ type gcsWriter interface {
 func (r *GCSObjectRepository) Upload(ctx context.Context, key string, reader io.Reader) (string, error) {
 	log.Debugf("Uploading to GCS: gs://%s/%s", r.bucketName, key)
 
-	bucket := r.client.Bucket(r.bucketName)
-	obj := bucket.Object(key)
-
 	guardedCtx, cancel := newUploadWatchdogContext(ctx)
 	defer cancel(nil)
-	writer := obj.NewWriter(guardedCtx)
+	writer := r.openWriter(guardedCtx, key)
 
 	if err := uploadViaWriter(writer, reader, func() { cancel(nil) }); err != nil {
 		if isUploadBodyStall(guardedCtx) {
