@@ -156,11 +156,21 @@ func TestTransferRetryClassificationCleanupOnlyDefaultsToRetry(t *testing.T) {
 
 // TestTransferRetryClassificationIgnoresCleanupCancellation covers
 // "Cleanup cancellation cannot cancel the transfer classification": a
-// transient transfer error joined with a cleanup-marked cancellation or
-// deadline error must still classify as retryable with a live caller.
+// transient transfer error joined with a cleanup-marked cancellation,
+// deadline, or permanent error must still classify as retryable with a
+// live caller - classification must consult only the cleanup-free
+// transfer view, never the unfiltered error, when testing for
+// ErrPermanent (a cleanup-local permanent marker, e.g. the abort
+// itself being denied with AccessDenied, must not be mistaken for the
+// transfer being permanent).
 func TestTransferRetryClassificationIgnoresCleanupCancellation(t *testing.T) {
 	transferCause := errors.New("transient network failure")
-	for _, cleanupCause := range []error{context.Canceled, context.DeadlineExceeded} {
+	cleanupCauses := []error{
+		context.Canceled,
+		context.DeadlineExceeded,
+		objectstore.MarkPermanent(errors.New("simulated AccessDenied on abort")),
+	}
+	for _, cleanupCause := range cleanupCauses {
 		err := errors.Join(transferCause, objectstore.MarkCleanupFailed(cleanupCause))
 		if !isRetryableUploadError(context.Background(), err) {
 			t.Errorf("cleanup-local %v must not stop retries for a transient transfer error, got non-retryable for %v", cleanupCause, err)
@@ -170,21 +180,36 @@ func TestTransferRetryClassificationIgnoresCleanupCancellation(t *testing.T) {
 
 // TestTransferRetryClassificationPreservesNestedTransferCause covers
 // "Nested cleanup does not hide a permanent transfer cause": a
-// permanent-marked transfer error nested alongside a cleanup-marked
-// transient error, under both single-cause and joined wrappers, and in
-// both branch orders, must still stop retries.
+// permanent-marked or canceled transfer error nested alongside a
+// cleanup-marked transient, stall-marked, or permanent-marked error,
+// under both single-cause and joined wrappers and both branch orders,
+// must still stop retries. A cleanup-local stall marker is the
+// counterpart of TestTransferRetryClassificationIgnoresCleanupCancellation's
+// cleanup-local permanent marker: classification must consult only
+// the transfer view for ErrUploadBodyStalled too, never the
+// unfiltered error, or an unrelated cleanup-side stall would
+// incorrectly make a canceled or permanent transfer retryable.
 func TestTransferRetryClassificationPreservesNestedTransferCause(t *testing.T) {
 	permanentTransfer := objectstore.MarkPermanent(errors.New("permanent transfer failure"))
+	canceledTransfer := fmt.Errorf("transfer: %w", context.Canceled)
 	cleanupTransient := objectstore.MarkCleanupFailed(errors.New("cleanup is merely transient"))
+	cleanupStall := objectstore.MarkCleanupFailed(fmt.Errorf("%w: abort stalled", zerrors.ErrUploadBodyStalled))
+	cleanupPermanent := objectstore.MarkCleanupFailed(objectstore.MarkPermanent(errors.New("simulated AccessDenied on abort")))
 
 	cases := []error{
 		errors.Join(permanentTransfer, cleanupTransient),
 		errors.Join(cleanupTransient, permanentTransfer),
 		fmt.Errorf("shard 0: %w", errors.Join(permanentTransfer, cleanupTransient)),
+		errors.Join(permanentTransfer, cleanupStall),
+		errors.Join(cleanupStall, permanentTransfer),
+		errors.Join(permanentTransfer, cleanupPermanent),
+		errors.Join(canceledTransfer, cleanupStall),
+		errors.Join(cleanupStall, canceledTransfer),
+		errors.Join(canceledTransfer, cleanupPermanent),
 	}
 	for i, err := range cases {
 		if isRetryableUploadError(context.Background(), err) {
-			t.Errorf("case %d: a nested permanent transfer cause must stop retries, got retryable for %v", i, err)
+			t.Errorf("case %d: a nested permanent or canceled transfer cause must stop retries despite the cleanup-local marker, got retryable for %v", i, err)
 		}
 	}
 }

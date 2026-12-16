@@ -40,7 +40,12 @@ func (r *abortOutcomeRepo) Upload(ctx context.Context, key string, rd io.Reader)
 	io.Copy(io.Discard, rd)
 	transferErr := errors.New("simulated network failure")
 	if r.abortDenied {
-		return "", errors.Join(transferErr, objectstore.MarkCleanupFailed(errors.New("simulated AccessDenied on abort")))
+		// The abort itself fails with something that would be
+		// permanent if it were a transfer failure (AccessDenied) -
+		// MarkCleanupFailed must still be the outermost marker, so
+		// classification sees only ErrCleanupFailed here and never
+		// mistakes this for the transfer being permanent.
+		return "", errors.Join(transferErr, objectstore.MarkCleanupFailed(objectstore.MarkPermanent(errors.New("simulated AccessDenied on abort"))))
 	}
 	return "", transferErr
 }
