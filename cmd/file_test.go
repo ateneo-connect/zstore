@@ -1052,6 +1052,35 @@ func TestTransferProgressQuietPreservesSuccessOutput(t *testing.T) {
 type recordingProgressCloser struct {
 	progressCloser
 	finishes, exits int
+
+	mu           sync.Mutex
+	bytesWritten int
+}
+
+// Write counts every byte passed to it - including a byte range
+// written more than once, e.g. by a retried body attempt replaying an
+// offset (see design decision 8: this migration does not introduce a
+// unique-byte counter, so a replay is expected to count again) -
+// before forwarding to the wrapped renderer. Embedding progressCloser
+// would otherwise promote its own Write directly, bypassing this
+// count entirely. download-raw's destination can receive concurrent
+// WriteAt calls (see progressWriterAt), each of which calls this
+// Write, so the counter needs its own lock independent of whatever
+// synchronization the wrapped renderer provides.
+func (r *recordingProgressCloser) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	r.bytesWritten += len(p)
+	r.mu.Unlock()
+	if r.progressCloser != nil {
+		return r.progressCloser.Write(p)
+	}
+	return len(p), nil
+}
+
+func (r *recordingProgressCloser) BytesWritten() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.bytesWritten
 }
 
 func (r *recordingProgressCloser) Finish() error {
@@ -1354,6 +1383,16 @@ func TestTransferProgressFinishesOnlyAfterOperationSuccess(t *testing.T) {
 		}
 		if !bytes.Equal(got, want) {
 			t.Errorf("output file content is wrong after concurrent and replayed writes (got %d bytes, want %d)", len(got), len(want))
+		}
+
+		// 7 writes of chunkSize (4096) each: the 6 concurrent chunks
+		// plus the replay, which counts again - progressWriterAt
+		// reports every WriteAt call's bytes exactly once, regardless
+		// of whether that range was already written (see design
+		// decision 8).
+		wantBytes := 7 * chunkSize
+		if got := rec.BytesWritten(); got != wantBytes {
+			t.Errorf("progress byte count = %d, want %d (7 writes of %d bytes)", got, wantBytes, chunkSize)
 		}
 	})
 }
