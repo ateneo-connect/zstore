@@ -1052,6 +1052,35 @@ func TestTransferProgressQuietPreservesSuccessOutput(t *testing.T) {
 type recordingProgressCloser struct {
 	progressCloser
 	finishes, exits int
+
+	mu           sync.Mutex
+	bytesWritten int
+}
+
+// Write counts every byte passed to it - including a byte range
+// written more than once, e.g. by a retried body attempt replaying an
+// offset (see design decision 8: this migration does not introduce a
+// unique-byte counter, so a replay is expected to count again) -
+// before forwarding to the wrapped renderer. Embedding progressCloser
+// would otherwise promote its own Write directly, bypassing this
+// count entirely. download-raw's destination can receive concurrent
+// WriteAt calls (see progressWriterAt), each of which calls this
+// Write, so the counter needs its own lock independent of whatever
+// synchronization the wrapped renderer provides.
+func (r *recordingProgressCloser) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	r.bytesWritten += len(p)
+	r.mu.Unlock()
+	if r.progressCloser != nil {
+		return r.progressCloser.Write(p)
+	}
+	return len(p), nil
+}
+
+func (r *recordingProgressCloser) BytesWritten() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.bytesWritten
 }
 
 func (r *recordingProgressCloser) Finish() error {
@@ -1289,6 +1318,82 @@ func TestTransferProgressFinishesOnlyAfterOperationSuccess(t *testing.T) {
 		// only way to tell a correct completion from a mutant that
 		// calls Finish on failure (or skips it on success).
 		assertFinishExit(t, rec, 1, 0)
+	})
+
+	t.Run("concurrent and replayed WriteAt calls land correctly", func(t *testing.T) {
+		// transfermanager's ranges-mode download issues several
+		// concurrent WriteAt calls at different offsets (one per
+		// in-flight range), and a retried body attempt replays a
+		// WriteAt at an offset already written. progressWriterAt sits
+		// between that and the real destination file on every
+		// download-raw call (quiet=false here), so it must pass every
+		// concurrent and replayed write through to the file
+		// correctly - not drop, reorder, or corrupt any of them -
+		// while only its own progress count is allowed to grow on a
+		// replay (see design decision 8: raw retries can count bytes
+		// again, same as before this migration; no unique-byte
+		// counter is introduced).
+		outDir := t.TempDir()
+		outputPath := filepath.Join(outDir, "out.bin")
+
+		const chunkSize = 4096
+		const chunks = 6
+		want := make([]byte, chunkSize*chunks)
+		for i := range want {
+			want[i] = byte(i % 256)
+		}
+
+		downloader := &fakeRawDownloader{fn: func(_ context.Context, _, _ string, dest io.WriterAt, _ objectstore.RepositoryType, _ string) error {
+			var wg sync.WaitGroup
+			for i := 0; i < chunks; i++ {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					off := int64(i * chunkSize)
+					if _, err := dest.WriteAt(want[off:off+chunkSize], off); err != nil {
+						t.Errorf("concurrent WriteAt at offset %d: %v", off, err)
+					}
+				}(i)
+			}
+			wg.Wait()
+
+			// A retried body attempt replays chunk 2's bytes at the
+			// same offset, after every concurrent write has already
+			// landed - the same data, not a correction.
+			replayOff := int64(2 * chunkSize)
+			if _, err := dest.WriteAt(want[replayOff:replayOff+chunkSize], replayOff); err != nil {
+				t.Errorf("replayed WriteAt at offset %d: %v", replayOff, err)
+			}
+			return nil
+		}}
+
+		rec := withRecordingProgress(t)
+		var downloadErr error
+		captureStderr(t, func() {
+			downloadErr = runDownloadRaw(context.Background(), downloader, "gs://bucket/key", outputPath, false, "")
+		})
+		if downloadErr != nil {
+			t.Fatalf("runDownloadRaw: %v", downloadErr)
+		}
+		assertFinishExit(t, rec, 1, 0)
+
+		got, err := os.ReadFile(outputPath)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("output file content is wrong after concurrent and replayed writes (got %d bytes, want %d)", len(got), len(want))
+		}
+
+		// 7 writes of chunkSize (4096) each: the 6 concurrent chunks
+		// plus the replay, which counts again - progressWriterAt
+		// reports every WriteAt call's bytes exactly once, regardless
+		// of whether that range was already written (see design
+		// decision 8).
+		wantBytes := 7 * chunkSize
+		if got := rec.BytesWritten(); got != wantBytes {
+			t.Errorf("progress byte count = %d, want %d (7 writes of %d bytes)", got, wantBytes, chunkSize)
+		}
 	})
 }
 

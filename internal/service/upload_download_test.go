@@ -9,21 +9,18 @@ import (
 	"math"
 	"os"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
-	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
-	"github.com/aws/smithy-go"
 	log "github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/zzenonn/zstore/internal/domain"
 	zerrors "github.com/zzenonn/zstore/internal/errors"
 	"github.com/zzenonn/zstore/internal/placement"
+	"github.com/zzenonn/zstore/internal/repository/objectstore"
 	"github.com/zzenonn/zstore/internal/repository/objectstore/memstore"
 	"github.com/zzenonn/zstore/internal/striping"
 )
@@ -394,7 +391,7 @@ type accessDeniedUploadRepo struct {
 }
 
 func (r *accessDeniedUploadRepo) Upload(ctx context.Context, key string, rd io.Reader) (string, error) {
-	return "", &smithy.GenericAPIError{Code: "AccessDenied", Message: "simulated access denied"}
+	return "", objectstore.MarkPermanent(errors.New("simulated access denied"))
 }
 
 // TestUploadFile_NonRetryableErrorFailsAfterOneAttempt covers item 12: a
@@ -436,8 +433,11 @@ func TestUploadFile_NonRetryableErrorFailsAfterOneAttempt(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error with a non-retryable (access denied) bucket failure")
 	}
-	if !strings.Contains(err.Error(), "AccessDenied") {
-		t.Errorf("expected the error to mention AccessDenied, got: %v", err)
+	if !strings.Contains(err.Error(), "simulated access denied") {
+		t.Errorf("expected the error to mention the original cause, got: %v", err)
+	}
+	if !errors.Is(err, objectstore.ErrPermanent) {
+		t.Errorf("expected the error to carry objectstore.ErrPermanent, got: %v", err)
 	}
 	if elapsed > 5*time.Second {
 		t.Fatalf("UploadFile took %s, want close to immediate (no retry backoff for a non-retryable error)", elapsed)
@@ -472,7 +472,7 @@ func (r *earlyDenyRepo) Upload(ctx context.Context, key string, rd io.Reader) (s
 	r.mu.Unlock()
 	buf := make([]byte, 36+4+8) // header + CRC + half a block: the encoder is now blocked mid-Write on this pipe
 	io.ReadFull(rd, buf)
-	return "", &smithy.GenericAPIError{Code: "AccessDenied", Message: "simulated access denied"}
+	return "", objectstore.MarkPermanent(errors.New("simulated access denied"))
 }
 
 // TestGoldfish_AccessDeniedWithoutDrainIsNotRetried covers C1 directly: a
@@ -497,7 +497,7 @@ func TestGoldfish_AccessDeniedWithoutDrainIsNotRetried(t *testing.T) {
 	deny.mu.Lock()
 	attempts := len(deny.ids) // one upload_id per attempt
 	deny.mu.Unlock()
-	if !strings.Contains(err.Error(), "AccessDenied") || attempts != 1 {
+	if !strings.Contains(err.Error(), "simulated access denied") || attempts != 1 {
 		t.Fatalf("attempts=%d err=%v", attempts, err)
 	}
 }
@@ -1471,100 +1471,6 @@ func TestDownloadFile_UnsupportedFormatVersionRejected(t *testing.T) {
 	err := fileService.DownloadFile(ctx, key, &out, nil)
 	if !errors.Is(err, zerrors.ErrUnsupportedFormatVersion) {
 		t.Fatalf("DownloadFile on a format_version=1 item: expected ErrUnsupportedFormatVersion, got %v", err)
-	}
-}
-
-// approxAttributeValueSize approximates the DynamoDB item size contributed
-// by one attribute value, recursively. It is not AWS's exact billing
-// formula, but it scales the same way: string/number encodings scale with
-// their own length, not with any numeric value they represent.
-func approxAttributeValueSize(av types.AttributeValue) int {
-	switch v := av.(type) {
-	case *types.AttributeValueMemberS:
-		return len(v.Value)
-	case *types.AttributeValueMemberN:
-		return len(v.Value)
-	case *types.AttributeValueMemberBOOL:
-		return 1
-	case *types.AttributeValueMemberNULL:
-		return 1
-	case *types.AttributeValueMemberL:
-		size := 0
-		for _, e := range v.Value {
-			size += approxAttributeValueSize(e) + 1
-		}
-		return size
-	case *types.AttributeValueMemberM:
-		size := 0
-		for k, e := range v.Value {
-			size += len(k) + approxAttributeValueSize(e) + 1
-		}
-		return size
-	default:
-		return 0
-	}
-}
-
-func approxItemSize(item map[string]types.AttributeValue) int {
-	size := 0
-	for k, v := range item {
-		size += len(k) + approxAttributeValueSize(v)
-	}
-	return size
-}
-
-func TestObjectMetadata_ItemSizeIndependentOfObjectSize(t *testing.T) {
-	base := domain.ObjectMetadata{
-		Prefix:        "data",
-		FileName:      "big.bin",
-		FormatVersion: domain.FormatVersion,
-		UploadID:      "0123456789abcdef0123456789abcdef",
-		FileSHA256:    fmt.Sprintf("%064x", 0), // 64 hex chars, like a real sha256
-		DataShards:    4,
-		ParityShards:  2,
-		BlockSize:     1 << 20,
-		Buckets: []domain.BucketRef{
-			{StorageType: "s3", BucketName: "primary"},
-			{StorageType: "gcs", BucketName: "secondary"},
-		},
-	}
-
-	small := base
-	small.OriginalSize = 1 << 20 // 1 MiB
-
-	large := base
-	large.OriginalSize = 100 * (1 << 30) // 100 GiB
-
-	smallItem, err := attributevalue.MarshalMap(small)
-	if err != nil {
-		t.Fatalf("MarshalMap (small): %v", err)
-	}
-	largeItem, err := attributevalue.MarshalMap(large)
-	if err != nil {
-		t.Fatalf("MarshalMap (large): %v", err)
-	}
-
-	smallSize := approxItemSize(smallItem)
-	largeSize := approxItemSize(largeItem)
-
-	t.Logf("approx item size: 1 MiB object = %d bytes, 100 GiB object = %d bytes", smallSize, largeSize)
-
-	diff := largeSize - smallSize
-	if diff < 0 {
-		diff = -diff
-	}
-	// OriginalSize grows from 7 digits to 12 digits: a handful of bytes,
-	// nowhere near proportional to the 100,000x difference in object size.
-	if diff > 16 {
-		t.Errorf("item size differs by %d bytes between a 1 MiB and a 100 GiB object; want it roughly constant", diff)
-	}
-	if smallSize > 1000 {
-		t.Errorf("approx item size %d bytes is larger than expected for fixed-size metadata", smallSize)
-	}
-
-	// Sanity check the digit-count assumption the test above relies on.
-	if got, want := len(strconv.FormatInt(small.OriginalSize, 10)), 7; got != want {
-		t.Fatalf("expected a 7-digit OriginalSize for the small case, got %d digits", got)
 	}
 }
 

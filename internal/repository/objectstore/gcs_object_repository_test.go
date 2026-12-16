@@ -3,8 +3,13 @@ package objectstore
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"cloud.google.com/go/storage"
 )
 
 // fakeGCSWriter stands in for *storage.Writer: Write always reports success
@@ -76,3 +81,67 @@ func TestUploadViaWriter_CopyErrorCancelsInsteadOfClosing(t *testing.T) {
 type errorReader struct{ err error }
 
 func (r errorReader) Read(p []byte) (int, error) { return 0, r.err }
+
+// TestGCSOpenReaderReportsObjectSize covers "Ranged read reports full
+// object size": OpenReader must return the full object size from the
+// range reader's Attrs.Size field (not the deprecated Size method) and
+// a reader limited to the requested range.
+func TestGCSOpenReaderReportsObjectSize(t *testing.T) {
+	body := "the twenty bytes!!!!"
+	if len(body) != 20 {
+		t.Fatalf("test setup bug: body is %d bytes, want 20", len(body))
+	}
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", "bytes 36-55/116")
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.WriteHeader(http.StatusPartialContent)
+		io.WriteString(w, body)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(handler))
+	t.Cleanup(srv.Close)
+	client := newTestGCSClient(t, srv.URL, nil)
+	repo := NewGCSObjectRepository(client, "test-bucket")
+
+	rc, total, err := repo.OpenReader(context.Background(), "test-key", 36, 20)
+	if err != nil {
+		t.Fatalf("OpenReader: %v", err)
+	}
+	defer rc.Close()
+
+	if total != 116 {
+		t.Errorf("total = %d, want 116", total)
+	}
+	got, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if string(got) != body {
+		t.Errorf("body = %q, want %q", got, body)
+	}
+}
+
+// TestGCSMissingObjectRemainsRecognizable covers "Missing GCS object":
+// a deletion failure because the object does not exist must still let
+// IsNotFound recognize the wrapped error, even after classification
+// wraps it with a neutral marker.
+func TestGCSMissingObjectRemainsRecognizable(t *testing.T) {
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		io.WriteString(w, `{"error":{"code":404,"message":"not found"}}`)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(handler))
+	t.Cleanup(srv.Close)
+	client := newTestGCSClient(t, srv.URL, nil)
+	repo := NewGCSObjectRepository(client, "test-bucket")
+
+	err := repo.Delete(context.Background(), "missing-key")
+	if err == nil {
+		t.Fatal("expected an error deleting a missing object")
+	}
+	if !IsNotFound(err) {
+		t.Errorf("IsNotFound(%v) = false, want true", err)
+	}
+	if !errors.Is(err, storage.ErrObjectNotExist) {
+		t.Errorf("expected errors.Is(err, storage.ErrObjectNotExist), got %v", err)
+	}
+}

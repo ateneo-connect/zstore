@@ -1,11 +1,14 @@
 package objectstore
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -58,6 +61,14 @@ type multipartHandlerConfig struct {
 	abortRequests     []abortRequest
 	putObjectCalls    int
 	failUploadPartNum int // fail this part number (1-indexed); 0 = never fail
+	// partRespondedAt records when each non-failing part's response was
+	// sent, for tests asserting cleanup starts only after every part
+	// request has returned.
+	partRespondedAt []time.Time
+	// partDelay, if set, is slept before responding to every
+	// non-failing UploadPart request, so a test can force those
+	// responses to land well after the failing part's.
+	partDelay time.Duration
 
 	// onPartFailure, if set, is called synchronously (outside the lock)
 	// right before the server responds to the failing part, so a test
@@ -104,6 +115,7 @@ func fakeMultipartHandler(cfg *multipartHandlerConfig) http.HandlerFunc {
 			cfg.uploadPartCalls++
 			n := cfg.uploadPartCalls
 			fail := cfg.failUploadPartNum != 0 && n == cfg.failUploadPartNum
+			delay := cfg.partDelay
 			cfg.mu.Unlock()
 			io.Copy(io.Discard, r.Body)
 			if fail {
@@ -114,8 +126,14 @@ func fakeMultipartHandler(cfg *multipartHandlerConfig) http.HandlerFunc {
 				fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code><Message>simulated part failure</Message></Error>`)
 				return
 			}
+			if delay > 0 {
+				time.Sleep(delay)
+			}
 			w.Header().Set("ETag", `"etag"`)
 			w.WriteHeader(http.StatusOK)
+			cfg.mu.Lock()
+			cfg.partRespondedAt = append(cfg.partRespondedAt, time.Now())
+			cfg.mu.Unlock()
 			return
 
 		case r.Method == http.MethodPost && q.Get("uploadId") != "":
@@ -258,9 +276,14 @@ func TestS3MultipartAbortBoundsAndReportsCleanupFailure(t *testing.T) {
 		if !strings.Contains(err.Error(), "AccessDenied") || !strings.Contains(err.Error(), fakeUploadID) {
 			t.Errorf("expected the AccessDenied cleanup failure, naming the upload id, to be joined into the returned error, got: %v", err)
 		}
-		branches, ok := err.(interface{ Unwrap() []error })
-		if !ok || len(branches.Unwrap()) != 2 {
-			t.Errorf("expected err to be an errors.Join of exactly the transfer error and the abort error, got: %v", err)
+		if !errors.Is(err, ErrCleanupFailed) {
+			t.Errorf("expected err to carry ErrCleanupFailed, got: %v", err)
+		}
+		if errors.Is(err, ErrPermanent) {
+			t.Errorf("a denied cleanup must not mark the transfer itself permanent, got: %v", err)
+		}
+		if view := TransferErrorView(err); !strings.Contains(view.Error(), "simulated part failure") || strings.Contains(view.Error(), "AccessDenied") {
+			t.Errorf("TransferErrorView should keep only the transfer cause, got: %v", view)
 		}
 		cfg.mu.Lock()
 		defer cfg.mu.Unlock()
@@ -277,6 +300,15 @@ func TestS3MultipartAbortBoundsAndReportsCleanupFailure(t *testing.T) {
 		_, err := repo.Upload(context.Background(), "test-key", strings.NewReader(string(bigPayload(6*1024*1024))))
 		if err == nil {
 			t.Fatal("expected the original part-upload failure")
+		}
+		if !strings.Contains(err.Error(), "simulated part failure") {
+			t.Errorf("expected the original transfer error to remain present, got: %v", err)
+		}
+		if errors.Is(err, ErrCleanupFailed) {
+			t.Errorf("NoSuchUpload must count as cleaned up - no ErrCleanupFailed marker should be manufactured, got: %v", err)
+		}
+		if errors.Is(err, ErrPermanent) {
+			t.Errorf("a plain internal-error part failure must not be classified permanent, got: %v", err)
 		}
 		cfg.mu.Lock()
 		defer cfg.mu.Unlock()
@@ -358,8 +390,8 @@ func TestS3MultipartAbortSkipsCompletedAndUnstartedUploads(t *testing.T) {
 
 	t.Run("failure before an upload ID exists", func(t *testing.T) {
 		// A server that errors CreateMultipartUpload itself never hands
-		// back an upload ID, so the resulting error carries none for the
-		// manager to report via MultiUploadFailure.
+		// back an upload ID, so there is never a multipart transfer to
+		// abort.
 		handler := func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPost && r.URL.Query().Has("uploads") {
 				w.WriteHeader(http.StatusInternalServerError)
@@ -385,6 +417,46 @@ func TestS3MultipartAbortSkipsCompletedAndUnstartedUploads(t *testing.T) {
 			t.Error("AbortMultipartUpload called despite no upload ID ever existing")
 		}
 	})
+}
+
+// TestS3TransferViewStaysPermanentThroughDeniedAbort covers "Cleanup
+// traversal retains transfer siblings" and "Nested cleanup does not
+// hide a permanent transfer cause" end to end through a real
+// S3ObjectRepository.Upload: a part denied with AccessDenied (making
+// the transfer permanent), whose own multipart abort is also denied,
+// produces PermanentError{MultipartUploadError{Join(cleanup,
+// transfer)}} - TransferErrorView of the classified error, not just
+// the classified error itself, must still carry ErrPermanent once the
+// cleanup branch is excluded.
+func TestS3TransferViewStaysPermanentThroughDeniedAbort(t *testing.T) {
+	cfg := &multipartHandlerConfig{t: t, abortStatus: http.StatusForbidden, abortCode: "AccessDenied"}
+	base := fakeMultipartHandler(cfg)
+	h := func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.Method == http.MethodPut && q.Get("partNumber") == "1" {
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>part denied</Message></Error>`))
+			return
+		}
+		base(w, r)
+	}
+	client, _ := newTestS3Client(t, http.HandlerFunc(h))
+	repo := NewS3ObjectRepository(client, "test-bucket")
+
+	_, err := repo.Upload(context.Background(), "test-key", nonSeekableReader{bytes.NewReader(bigPayload(uploadPartSize*2 + 10))})
+	if err == nil {
+		t.Fatal("expected failure")
+	}
+	if !errors.Is(err, ErrCleanupFailed) {
+		t.Fatalf("expected a cleanup marker from the denied abort, got: %v", err)
+	}
+	if !errors.Is(err, ErrPermanent) {
+		t.Fatalf("expected the classified error itself to carry ErrPermanent, got: %v", err)
+	}
+	view := TransferErrorView(err)
+	if !errors.Is(view, ErrPermanent) {
+		t.Errorf("TransferErrorView lost the permanent marker above the filtered cleanup branch: %v", view)
+	}
 }
 
 // TestS3RangeRequestAndTotalRemainCompatible covers "S3 range header":
@@ -463,11 +535,85 @@ func TestS3RangeUnknownTotalRemainsUnknown(t *testing.T) {
 	}
 }
 
+// concurrencyGateGraceWindow is how long enter holds every call after
+// the target count is reached, before releasing any of them: an extra
+// worker beyond target - the exact condition these tests exist to
+// catch - needs time to also call enter and bump peak before release,
+// or it is only sometimes observed (closing the barrier the instant
+// the target-th call arrives races an extra worker's own arrival).
+const concurrencyGateGraceWindow = 200 * time.Millisecond
+
+// concurrencyGate lets a test server observe the true peak number of
+// simultaneously in-flight calls, rather than relying on chance
+// request timing: every call blocks in enter until at least target
+// calls are in flight together, so a worker pool smaller than target
+// is caught deterministically (peak never reaches target) and a pool
+// exactly target wide is also caught deterministically (peak reaches
+// target but, if the pool is actually that size, never exceeds it).
+// Once target is reached, the barrier still holds every call for
+// concurrencyGateGraceWindow before opening, so a worker beyond
+// target reliably has time to arrive and be counted too. Once the
+// barrier opens, every call - including ones that arrive afterward -
+// returns from enter immediately.
+type concurrencyGate struct {
+	mu            sync.Mutex
+	current, peak int
+	target        int
+	openOnce      sync.Once
+	ch            chan struct{}
+}
+
+func newConcurrencyGate(target int) *concurrencyGate {
+	return &concurrencyGate{target: target, ch: make(chan struct{})}
+}
+
+func (g *concurrencyGate) enter() {
+	g.mu.Lock()
+	g.current++
+	if g.current > g.peak {
+		g.peak = g.current
+	}
+	reached := g.current >= g.target
+	g.mu.Unlock()
+
+	if reached {
+		g.openOnce.Do(func() {
+			go func() {
+				time.Sleep(concurrencyGateGraceWindow)
+				close(g.ch)
+			}()
+		})
+	}
+	// A worker pool narrower than target would otherwise block every
+	// call forever (nothing else would ever arrive to reach target and
+	// start the grace window): bound the wait so a too-narrow pool
+	// fails the test's peak assertion promptly instead of hanging
+	// until the suite's own timeout.
+	select {
+	case <-g.ch:
+	case <-time.After(5 * time.Second):
+	}
+}
+
+func (g *concurrencyGate) leave() {
+	g.mu.Lock()
+	g.current--
+	g.mu.Unlock()
+}
+
+func (g *concurrencyGate) peakInFlight() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.peak
+}
+
 // TestS3UploadRetainsMultipartTuningAndSuccessPath covers "Multipart
 // settings": an S3 upload must use part size 5242880 and concurrency
-// 3, and a successful multipart transfer must still return the
-// "<bucket>/<key>" result - the same path a failed one would instead
-// hand off to abortFailedMultipart.
+// 3 - observed as the true peak number of simultaneously in-flight
+// UploadPart calls reaching 3 and never exceeding it, not just the
+// tuning constant - and a successful multipart transfer must still
+// return the "<bucket>/<key>" result, the same path a failed one
+// would instead hand off to abortFailedMultipart.
 func TestS3UploadRetainsMultipartTuningAndSuccessPath(t *testing.T) {
 	if uploadPartSize != 5242880 {
 		t.Errorf("uploadPartSize = %d, want 5242880", uploadPartSize)
@@ -478,6 +624,7 @@ func TestS3UploadRetainsMultipartTuningAndSuccessPath(t *testing.T) {
 
 	var partSizes []int64
 	var mu sync.Mutex
+	gate := newConcurrencyGate(uploadConcurrency)
 	cfg := &multipartHandlerConfig{t: t}
 	base := fakeMultipartHandler(cfg)
 	handler := func(w http.ResponseWriter, r *http.Request) {
@@ -485,13 +632,15 @@ func TestS3UploadRetainsMultipartTuningAndSuccessPath(t *testing.T) {
 			mu.Lock()
 			partSizes = append(partSizes, r.ContentLength)
 			mu.Unlock()
+			gate.enter()
+			defer gate.leave()
 		}
 		base(w, r)
 	}
 	client, _ := newTestS3Client(t, http.HandlerFunc(handler))
 	repo := NewS3ObjectRepository(client, "test-bucket")
 
-	const total = uploadPartSize + 1024*1024 // forces a second, smaller part
+	const total = 4 * uploadPartSize // 20 MiB: 4 parts, forcing all 3 workers busy at once
 	result, err := repo.Upload(context.Background(), "test-key", strings.NewReader(string(bigPayload(total))))
 	if err != nil {
 		t.Fatalf("Upload: %v", err)
@@ -502,24 +651,206 @@ func TestS3UploadRetainsMultipartTuningAndSuccessPath(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(partSizes) != 2 {
-		t.Fatalf("uploaded %d parts, want 2 (one full %d-byte part and one smaller remainder)", len(partSizes), uploadPartSize)
+	if len(partSizes) != 4 {
+		t.Fatalf("uploaded %d parts, want 4", len(partSizes))
 	}
-	// Concurrency 3 means the two parts can reach the server in either
-	// order (and in this test, usually do: the smaller one transmits
-	// over the loopback faster even when both start around the same
-	// time), so check the set of sizes rather than a fixed order.
-	wantSizes := map[int64]bool{uploadPartSize: false, 1024 * 1024: false}
 	for _, size := range partSizes {
-		if _, ok := wantSizes[size]; !ok {
-			t.Errorf("unexpected part size %d, want one of %d or %d", size, uploadPartSize, 1024*1024)
-			continue
+		if size != uploadPartSize {
+			t.Errorf("unexpected part size %d, want %d", size, uploadPartSize)
 		}
-		wantSizes[size] = true
 	}
-	for size, seen := range wantSizes {
-		if !seen {
-			t.Errorf("never saw a part of size %d among %v", size, partSizes)
+	if peak := gate.peakInFlight(); peak != uploadConcurrency {
+		t.Errorf("peak simultaneously in-flight UploadPart calls = %d, want exactly %d", peak, uploadConcurrency)
+	}
+}
+
+// nonSeekableReader wraps an io.Reader, hiding any Seek method it might
+// otherwise have - so a test can exercise transfermanager's non-seekable
+// read path against the same bytes a seekable *bytes.Reader would use.
+type nonSeekableReader struct{ io.Reader }
+
+// decodeAWSChunkedBody returns body's actual payload bytes, decoding
+// the "aws-chunked" wire framing (chunk-size[;chunk-signature=...]\r\n
+// <data>\r\n..., ending in a zero-size chunk and optional trailer
+// headers) if contentEncoding indicates it was used, or body
+// unchanged otherwise. The SDK uses this framing for a streamed,
+// trailer-signed body; this test's fixed in-memory fakes have not been
+// observed to trigger it, but decode it if some future SDK version or
+// configuration does, rather than silently comparing framed bytes
+// against the unframed payload.
+func decodeAWSChunkedBody(contentEncoding string, body []byte) []byte {
+	if !strings.Contains(contentEncoding, "aws-chunked") {
+		return body
+	}
+	var out []byte
+	for len(body) > 0 {
+		nl := bytes.IndexByte(body, '\n')
+		if nl < 0 {
+			break
+		}
+		header := bytes.TrimRight(body[:nl], "\r")
+		sizeHex := header
+		if i := bytes.IndexByte(header, ';'); i >= 0 {
+			sizeHex = header[:i]
+		}
+		size, err := strconv.ParseInt(string(sizeHex), 16, 64)
+		if err != nil {
+			break
+		}
+		body = body[nl+1:]
+		if size == 0 {
+			break
+		}
+		if int64(len(body)) < size {
+			break
+		}
+		out = append(out, body[:size]...)
+		body = body[size:]
+		if len(body) >= 2 && body[0] == '\r' && body[1] == '\n' {
+			body = body[2:]
+		}
+	}
+	return out
+}
+
+// TestS3TransferUploadThresholdBoundary covers "Upload threshold
+// boundary": a body of fewer than uploadPartSize bytes must use a
+// single PutObject, while exactly uploadPartSize bytes or more must use
+// multipart upload - for both seekable and non-seekable bodies - with
+// the exact payload bytes (not just a correct byte count) uploaded in
+// all cases, reassembling multipart parts by their actual part number
+// since concurrency 3 lets them reach the server in any order.
+func TestS3TransferUploadThresholdBoundary(t *testing.T) {
+	cases := []struct {
+		name          string
+		size          int
+		wantMultipart bool
+	}{
+		{"below threshold", uploadPartSize - 1024, false},
+		{"exactly at threshold", uploadPartSize, true},
+		{"above threshold", uploadPartSize + 1024, true},
+	}
+	for _, c := range cases {
+		for _, seekable := range []bool{true, false} {
+			name := c.name
+			if seekable {
+				name += "/seekable"
+			} else {
+				name += "/non-seekable"
+			}
+			t.Run(name, func(t *testing.T) {
+				var bodyMu sync.Mutex
+				partBodies := map[int][]byte{}
+				var singlePutBody []byte
+
+				cfg := &multipartHandlerConfig{t: t}
+				base := fakeMultipartHandler(cfg)
+				handler := func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPut {
+						raw, _ := io.ReadAll(r.Body)
+						decoded := decodeAWSChunkedBody(r.Header.Get("Content-Encoding"), raw)
+						r.Body = io.NopCloser(bytes.NewReader(raw))
+
+						q := r.URL.Query()
+						bodyMu.Lock()
+						if pn := q.Get("partNumber"); pn != "" && q.Get("uploadId") != "" {
+							n, err := strconv.Atoi(pn)
+							if err != nil {
+								t.Errorf("unparseable partNumber %q", pn)
+							} else {
+								partBodies[n] = append([]byte(nil), decoded...)
+							}
+						} else if q.Get("uploadId") == "" && !q.Has("uploads") {
+							singlePutBody = append([]byte(nil), decoded...)
+						}
+						bodyMu.Unlock()
+					}
+					base(w, r)
+				}
+				client, _ := newTestS3Client(t, http.HandlerFunc(handler))
+				repo := NewS3ObjectRepository(client, "test-bucket")
+
+				payload := bigPayload(c.size)
+				var body io.Reader = bytes.NewReader(payload)
+				if !seekable {
+					body = nonSeekableReader{bytes.NewReader(payload)}
+				}
+
+				result, err := repo.Upload(context.Background(), "test-key", body)
+				if err != nil {
+					t.Fatalf("Upload: %v", err)
+				}
+				if result != "test-bucket/test-key" {
+					t.Errorf("result = %q, want %q", result, "test-bucket/test-key")
+				}
+
+				cfg.mu.Lock()
+				gotMultipart := cfg.createCalls > 0
+				completeCalls := cfg.completeCalls
+				putObjectCalls := cfg.putObjectCalls
+				cfg.mu.Unlock()
+				if gotMultipart != c.wantMultipart {
+					t.Errorf("createCalls = %d, putObjectCalls = %d: multipart = %v, want %v", cfg.createCalls, cfg.putObjectCalls, gotMultipart, c.wantMultipart)
+				}
+
+				bodyMu.Lock()
+				defer bodyMu.Unlock()
+				var got []byte
+				if c.wantMultipart {
+					if completeCalls != 1 {
+						t.Errorf("completeCalls = %d, want 1", completeCalls)
+					}
+					if putObjectCalls != 0 {
+						t.Errorf("putObjectCalls = %d, want 0 for a multipart upload", putObjectCalls)
+					}
+					for n := 1; n <= len(partBodies); n++ {
+						b, ok := partBodies[n]
+						if !ok {
+							t.Fatalf("missing part number %d among %d captured parts", n, len(partBodies))
+						}
+						got = append(got, b...)
+					}
+				} else {
+					if putObjectCalls != 1 {
+						t.Errorf("putObjectCalls = %d, want 1", putObjectCalls)
+					}
+					got = singlePutBody
+				}
+				if !bytes.Equal(got, payload) {
+					t.Errorf("uploaded content (%d bytes) does not match the original payload (%d bytes)", len(got), len(payload))
+				}
+			})
+		}
+	}
+}
+
+// TestS3TransferAbortIsSingleAndAfterWorkers covers "SDK abort is not
+// repeated by the repository": cleanup must start only after every
+// part request has returned, perform exactly one abort operation, and
+// the repository must never start a second one after transfermanager's
+// own call returns.
+func TestS3TransferAbortIsSingleAndAfterWorkers(t *testing.T) {
+	cfg := &multipartHandlerConfig{t: t, failUploadPartNum: 1, partDelay: 100 * time.Millisecond}
+	client, _ := newTestS3Client(t, fakeMultipartHandler(cfg))
+	repo := NewS3ObjectRepository(client, "test-bucket")
+
+	// 3 parts: part 1 fails immediately, parts 2 and 3 each take
+	// partDelay to respond - so if abort ran before every worker
+	// returned, it would arrive before those delayed responses.
+	_, err := repo.Upload(context.Background(), "test-key", strings.NewReader(string(bigPayload(uploadPartSize*2+1024))))
+	if err == nil {
+		t.Fatal("expected an error from a failing part upload")
+	}
+
+	cfg.mu.Lock()
+	defer cfg.mu.Unlock()
+	if len(cfg.abortRequests) != 1 {
+		t.Fatalf("AbortMultipartUpload called %d times, want exactly 1", len(cfg.abortRequests))
+	}
+	abortAt := cfg.abortRequests[0].receivedAt
+	for i, respondedAt := range cfg.partRespondedAt {
+		if abortAt.Before(respondedAt) {
+			t.Errorf("abort received at %s, before part response %d sent at %s: cleanup must start only after every part worker returns", abortAt, i, respondedAt)
 		}
 	}
 }

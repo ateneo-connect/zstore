@@ -18,7 +18,7 @@ import (
 
 // countingReader tracks how many bytes have been read from it and
 // closes ready once that count passes a part boundary, so a test can
-// deterministically wait until the S3 manager has actually dispatched
+// deterministically wait until transfermanager has actually dispatched
 // (not merely buffered) a real part before canceling or failing the
 // rest of the transfer - "at least one S3 part" must be true, not
 // just likely true given enough real-network latency.

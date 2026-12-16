@@ -2,35 +2,14 @@
 package objectstore
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 
 	"cloud.google.com/go/storage"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
-
-// ObjectRepository defines the interface for object storage operations
-type ObjectRepository interface {
-	Upload(ctx context.Context, key string, r io.Reader) (string, error)
-	Download(ctx context.Context, key string, dest io.WriterAt) error
-	// OpenReader opens a ranged read of length bytes starting at offset in
-	// the object at key. The caller must Close the returned reader. Used
-	// by the download path to read individual shard blocks without
-	// downloading a whole shard object first. total is the object's full
-	// size, reported by the backend on this same request (S3's
-	// Content-Range, GCS's Reader.Size) at no extra cost, so the download
-	// path can detect a shard object of the wrong size without a separate
-	// call; it is -1 if the backend did not report it.
-	OpenReader(ctx context.Context, key string, offset, length int64) (r io.ReadCloser, total int64, err error)
-	Delete(ctx context.Context, key string) error
-	DeletePrefix(ctx context.Context, prefix string) error
-	GetBucketName() string
-	GetStorageType() string
-}
 
 // RequireTrailingSlash rejects a prefix that does not end in "/": callers
 // build prefixes that end in "/", and a DeletePrefix implementation must

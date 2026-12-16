@@ -14,6 +14,15 @@ import (
 type GCSObjectRepository struct {
 	client     *storage.Client
 	bucketName string
+
+	// newWriter, if non-nil, replaces the real SDK writer construction
+	// in Upload. NewGCSObjectRepository never sets it: production
+	// Upload always uses the real *storage.Writer from
+	// bucket.Object(key).NewWriter. Tests set it directly (this type
+	// is unexported, so only package-internal tests can) to drive
+	// Upload's own classification against a fake writer - seeing the
+	// error Upload actually returns - without a real GCS connection.
+	newWriter func(ctx context.Context, key string) gcsWriter
 }
 
 // gcsWriter is the part of *storage.Writer that uploadViaWriter needs. The
@@ -25,6 +34,16 @@ type gcsWriter interface {
 	Close() error
 }
 
+// openWriter returns the writer Upload sends reader through: the real
+// SDK writer, unless newWriter has been set to substitute a fake one.
+func (r *GCSObjectRepository) openWriter(ctx context.Context, key string) gcsWriter {
+	if r.newWriter != nil {
+		return r.newWriter(ctx, key)
+	}
+	bucket := r.client.Bucket(r.bucketName)
+	return bucket.Object(key).NewWriter(ctx)
+}
+
 // Upload uploads an object to GCS. guardedCtx carries the watchdog
 // value uploadWatchdogTransport looks for on every authenticated HTTP
 // request this call issues (see newUploadWatchdogContext); canceling
@@ -32,18 +51,15 @@ type gcsWriter interface {
 func (r *GCSObjectRepository) Upload(ctx context.Context, key string, reader io.Reader) (string, error) {
 	log.Debugf("Uploading to GCS: gs://%s/%s", r.bucketName, key)
 
-	bucket := r.client.Bucket(r.bucketName)
-	obj := bucket.Object(key)
-
 	guardedCtx, cancel := newUploadWatchdogContext(ctx)
 	defer cancel(nil)
-	writer := obj.NewWriter(guardedCtx)
+	writer := r.openWriter(guardedCtx, key)
 
 	if err := uploadViaWriter(writer, reader, func() { cancel(nil) }); err != nil {
 		if isUploadBodyStall(guardedCtx) {
 			return "", fmt.Errorf("%w: %w", zerrors.ErrUploadBodyStalled, err)
 		}
-		return "", err
+		return "", classifyGCSError(err)
 	}
 
 	return fmt.Sprintf("%s/%s", r.bucketName, key), nil
@@ -73,13 +89,13 @@ func (r *GCSObjectRepository) Download(ctx context.Context, key string, dest io.
 
 	reader, err := obj.NewReader(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to create GCS reader: %w", err)
+		return classifyGCSError(fmt.Errorf("failed to create GCS reader: %w", err))
 	}
 	defer reader.Close()
 
 	data, err := io.ReadAll(reader)
 	if err != nil {
-		return fmt.Errorf("failed to read from GCS: %w", err)
+		return classifyGCSError(fmt.Errorf("failed to read from GCS: %w", err))
 	}
 
 	// Write to destination at offset 0
@@ -94,16 +110,18 @@ func (r *GCSObjectRepository) Download(ctx context.Context, key string, dest io.
 
 // OpenReader opens a ranged read of length bytes starting at offset in the
 // GCS object at key. The object's full size comes from the returned
-// reader's Size method, which GCS reports regardless of the requested
-// range, so no separate attribute lookup is needed.
+// reader's Attrs.Size field, which GCS reports regardless of the
+// requested range, so no separate attribute lookup is needed; the
+// deprecated Reader.Size method is not used (see "Reader.Attrs.Size"
+// deprecation notice on Reader.Size).
 func (r *GCSObjectRepository) OpenReader(ctx context.Context, key string, offset, length int64) (io.ReadCloser, int64, error) {
 	bucket := r.client.Bucket(r.bucketName)
 	obj := bucket.Object(key)
 	reader, err := obj.NewRangeReader(ctx, offset, length)
 	if err != nil {
-		return nil, -1, fmt.Errorf("failed to open GCS range reader: %w", err)
+		return nil, -1, classifyGCSError(fmt.Errorf("failed to open GCS range reader: %w", err))
 	}
-	return reader, reader.Size(), nil
+	return reader, reader.Attrs.Size, nil
 }
 
 // Delete deletes an object from GCS
@@ -113,7 +131,7 @@ func (r *GCSObjectRepository) Delete(ctx context.Context, key string) error {
 
 	err := obj.Delete(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to delete from GCS: %w", err)
+		return classifyGCSError(fmt.Errorf("failed to delete from GCS: %w", err))
 	}
 
 	return nil

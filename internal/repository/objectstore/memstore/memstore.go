@@ -123,9 +123,15 @@ func (s *Store) Put(key string, data []byte) {
 
 func (s *Store) checkAvailable(key string) error {
 	if s.failing {
+		// An injected whole-bucket outage stands in for a transient
+		// backend failure: left unmarked so it stays retryable, the
+		// same as a real outage would.
 		return fmt.Errorf("memstore: bucket %s is unavailable", s.bucketName)
 	}
 	if s.failKeys[key] {
+		// An injected key-level fault also stands in for a transient
+		// failure (a dropped or corrupted shard object, not a
+		// permanently invalid request), so it too stays unmarked.
 		return fmt.Errorf("memstore: key %s is unavailable", key)
 	}
 	return nil
@@ -174,7 +180,7 @@ func (s *Store) Download(ctx context.Context, key string, dest io.WriterAt) erro
 		return err
 	}
 	if !ok {
-		return fmt.Errorf("memstore: key %s not found", key)
+		return objectstore.MarkPermanent(fmt.Errorf("memstore: key %s not found", key))
 	}
 
 	_, err = dest.WriteAt(data, 0)
@@ -212,12 +218,12 @@ func (s *Store) OpenReader(ctx context.Context, key string, offset, length int64
 		return nil, -1, err
 	}
 	if !ok {
-		return nil, -1, fmt.Errorf("memstore: key %s not found", key)
+		return nil, -1, objectstore.MarkPermanent(fmt.Errorf("memstore: key %s not found", key))
 	}
 
 	total := int64(len(data))
 	if offset < 0 || offset > total {
-		return nil, total, fmt.Errorf("memstore: range [%d, %d) out of bounds for key %s (len %d)", offset, offset+length, key, total)
+		return nil, total, objectstore.MarkPermanent(fmt.Errorf("memstore: range [%d, %d) out of bounds for key %s (len %d)", offset, offset+length, key, total))
 	}
 	end := offset + length
 	if end > total {
@@ -249,7 +255,7 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 // in "/"; see objectstore.RequireTrailingSlash.
 func (s *Store) DeletePrefix(ctx context.Context, prefix string) error {
 	if err := objectstore.RequireTrailingSlash(prefix); err != nil {
-		return err
+		return objectstore.MarkPermanent(err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err

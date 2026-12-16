@@ -217,12 +217,12 @@ func (r *slowDripReader) Read(p []byte) (int, error) {
 // its bytes across many separate reads rather than one.
 //
 // This drives the drip through NewUploadGuardedTransport directly
-// instead of through an S3 repository Upload call: the S3 SDK manager
-// reads a whole part into its own buffer (feature/s3/manager's default
-// part size) before issuing any HTTP request, so a drip small enough
-// to fit in one part would already be fully buffered before the
-// transport's own reads ever saw it - never exercising the per-read
-// timer reset this scenario is actually about.
+// instead of through an S3 repository Upload call: transfermanager
+// reads a whole part into its own buffer (its default part size)
+// before issuing any HTTP request, so a drip small enough to fit in
+// one part would already be fully buffered before the transport's
+// own reads ever saw it - never exercising the per-read timer reset
+// this scenario is actually about.
 func TestUploadBodyProgressRenewsInactivityBudget(t *testing.T) {
 	withShortInactivityTimeout(t, 100*time.Millisecond)
 
