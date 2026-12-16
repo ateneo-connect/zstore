@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -17,16 +18,72 @@ import (
 	"github.com/zzenonn/zstore/internal/service"
 )
 
+// rawConcurrencyGate lets a test server observe the true peak number
+// of simultaneously in-flight calls, rather than relying on chance
+// request timing: every call blocks in enter until at least target
+// calls are in flight together, so a worker pool narrower than target
+// is caught deterministically (peak never reaches target) and a pool
+// exactly target wide is also caught deterministically (peak reaches
+// target but, if the pool really is that size, never exceeds it). A
+// pool narrower than target would otherwise block every call forever;
+// the timeout bounds that instead of hanging until the suite's own
+// timeout.
+type rawConcurrencyGate struct {
+	mu            sync.Mutex
+	current, peak int
+	target        int
+	opened        bool
+	ch            chan struct{}
+}
+
+func newRawConcurrencyGate(target int) *rawConcurrencyGate {
+	return &rawConcurrencyGate{target: target, ch: make(chan struct{})}
+}
+
+func (g *rawConcurrencyGate) enter() {
+	g.mu.Lock()
+	g.current++
+	if g.current > g.peak {
+		g.peak = g.current
+	}
+	open := g.current >= g.target && !g.opened
+	if open {
+		g.opened = true
+	}
+	g.mu.Unlock()
+	if open {
+		close(g.ch)
+	}
+	select {
+	case <-g.ch:
+	case <-time.After(5 * time.Second):
+	}
+}
+
+func (g *rawConcurrencyGate) leave() {
+	g.mu.Lock()
+	g.current--
+	g.mu.Unlock()
+}
+
+func (g *rawConcurrencyGate) peakInFlight() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.peak
+}
+
 // rawMultipartFake serves just enough of S3's REST-XML multipart
 // protocol for a real transfermanager upload to drive against it,
 // recording every part's Content-Length so this test can check actual
-// repository tuning took effect.
+// repository tuning took effect. gate, if non-nil, observes the peak
+// number of simultaneously in-flight UploadPart calls.
 type rawMultipartFake struct {
 	mu              sync.Mutex
 	createCalls     int
 	completeCalls   int
 	putObjectCalls  int
 	uploadPartSizes []int64
+	gate            *rawConcurrencyGate
 }
 
 const rawFakeUploadID = "raw-test-upload-id"
@@ -44,6 +101,10 @@ func (f *rawMultipartFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.uploadPartSizes = append(f.uploadPartSizes, r.ContentLength)
 		f.mu.Unlock()
+		if f.gate != nil {
+			f.gate.enter()
+			defer f.gate.leave()
+		}
 		io.Copy(io.Discard, r.Body)
 		w.Header().Set("ETag", `"etag"`)
 		w.WriteHeader(http.StatusOK)
@@ -106,13 +167,16 @@ func bigPayload(n int) []byte {
 // TestRawS3UploadUsesRepositoryTuning covers "Raw upload shares
 // repository tuning": raw S3 upload, driven through RawFileService
 // over a real factory-built S3ObjectRepository, must use the same 5
-// MiB base part size, 5 MiB threshold, and concurrency 3 as shard
-// upload - for both a plain file-like seekable reader and a
-// progress-wrapped (non-seekable-looking) reader - without any
-// erasure coding or metadata publication.
+// MiB base part size and concurrency 3 as shard upload - the latter
+// observed as the true peak number of simultaneously in-flight
+// UploadPart calls, not the tuning constant - for both a plain
+// file-like seekable reader and a progress-wrapped (non-seekable-
+// looking) reader, without any erasure coding or metadata
+// publication.
 func TestRawS3UploadUsesRepositoryTuning(t *testing.T) {
 	const partSize = 5 * 1024 * 1024
-	const total = partSize + 1024*1024 // forces a second, smaller part
+	const concurrency = 3
+	const total = 4 * partSize // 20 MiB: 4 parts, forcing all 3 workers busy at once
 
 	for _, c := range []struct {
 		name    string
@@ -122,7 +186,8 @@ func TestRawS3UploadUsesRepositoryTuning(t *testing.T) {
 		{"progress-wrapped reader", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			fake := &rawMultipartFake{}
+			gate := newRawConcurrencyGate(concurrency)
+			fake := &rawMultipartFake{gate: gate}
 			factory := newRawTestFactory(t, fake)
 			rawSvc := service.NewRawFileService(factory)
 
@@ -145,21 +210,16 @@ func TestRawS3UploadUsesRepositoryTuning(t *testing.T) {
 			if fake.putObjectCalls != 0 {
 				t.Errorf("putObjectCalls = %d, want 0 for a multipart-sized raw upload", fake.putObjectCalls)
 			}
-			if len(fake.uploadPartSizes) != 2 {
-				t.Fatalf("uploaded %d parts, want 2 (one full %d-byte part and one smaller remainder)", len(fake.uploadPartSizes), partSize)
+			if len(fake.uploadPartSizes) != 4 {
+				t.Fatalf("uploaded %d parts, want 4", len(fake.uploadPartSizes))
 			}
-			wantSizes := map[int64]bool{partSize: false, 1024 * 1024: false}
 			for _, size := range fake.uploadPartSizes {
-				if _, ok := wantSizes[size]; !ok {
-					t.Errorf("unexpected part size %d, want one of %d or %d (repository tuning)", size, partSize, 1024*1024)
-					continue
+				if size != partSize {
+					t.Errorf("unexpected part size %d, want %d (repository tuning)", size, partSize)
 				}
-				wantSizes[size] = true
 			}
-			for size, seen := range wantSizes {
-				if !seen {
-					t.Errorf("never saw a part of size %d among %v", size, fake.uploadPartSizes)
-				}
+			if peak := gate.peakInFlight(); peak != concurrency {
+				t.Errorf("peak simultaneously in-flight UploadPart calls = %d, want exactly %d", peak, concurrency)
 			}
 		})
 	}

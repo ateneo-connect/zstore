@@ -485,11 +485,71 @@ func TestS3RangeUnknownTotalRemainsUnknown(t *testing.T) {
 	}
 }
 
+// concurrencyGate lets a test server observe the true peak number of
+// simultaneously in-flight calls, rather than relying on chance
+// request timing: every call blocks in enter until at least target
+// calls are in flight together, so a worker pool smaller than target
+// is caught deterministically (peak never reaches target) and a pool
+// exactly target wide is also caught deterministically (peak reaches
+// target but, if the pool is actually that size, never exceeds it).
+// Once the barrier opens, every call - including ones that arrive
+// afterward - returns from enter immediately.
+type concurrencyGate struct {
+	mu            sync.Mutex
+	current, peak int
+	target        int
+	opened        bool
+	ch            chan struct{}
+}
+
+func newConcurrencyGate(target int) *concurrencyGate {
+	return &concurrencyGate{target: target, ch: make(chan struct{})}
+}
+
+func (g *concurrencyGate) enter() {
+	g.mu.Lock()
+	g.current++
+	if g.current > g.peak {
+		g.peak = g.current
+	}
+	open := g.current >= g.target && !g.opened
+	if open {
+		g.opened = true
+	}
+	g.mu.Unlock()
+	if open {
+		close(g.ch)
+	}
+	// A worker pool narrower than target would otherwise block every
+	// call forever (nothing else would ever arrive to open the
+	// barrier): bound the wait so a too-narrow pool fails the test's
+	// peak assertion promptly instead of hanging until the suite's own
+	// timeout.
+	select {
+	case <-g.ch:
+	case <-time.After(5 * time.Second):
+	}
+}
+
+func (g *concurrencyGate) leave() {
+	g.mu.Lock()
+	g.current--
+	g.mu.Unlock()
+}
+
+func (g *concurrencyGate) peakInFlight() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.peak
+}
+
 // TestS3UploadRetainsMultipartTuningAndSuccessPath covers "Multipart
 // settings": an S3 upload must use part size 5242880 and concurrency
-// 3, and a successful multipart transfer must still return the
-// "<bucket>/<key>" result - the same path a failed one would instead
-// hand off to abortFailedMultipart.
+// 3 - observed as the true peak number of simultaneously in-flight
+// UploadPart calls reaching 3 and never exceeding it, not just the
+// tuning constant - and a successful multipart transfer must still
+// return the "<bucket>/<key>" result, the same path a failed one
+// would instead hand off to abortFailedMultipart.
 func TestS3UploadRetainsMultipartTuningAndSuccessPath(t *testing.T) {
 	if uploadPartSize != 5242880 {
 		t.Errorf("uploadPartSize = %d, want 5242880", uploadPartSize)
@@ -500,6 +560,7 @@ func TestS3UploadRetainsMultipartTuningAndSuccessPath(t *testing.T) {
 
 	var partSizes []int64
 	var mu sync.Mutex
+	gate := newConcurrencyGate(uploadConcurrency)
 	cfg := &multipartHandlerConfig{t: t}
 	base := fakeMultipartHandler(cfg)
 	handler := func(w http.ResponseWriter, r *http.Request) {
@@ -507,13 +568,15 @@ func TestS3UploadRetainsMultipartTuningAndSuccessPath(t *testing.T) {
 			mu.Lock()
 			partSizes = append(partSizes, r.ContentLength)
 			mu.Unlock()
+			gate.enter()
+			defer gate.leave()
 		}
 		base(w, r)
 	}
 	client, _ := newTestS3Client(t, http.HandlerFunc(handler))
 	repo := NewS3ObjectRepository(client, "test-bucket")
 
-	const total = uploadPartSize + 1024*1024 // forces a second, smaller part
+	const total = 4 * uploadPartSize // 20 MiB: 4 parts, forcing all 3 workers busy at once
 	result, err := repo.Upload(context.Background(), "test-key", strings.NewReader(string(bigPayload(total))))
 	if err != nil {
 		t.Fatalf("Upload: %v", err)
@@ -524,25 +587,16 @@ func TestS3UploadRetainsMultipartTuningAndSuccessPath(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(partSizes) != 2 {
-		t.Fatalf("uploaded %d parts, want 2 (one full %d-byte part and one smaller remainder)", len(partSizes), uploadPartSize)
+	if len(partSizes) != 4 {
+		t.Fatalf("uploaded %d parts, want 4", len(partSizes))
 	}
-	// Concurrency 3 means the two parts can reach the server in either
-	// order (and in this test, usually do: the smaller one transmits
-	// over the loopback faster even when both start around the same
-	// time), so check the set of sizes rather than a fixed order.
-	wantSizes := map[int64]bool{uploadPartSize: false, 1024 * 1024: false}
 	for _, size := range partSizes {
-		if _, ok := wantSizes[size]; !ok {
-			t.Errorf("unexpected part size %d, want one of %d or %d", size, uploadPartSize, 1024*1024)
-			continue
+		if size != uploadPartSize {
+			t.Errorf("unexpected part size %d, want %d", size, uploadPartSize)
 		}
-		wantSizes[size] = true
 	}
-	for size, seen := range wantSizes {
-		if !seen {
-			t.Errorf("never saw a part of size %d among %v", size, partSizes)
-		}
+	if peak := gate.peakInFlight(); peak != uploadConcurrency {
+		t.Errorf("peak simultaneously in-flight UploadPart calls = %d, want exactly %d", peak, uploadConcurrency)
 	}
 }
 
