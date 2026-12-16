@@ -166,10 +166,15 @@ func (a *s3AbortAdapter) AbortMultipartUpload(_ context.Context, in *s3.AbortMul
 // Download downloads an object from S3 using transfermanager's
 // DownloadObject in ranges mode: 5 MiB ranges, concurrency 5, and four
 // total attempts per failing response body, matching this repository's
-// previous raw-download budget. dest is never closed here - transfer
-// manager's async writer only ever writes to it, through a bounded
-// worker pool, and every write queued before a failure or cancellation
-// is joined before this returns, so no write reaches dest after this
+// previous raw-download budget. This replaces the old manager's
+// WriterAt downloader, which (contrary to a since-removed comment on
+// this method) never buffered the whole object in memory either; the
+// actual bound here is transfermanager's own fixed-size async write
+// pool - min(downloadPartSize, 8 MiB) per buffer, 32 write workers, and
+// a 64-job queue - independent of object size. dest is never closed
+// here: that pool only ever writes to it, through those bounded
+// workers, and every write queued before a failure or cancellation is
+// joined before this returns, so no write reaches dest after this
 // method does.
 //
 // transfermanager's errReadingBody wraps a body-read failure without an
