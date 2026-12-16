@@ -309,6 +309,104 @@ func TestS3TransferDownloadCancellationPreservesCause(t *testing.T) {
 	}
 }
 
+// TestS3TransferDownloadCancellationJoinsHiddenBodyReadCause covers
+// "Cancellation hidden inside a body-read error": transfermanager's
+// own errReadingBody (api_op_GetObject.go) has no Unwrap - confirmed
+// by reading the pinned SDK source, not assumed - so when the
+// caller's context is canceled while an *active* response body is
+// being read, the error chunk.ReadFrom returns, however it reflects
+// that cancellation, is discarded: tryDownloadChunk always rewraps it
+// as a bare &errReadingBody{err: err} (api_op_DownloadObject.go), and
+// errors.Is can never reach inside that type's unexported field.
+//
+// This differs from TestS3TransferDownloadCancellationPreservesCause:
+// there, cancellation happens to produce a *second* GetObject call
+// that fails fast (context already done) with a directly-visible
+// error, which overrides the first, hidden one - so that test's
+// fixture cannot by itself prove the join is needed (see design's
+// SC3 note). Here, every earlier attempt fails on a plain truncated
+// body (unrelated to cancellation, retried normally), and only the
+// final allowed attempt - after which transfermanager's retry loop
+// has nothing left to try - is canceled mid-body, so its hidden
+// error is unavoidably the one the whole Download call returns.
+func TestS3TransferDownloadCancellationJoinsHiddenBodyReadCause(t *testing.T) {
+	const size = 1000
+	data := bigPayload(size)
+
+	var attempts int32
+	startedFinal := make(chan struct{})
+	block := make(chan struct{})
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&attempts, 1)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", size-1, size))
+		w.Header().Set("Content-Length", strconv.Itoa(size))
+		w.WriteHeader(http.StatusPartialContent)
+		if n < downloadBodyMaxRetries {
+			// An ordinary truncated body: short write against the
+			// declared Content-Length, then the handler returns and
+			// net/http closes the connection - an unexpected-EOF body
+			// read failure with nothing to do with cancellation,
+			// retried the same way TestS3TransferDownloadPreservesBodyAttemptBudget's
+			// fixture is.
+			w.Write(data[:size/2])
+			return
+		}
+		// The final allowed attempt: start streaming, then stall so
+		// the test can cancel while this body read is active.
+		w.Write(data[:1])
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		close(startedFinal)
+		<-block
+	}
+	client, _ := newTestS3Client(t, http.HandlerFunc(handler))
+	repo := NewS3ObjectRepository(client, "test-bucket")
+	t.Cleanup(func() { close(block) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	dest := newInMemoryWriterAt(size)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- repo.Download(ctx, "test-key", dest)
+	}()
+
+	select {
+	case <-startedFinal:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the final attempt's body to start streaming")
+	}
+	// The server has flushed headers and the first body byte to the
+	// socket, but the client's GetObject call itself only returns
+	// once it has finished parsing the response on its own side; a
+	// cancel racing that still-in-flight call (rather than the
+	// already-returned body read afterward) surfaces as a clean,
+	// directly-visible operation cancellation instead of the hidden
+	// body-read error this test exists to exercise. Give the client a
+	// moment to actually return from GetObject and be blocked inside
+	// chunk.ReadFrom first.
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected an error after cancellation")
+		}
+		if !strings.Contains(err.Error(), "failed to read part body") {
+			t.Errorf("expected transfermanager's body-read wrapping in the error, got: %v", err)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("err = %v, want errors.Is(err, context.Canceled)", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Download did not return promptly after cancellation")
+	}
+	if got := atomic.LoadInt32(&attempts); got != downloadBodyMaxRetries {
+		t.Errorf("body was attempted %d times, want exactly %d (every attempt exhausted)", got, downloadBodyMaxRetries)
+	}
+}
+
 // blockingWriterAt wraps an io.WriterAt, blocking the Nth WriteAt call
 // (1-indexed) until release is closed, and failing with failErr on any
 // call at or after failAt - for exercising pending-write and
