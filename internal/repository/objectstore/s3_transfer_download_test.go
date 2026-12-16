@@ -27,10 +27,16 @@ type downloadFake struct {
 	t    *testing.T
 	data []byte
 
-	mu            sync.Mutex
-	requests      []rangeRequest
-	concurrent    int
-	maxConcurrent int
+	mu       sync.Mutex
+	requests []rangeRequest
+
+	// gate, if non-nil, observes (and can force) the peak number of
+	// simultaneously in-flight requests - see concurrencyGate. The
+	// very first request is never gated: ranges-mode download issues
+	// it alone, synchronously, before the worker pool for the
+	// remaining ranges even starts, so gating it too would deadlock
+	// waiting for workers that cannot start yet.
+	gate *concurrencyGate
 
 	// failBodyUntilAttempt, if set, makes every request for
 	// failRange truncate its body (causing a client-side body read
@@ -51,22 +57,16 @@ func newDownloadFake(t *testing.T, data []byte) *downloadFake {
 }
 
 func (f *downloadFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	f.mu.Lock()
-	f.concurrent++
-	if f.concurrent > f.maxConcurrent {
-		f.maxConcurrent = f.concurrent
-	}
-	f.mu.Unlock()
-	defer func() {
-		f.mu.Lock()
-		f.concurrent--
-		f.mu.Unlock()
-	}()
-
 	rng := r.Header.Get("Range")
 	f.mu.Lock()
 	f.requests = append(f.requests, rangeRequest{rangeHeader: rng})
+	requestNum := len(f.requests)
 	f.mu.Unlock()
+
+	if f.gate != nil && requestNum > 1 {
+		f.gate.enter()
+		defer f.gate.leave()
+	}
 
 	if f.emptyObject {
 		w.Header().Set("Content-Type", "application/xml")
@@ -153,13 +153,17 @@ func (w *inMemoryWriterAt) Bytes() []byte {
 }
 
 // TestS3TransferDownloadUsesExplicitRanges covers "Raw download ranges
-// and concurrency": requests must use inclusive 5 MiB ranges with at
-// most five concurrent data requests, and the destination must receive
-// the exact object bytes.
+// and concurrency": requests must use inclusive 5 MiB ranges with up
+// to five concurrent data requests - observed as the true peak number
+// of simultaneously in-flight range requests reaching 5 and never
+// exceeding it, not inferred from a fixture too small to need more
+// than a few workers - and the destination must receive the exact
+// object bytes.
 func TestS3TransferDownloadUsesExplicitRanges(t *testing.T) {
-	const size = 2*downloadPartSize + 2*1024*1024 // 3 ranges: 5MiB, 5MiB, 2MiB
+	const size = 6*downloadPartSize + 1024*1024 // 7 ranges: six 5MiB ranges, one 1MiB remainder (~31 MiB)
 	data := bigPayload(size)
 	fake := newDownloadFake(t, data)
+	fake.gate = newConcurrencyGate(downloadConcurrency)
 	repo := newDownloadTestClient(t, fake)
 
 	dest := newInMemoryWriterAt(size)
@@ -172,13 +176,17 @@ func TestS3TransferDownloadUsesExplicitRanges(t *testing.T) {
 
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
-	if len(fake.requests) != 3 {
-		t.Fatalf("got %d range requests, want 3", len(fake.requests))
+	if len(fake.requests) != 7 {
+		t.Fatalf("got %d range requests, want 7", len(fake.requests))
 	}
 	wantRanges := map[string]bool{
 		"bytes=0-5242879":         false,
 		"bytes=5242880-10485759":  false,
-		"bytes=10485760-12582911": false,
+		"bytes=10485760-15728639": false,
+		"bytes=15728640-20971519": false,
+		"bytes=20971520-26214399": false,
+		"bytes=26214400-31457279": false,
+		"bytes=31457280-32505855": false,
 	}
 	for _, req := range fake.requests {
 		if _, ok := wantRanges[req.rangeHeader]; !ok {
@@ -192,8 +200,8 @@ func TestS3TransferDownloadUsesExplicitRanges(t *testing.T) {
 			t.Errorf("never saw expected range %q among %v", rng, fake.requests)
 		}
 	}
-	if fake.maxConcurrent > downloadConcurrency {
-		t.Errorf("observed %d concurrent requests, want at most %d", fake.maxConcurrent, downloadConcurrency)
+	if peak := fake.gate.peakInFlight(); peak != downloadConcurrency {
+		t.Errorf("peak simultaneously in-flight range requests = %d, want exactly %d", peak, downloadConcurrency)
 	}
 }
 
