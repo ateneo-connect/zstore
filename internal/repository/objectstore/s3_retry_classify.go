@@ -6,7 +6,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/aws/smithy-go"
-	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 // nonRetryableS3Codes names S3 error codes that can never succeed by
@@ -89,27 +88,48 @@ func isPermanentS3(err error) bool {
 
 	// feature/s3/transfermanager's uploader has no typed error for this:
 	// see shouldContinue's MaxUploadParts check in api_op_UploadObject.go.
-	var multiErr transfermanager.MultipartUploadError
-	if AnyTransferNode(err, func(n error) bool {
-		m, ok := n.(transfermanager.MultipartUploadError)
-		if ok {
-			multiErr = m
-		}
+	// Match the SDK's own wording only on the leaf node that actually
+	// carries it (no Unwrap of its own), never on some ancestor's
+	// aggregate Error() text - that text also contains every request
+	// URL (so the object key) and, once an abort has also failed, the
+	// cleanup branch's own text, either of which could coincidentally
+	// contain this substring without the upload ever having hit the
+	// part limit.
+	hasMultipartNode := AnyTransferNode(err, func(n error) bool {
+		_, ok := n.(transfermanager.MultipartUploadError)
 		return ok
-	}) && strings.Contains(multiErr.Error(), "MaxUploadParts") {
+	})
+	hasPartLimitLeaf := AnyTransferNode(err, func(n error) bool {
+		if _, ok := n.(interface{ Unwrap() error }); ok {
+			return false
+		}
+		if _, ok := n.(interface{ Unwrap() []error }); ok {
+			return false
+		}
+		return strings.HasPrefix(n.Error(), "exceeded total allowed MaxUploadParts")
+	})
+	if hasMultipartNode && hasPartLimitLeaf {
 		return true
 	}
 	return false
 }
 
 // s3HTTPStatus extracts the HTTP status code from the first (outermost)
-// non-cleanup node of err that wraps one.
+// non-cleanup node of err that exposes one. Real S3 SDK errors never
+// surface a bare *smithyhttp.ResponseError node: the S3 client wraps
+// it in *awshttp.ResponseError, then *s3shared.ResponseError, both of
+// which embed (rather than merely cause-chain) the inner value and so
+// promote its HTTPStatusCode method onto themselves, without promoting
+// their own type identity as *smithyhttp.ResponseError. A plain type
+// assertion to that concrete type would therefore never match any
+// node actually visited for a real error; match the capability
+// instead of the concrete type.
 func s3HTTPStatus(err error) (int, bool) {
 	var status int
 	found := AnyTransferNode(err, func(n error) bool {
-		respErr, ok := n.(*smithyhttp.ResponseError)
+		sc, ok := n.(interface{ HTTPStatusCode() int })
 		if ok {
-			status = respErr.HTTPStatusCode()
+			status = sc.HTTPStatusCode()
 		}
 		return ok
 	})

@@ -26,6 +26,55 @@ func responseError(status int) error {
 	}
 }
 
+// realS3PutObjectError drives a real *s3.Client's PutObject against a
+// local httptest server that answers with status/code, and returns
+// the resulting error exactly as the SDK's own deserializer produces
+// it - wrapped in *s3shared.ResponseError and *awshttp.ResponseError,
+// never a bare *smithyhttp.ResponseError the way responseError above
+// hand-builds one. s3HTTPStatus must find the status through those
+// real wrapper types, not only through a fixture that happens to
+// match its own type assertion.
+func realS3PutObjectError(t *testing.T, status int, code string) error {
+	t.Helper()
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(status)
+		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>%s</Code><Message>m</Message></Error>`, code)
+	}
+	client, _ := newTestS3Client(t, http.HandlerFunc(handler))
+	_, err := client.PutObject(context.Background(), &s3.PutObjectInput{
+		Bucket: aws.String("test-bucket"),
+		Key:    aws.String("k"),
+		Body:   strings.NewReader("small"),
+	})
+	if err == nil {
+		t.Fatal("expected a failure from the fake S3 server")
+	}
+	return err
+}
+
+// realS3DeleteObjectError is realS3PutObjectError's counterpart for
+// the Delete path, which (unlike Upload) never goes through
+// transfermanager at all - a real DeleteObject error must still carry
+// the same wrapper shape s3HTTPStatus has to see through.
+func realS3DeleteObjectError(t *testing.T, status int, code string) error {
+	t.Helper()
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(status)
+		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>%s</Code><Message>m</Message></Error>`, code)
+	}
+	client, _ := newTestS3Client(t, http.HandlerFunc(handler))
+	_, err := client.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+		Bucket: aws.String("test-bucket"),
+		Key:    aws.String("k"),
+	})
+	if err == nil {
+		t.Fatal("expected a failure from the fake S3 server")
+	}
+	return err
+}
+
 // TestS3UploadErrorClassification covers "Permanent S3 API codes" and
 // "S3 status and transport classification": every S3 non-retryable API
 // code, HTTP status precedence, and unknown/network failures, moved
@@ -59,6 +108,19 @@ func TestS3UploadErrorClassification(t *testing.T) {
 		{"service unavailable (503)", responseError(http.StatusServiceUnavailable), false},
 		{"plain network-ish error", errors.New("connection reset by peer"), false},
 		{"known code takes precedence over status", errors.Join(&smithy.GenericAPIError{Code: "AccessDenied"}, responseError(http.StatusTooManyRequests)), true},
+		// Real SDK error shapes (see N1): the client wraps the
+		// deserialized status in *awshttp.ResponseError and then
+		// *s3shared.ResponseError, which embed rather than %w-wrap
+		// the underlying *smithyhttp.ResponseError, so it is never
+		// itself a visited node - unlike the hand-built responseError
+		// fixture above, which the regression this guards against
+		// could not have caught.
+		{"real client: 403 RequestTimeTooSkewed", realS3PutObjectError(t, http.StatusForbidden, "RequestTimeTooSkewed"), true},
+		{"real client: 400 unknown code", realS3PutObjectError(t, http.StatusBadRequest, "SomeUnknownCode"), true},
+		{"real client: 409 unknown code", realS3PutObjectError(t, http.StatusConflict, "OperationAborted"), true},
+		{"real client: 429 unknown code", realS3PutObjectError(t, http.StatusTooManyRequests, "SomeUnknownCode"), false},
+		{"real client: 503 unknown code", realS3PutObjectError(t, http.StatusServiceUnavailable, "SomeUnknownCode"), false},
+		{"real client, Delete path: 403 RequestTimeTooSkewed", realS3DeleteObjectError(t, http.StatusForbidden, "RequestTimeTooSkewed"), true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
