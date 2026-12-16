@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -654,11 +655,57 @@ func TestS3UploadRetainsMultipartTuningAndSuccessPath(t *testing.T) {
 // read path against the same bytes a seekable *bytes.Reader would use.
 type nonSeekableReader struct{ io.Reader }
 
+// decodeAWSChunkedBody returns body's actual payload bytes, decoding
+// the "aws-chunked" wire framing (chunk-size[;chunk-signature=...]\r\n
+// <data>\r\n..., ending in a zero-size chunk and optional trailer
+// headers) if contentEncoding indicates it was used, or body
+// unchanged otherwise. The SDK uses this framing for a streamed,
+// trailer-signed body; this test's fixed in-memory fakes have not been
+// observed to trigger it, but decode it if some future SDK version or
+// configuration does, rather than silently comparing framed bytes
+// against the unframed payload.
+func decodeAWSChunkedBody(contentEncoding string, body []byte) []byte {
+	if !strings.Contains(contentEncoding, "aws-chunked") {
+		return body
+	}
+	var out []byte
+	for len(body) > 0 {
+		nl := bytes.IndexByte(body, '\n')
+		if nl < 0 {
+			break
+		}
+		header := bytes.TrimRight(body[:nl], "\r")
+		sizeHex := header
+		if i := bytes.IndexByte(header, ';'); i >= 0 {
+			sizeHex = header[:i]
+		}
+		size, err := strconv.ParseInt(string(sizeHex), 16, 64)
+		if err != nil {
+			break
+		}
+		body = body[nl+1:]
+		if size == 0 {
+			break
+		}
+		if int64(len(body)) < size {
+			break
+		}
+		out = append(out, body[:size]...)
+		body = body[size:]
+		if len(body) >= 2 && body[0] == '\r' && body[1] == '\n' {
+			body = body[2:]
+		}
+	}
+	return out
+}
+
 // TestS3TransferUploadThresholdBoundary covers "Upload threshold
 // boundary": a body of fewer than uploadPartSize bytes must use a
 // single PutObject, while exactly uploadPartSize bytes or more must use
 // multipart upload - for both seekable and non-seekable bodies - with
-// every byte successfully uploaded in all cases.
+// the exact payload bytes (not just a correct byte count) uploaded in
+// all cases, reassembling multipart parts by their actual part number
+// since concurrency 3 lets them reach the server in any order.
 func TestS3TransferUploadThresholdBoundary(t *testing.T) {
 	cases := []struct {
 		name          string
@@ -678,8 +725,35 @@ func TestS3TransferUploadThresholdBoundary(t *testing.T) {
 				name += "/non-seekable"
 			}
 			t.Run(name, func(t *testing.T) {
+				var bodyMu sync.Mutex
+				partBodies := map[int][]byte{}
+				var singlePutBody []byte
+
 				cfg := &multipartHandlerConfig{t: t}
-				client, _ := newTestS3Client(t, fakeMultipartHandler(cfg))
+				base := fakeMultipartHandler(cfg)
+				handler := func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPut {
+						raw, _ := io.ReadAll(r.Body)
+						decoded := decodeAWSChunkedBody(r.Header.Get("Content-Encoding"), raw)
+						r.Body = io.NopCloser(bytes.NewReader(raw))
+
+						q := r.URL.Query()
+						bodyMu.Lock()
+						if pn := q.Get("partNumber"); pn != "" && q.Get("uploadId") != "" {
+							n, err := strconv.Atoi(pn)
+							if err != nil {
+								t.Errorf("unparseable partNumber %q", pn)
+							} else {
+								partBodies[n] = append([]byte(nil), decoded...)
+							}
+						} else if q.Get("uploadId") == "" && !q.Has("uploads") {
+							singlePutBody = append([]byte(nil), decoded...)
+						}
+						bodyMu.Unlock()
+					}
+					base(w, r)
+				}
+				client, _ := newTestS3Client(t, http.HandlerFunc(handler))
 				repo := NewS3ObjectRepository(client, "test-bucket")
 
 				payload := bigPayload(c.size)
@@ -697,22 +771,39 @@ func TestS3TransferUploadThresholdBoundary(t *testing.T) {
 				}
 
 				cfg.mu.Lock()
-				defer cfg.mu.Unlock()
 				gotMultipart := cfg.createCalls > 0
+				completeCalls := cfg.completeCalls
+				putObjectCalls := cfg.putObjectCalls
+				cfg.mu.Unlock()
 				if gotMultipart != c.wantMultipart {
 					t.Errorf("createCalls = %d, putObjectCalls = %d: multipart = %v, want %v", cfg.createCalls, cfg.putObjectCalls, gotMultipart, c.wantMultipart)
 				}
+
+				bodyMu.Lock()
+				defer bodyMu.Unlock()
+				var got []byte
 				if c.wantMultipart {
-					if cfg.completeCalls != 1 {
-						t.Errorf("completeCalls = %d, want 1", cfg.completeCalls)
+					if completeCalls != 1 {
+						t.Errorf("completeCalls = %d, want 1", completeCalls)
 					}
-					if cfg.putObjectCalls != 0 {
-						t.Errorf("putObjectCalls = %d, want 0 for a multipart upload", cfg.putObjectCalls)
+					if putObjectCalls != 0 {
+						t.Errorf("putObjectCalls = %d, want 0 for a multipart upload", putObjectCalls)
+					}
+					for n := 1; n <= len(partBodies); n++ {
+						b, ok := partBodies[n]
+						if !ok {
+							t.Fatalf("missing part number %d among %d captured parts", n, len(partBodies))
+						}
+						got = append(got, b...)
 					}
 				} else {
-					if cfg.putObjectCalls != 1 {
-						t.Errorf("putObjectCalls = %d, want 1", cfg.putObjectCalls)
+					if putObjectCalls != 1 {
+						t.Errorf("putObjectCalls = %d, want 1", putObjectCalls)
 					}
+					got = singlePutBody
+				}
+				if !bytes.Equal(got, payload) {
+					t.Errorf("uploaded content (%d bytes) does not match the original payload (%d bytes)", len(got), len(payload))
 				}
 			})
 		}
