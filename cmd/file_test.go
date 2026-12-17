@@ -1408,6 +1408,68 @@ func (f *fakeRawUploader) UploadToRepository(ctx context.Context, bucketName, ke
 	return f.fn(ctx, bucketName, key, reader, providerType, region, options)
 }
 
+// TestRawUploadPassesKnownSizeWithAndWithoutProgress covers "Quiet and
+// visible progress receive the same length" and "Empty raw file":
+// upload-raw must obtain a regular source file's size before wrapping
+// it for progress, and forward that exact byte count - including zero
+// for an empty file - to raw service identically whether or not a
+// progress bar is shown, for both supported provider URLs.
+func TestRawUploadPassesKnownSizeWithAndWithoutProgress(t *testing.T) {
+	cases := []struct {
+		name string
+		body []byte
+		url  string
+	}{
+		{"nonempty/s3", []byte("some raw upload content"), "s3://bucket/key"},
+		{"nonempty/gs", []byte("some raw upload content"), "gs://bucket/key"},
+		{"empty/s3", nil, "s3://bucket/key"},
+		{"empty/gs", nil, "gs://bucket/key"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			srcPath := filepath.Join(t.TempDir(), "src.bin")
+			if err := os.WriteFile(srcPath, c.body, 0o644); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			var sizes []*int64
+			var bodies [][]byte
+			for _, quiet := range []bool{false, true} {
+				uploader := &fakeRawUploader{fn: func(_ context.Context, _, _ string, reader io.Reader, _ objectstore.RepositoryType, _ string, options objectstore.UploadOptions) error {
+					data, err := io.ReadAll(reader)
+					if err != nil {
+						t.Fatalf("ReadAll: %v", err)
+					}
+					sizes = append(sizes, options.Size)
+					bodies = append(bodies, data)
+					return nil
+				}}
+				var dest string
+				var err error
+				captureStderr(t, func() {
+					dest, err = runUploadRaw(context.Background(), uploader, srcPath, c.url, quiet, "us-east-1")
+				})
+				if err != nil {
+					t.Fatalf("runUploadRaw (quiet=%v): %v", quiet, err)
+				}
+				if dest == "" {
+					t.Errorf("runUploadRaw (quiet=%v): expected a non-empty destination on success", quiet)
+				}
+			}
+
+			if len(sizes) != 2 || sizes[0] == nil || sizes[1] == nil {
+				t.Fatalf("expected a known (non-nil) size in both modes, got %v", sizes)
+			}
+			if *sizes[0] != *sizes[1] || *sizes[0] != int64(len(c.body)) {
+				t.Errorf("options.Size: visible=%d quiet=%d, want both %d", *sizes[0], *sizes[1], len(c.body))
+			}
+			if !bytes.Equal(bodies[0], c.body) || !bytes.Equal(bodies[1], c.body) {
+				t.Errorf("uploaded bytes: visible=%q quiet=%q, want both %q", bodies[0], bodies[1], c.body)
+			}
+		})
+	}
+}
+
 // TestRawUploadProgressFinishesOnlyAfterSuccess covers "upload-raw
 // uses the gated progress lifecycle": upload-raw must share the same
 // success-gated progress helper as the other transfer commands - the
