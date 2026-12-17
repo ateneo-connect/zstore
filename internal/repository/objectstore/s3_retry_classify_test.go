@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -75,11 +76,86 @@ func realS3DeleteObjectError(t *testing.T, status int, code string) error {
 	return err
 }
 
+// realS3ConnectionResetError drives a real *s3.Client's PutObject
+// against a server that accepts the connection, then hijacks and
+// closes it outright before writing any response - a network failure
+// with no HTTP response at all, carrying HTTPStatusCode() 0 through
+// the real wrapper types (confirmed by the review's scratch run).
+func realS3ConnectionResetError(t *testing.T) error {
+	t.Helper()
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Fatal("ResponseWriter does not support hijacking")
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			t.Fatalf("Hijack: %v", err)
+		}
+		conn.Close()
+	}
+	client, _ := newTestS3Client(t, http.HandlerFunc(handler))
+	_, err := client.PutObject(context.Background(), &s3.PutObjectInput{
+		Bucket: aws.String("test-bucket"),
+		Key:    aws.String("k"),
+		Body:   strings.NewReader("small"),
+	})
+	if err == nil {
+		t.Fatal("expected a connection failure")
+	}
+	return err
+}
+
+// realS3TransportDeadlineError drives a real *s3.Client's PutObject
+// against a server that never responds on its own - the handler only
+// returns once the test unblocks it at cleanup, well after the
+// assertion has already run - against a short http.Client.Timeout, so
+// the deadline is the only thing that can ever end the call. This is
+// deterministic without any fixed sleep on the outcome path: the
+// client's own timeout, not a race against the handler, decides when
+// the call returns.
+func realS3TransportDeadlineError(t *testing.T) error {
+	t.Helper()
+	block := make(chan struct{})
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		<-block
+	}
+	srv := httptest.NewServer(http.HandlerFunc(handler))
+	t.Cleanup(func() {
+		close(block)
+		srv.Close()
+	})
+	client := s3.NewFromConfig(aws.Config{
+		Region:      "us-east-1",
+		Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""),
+		Retryer:     func() aws.Retryer { return aws.NopRetryer{} },
+		HTTPClient:  &http.Client{Transport: NewUploadGuardedTransport(), Timeout: 50 * time.Millisecond},
+	}, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(srv.URL)
+		o.UsePathStyle = true
+	})
+	_, err := client.PutObject(context.Background(), &s3.PutObjectInput{
+		Bucket: aws.String("test-bucket"),
+		Key:    aws.String("k"),
+		Body:   strings.NewReader("small"),
+	})
+	if err == nil {
+		t.Fatal("expected a transport deadline failure")
+	}
+	return err
+}
+
 // TestS3UploadErrorClassification covers "Permanent S3 API codes" and
 // "S3 status and transport classification": every S3 non-retryable API
 // code, HTTP status precedence, and unknown/network failures, moved
 // from service's TestIsRetryableUploadError and expanded to all eleven
-// codes.
+// codes. Its real-client rows cover that same scenario's added clause
+// ("the same outcomes hold for errors produced by a real S3 client
+// against a local HTTP server") across its whole WHEN set: every
+// listed HTTP status with an unknown API code, known-code precedence
+// over a retryable status, a connection reset, and a transport
+// deadline - not just the 403/400/409 subset a hand-built
+// *smithyhttp.ResponseError happens to share a type assertion with.
 func TestS3UploadErrorClassification(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -117,9 +193,15 @@ func TestS3UploadErrorClassification(t *testing.T) {
 		// could not have caught.
 		{"real client: 403 RequestTimeTooSkewed", realS3PutObjectError(t, http.StatusForbidden, "RequestTimeTooSkewed"), true},
 		{"real client: 400 unknown code", realS3PutObjectError(t, http.StatusBadRequest, "SomeUnknownCode"), true},
+		{"real client: 404 unknown code", realS3PutObjectError(t, http.StatusNotFound, "SomeUnknownCode"), true},
 		{"real client: 409 unknown code", realS3PutObjectError(t, http.StatusConflict, "OperationAborted"), true},
+		{"real client: 408 unknown code", realS3PutObjectError(t, http.StatusRequestTimeout, "SomeUnknownCode"), false},
 		{"real client: 429 unknown code", realS3PutObjectError(t, http.StatusTooManyRequests, "SomeUnknownCode"), false},
+		{"real client: 500 unknown code", realS3PutObjectError(t, http.StatusInternalServerError, "SomeUnknownCode"), false},
 		{"real client: 503 unknown code", realS3PutObjectError(t, http.StatusServiceUnavailable, "SomeUnknownCode"), false},
+		{"real client: known code precedence over retryable status (429)", realS3PutObjectError(t, http.StatusTooManyRequests, "AccessDenied"), true},
+		{"real client: connection reset", realS3ConnectionResetError(t), false},
+		{"real client: transport deadline", realS3TransportDeadlineError(t), false},
 		{"real client, Delete path: 403 RequestTimeTooSkewed", realS3DeleteObjectError(t, http.StatusForbidden, "RequestTimeTooSkewed"), true},
 	}
 	for _, c := range cases {
