@@ -55,26 +55,39 @@ type S3ObjectRepository struct {
 	client     *s3.Client
 	bucketName string
 
-	// newTransferManager, if non-nil, replaces the production
-	// transfermanager.New call in Upload. NewS3ObjectRepository never
-	// sets it: production Upload always builds the real transfermanager
-	// with the fixed tuning constants below. Tests in this package
-	// (unexported, so only they can) set it to capture the actual
-	// UploadObjectInput/Options a call would use, or to run the real SDK
-	// with test-only scaled part size/threshold/max parts against a
-	// fake S3APIClient - without an exported test-only knob or a
-	// package-global mutation.
-	newTransferManager func(client transfermanager.S3APIClient) *transfermanager.Client
+	// runTransfer, if non-nil, replaces doTransfer as the one place
+	// Upload actually performs the transfer. NewS3ObjectRepository never
+	// sets it: production Upload always calls doTransfer, which builds
+	// the real transfermanager.Client with the fixed tuning constants
+	// below. Tests in this package (unexported, so only they can) set
+	// it to capture the exact UploadObjectInput a call would use -
+	// including for metadata representing far more bytes than this
+	// process could hold - without ever constructing a real SDK buffer
+	// or issuing a request, or to compose the real transfermanager
+	// constructor with test-only scaled part size/threshold/max parts
+	// against a fake S3APIClient. No exported test-only knob or
+	// package-global mutation is involved.
+	runTransfer func(ctx context.Context, client transfermanager.S3APIClient, input *transfermanager.UploadObjectInput) (*transfermanager.UploadObjectOutput, error)
 }
 
-// transferManager returns the transfermanager.Client Upload sends client
-// through: the real production tuning, unless newTransferManager has been
-// set to substitute a fake or scaled one.
-func (r *S3ObjectRepository) transferManager(client transfermanager.S3APIClient) *transfermanager.Client {
-	if r.newTransferManager != nil {
-		return r.newTransferManager(client)
+// transfer performs the UploadObject call input describes against
+// client: doTransfer, unless runTransfer has been set to substitute a
+// capturing or scaled one.
+func (r *S3ObjectRepository) transfer(ctx context.Context, client transfermanager.S3APIClient, input *transfermanager.UploadObjectInput) (*transfermanager.UploadObjectOutput, error) {
+	if r.runTransfer != nil {
+		return r.runTransfer(ctx, client, input)
 	}
-	return transfermanager.New(client, func(o *transfermanager.Options) {
+	return r.doTransfer(ctx, client, input)
+}
+
+// doTransfer builds the production transfermanager.Client - the fixed
+// 5 MiB base part size, 5 MiB multipart threshold, concurrency 3,
+// 10,000-part maximum, and the live client's checksum policy - and
+// calls its UploadObject. This is the only place that configures those
+// constants, so every production call (and every test that does not
+// override runTransfer) goes through exactly this construction.
+func (r *S3ObjectRepository) doTransfer(ctx context.Context, client transfermanager.S3APIClient, input *transfermanager.UploadObjectInput) (*transfermanager.UploadObjectOutput, error) {
+	tm := transfermanager.New(client, func(o *transfermanager.Options) {
 		o.PartSizeBytes = uploadPartSize
 		o.Concurrency = uploadConcurrency
 		o.MultipartUploadThreshold = uploadMultipartThreshold
@@ -82,6 +95,7 @@ func (r *S3ObjectRepository) transferManager(client transfermanager.S3APIClient)
 		o.FailTimeout = multipartAbortTimeout
 		o.RequestChecksumCalculation = r.client.Options().RequestChecksumCalculation
 	})
+	return tm.UploadObject(ctx, input)
 }
 
 // GetBucketName returns the bucket name.
@@ -107,13 +121,22 @@ func (r *S3ObjectRepository) GetStorageType() string {
 // does not reuse the old manager's unbuffered io.NewSectionReader path for
 // ReaderAt+Seeker bodies, so a quiet whole-file *os.File upload now costs
 // roughly (uploadConcurrency+1)*uploadPartSize of pooled memory per shard,
-// not zero. A seekable body of exactly uploadMultipartThreshold bytes takes
-// the multipart path (one create/complete pair plus one part), the same as
-// any larger body - only a body strictly under the threshold uses a single
-// PutObject. An unknown-length (non-seekable) reader still fails once it
-// would need more than uploadMaxParts parts, i.e. above
-// uploadMaxParts*uploadPartSize bytes (~48.8 GiB at these settings); this
-// migration does not change that ceiling (zstore issue #24).
+// not zero - more for a known size large enough to raise the part size
+// (see below). A seekable body of exactly uploadMultipartThreshold bytes
+// takes the multipart path (one create/complete pair plus one part), the
+// same as any larger body - only a body strictly under the threshold uses
+// a single PutObject.
+//
+// options.Size, if present, is forwarded as ContentLength: transfermanager
+// then raises the part size above uploadPartSize as needed to keep the
+// transfer within uploadMaxParts parts (floor(size/uploadMaxParts)+1 once
+// the base part size would need more), removing the former ~48.8 GiB
+// ceiling for any upload that can report its size (zstore issue #24). A
+// seekable reader can still be sized by transfermanager itself even with
+// options.Size absent. An unknown-length, non-seekable reader keeps
+// uploadPartSize and still fails once it would need more than
+// uploadMaxParts parts, i.e. above uploadMaxParts*uploadPartSize bytes
+// (~48.8 GiB at these settings).
 func (r *S3ObjectRepository) Upload(ctx context.Context, key string, reader io.Reader, options UploadOptions) (string, error) {
 	if err := options.Validate(); err != nil {
 		return "", err
@@ -123,7 +146,6 @@ func (r *S3ObjectRepository) Upload(ctx context.Context, key string, reader io.R
 	defer cancel(nil)
 
 	adapter := &s3AbortAdapter{Client: r.client, originalCtx: ctx, bucket: r.bucketName, key: key}
-	tm := r.transferManager(adapter)
 
 	input := &transfermanager.UploadObjectInput{
 		Bucket:        aws.String(r.bucketName),
@@ -132,7 +154,7 @@ func (r *S3ObjectRepository) Upload(ctx context.Context, key string, reader io.R
 		ContentLength: options.Size,
 	}
 
-	_, err := tm.UploadObject(guardedCtx, input)
+	_, err := r.transfer(guardedCtx, adapter, input)
 	if err != nil {
 		if isUploadBodyStall(guardedCtx) {
 			err = fmt.Errorf("%w: %w", zerrors.ErrUploadBodyStalled, err)

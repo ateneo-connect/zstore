@@ -299,16 +299,16 @@ func TestS3TransferMultipartLimitIsPermanent(t *testing.T) {
 			cfg := &multipartHandlerConfig{t: t, abortStatus: c.abortStatus, abortCode: c.abortCode}
 			client, _ := newTestS3Client(t, fakeMultipartHandler(cfg))
 
-			// A tiny part size with the default 10,000-part limit would
-			// need an enormous payload; instead, drive transfermanager
-			// directly with the same abort adapter the repository
-			// uses, but a part limit of 2 - the third part then
-			// exceeds it.
+			// A tiny test-only part size and part limit of 2 - the
+			// third part then exceeds it - instead of the default
+			// 10,000-part limit, which would need an enormous payload;
+			// drive transfermanager directly with the same abort
+			// adapter the repository uses.
 			adapter := &s3AbortAdapter{Client: client, originalCtx: context.Background(), bucket: "test-bucket", key: "test-key"}
 			tm := transfermanager.New(adapter, func(o *transfermanager.Options) {
-				o.PartSizeBytes = uploadPartSize
+				o.PartSizeBytes = 8
 				o.Concurrency = uploadConcurrency
-				o.MultipartUploadThreshold = uploadMultipartThreshold
+				o.MultipartUploadThreshold = 8
 				o.MaxUploadParts = 2
 				o.FailTimeout = multipartAbortTimeout
 			})
@@ -316,8 +316,9 @@ func TestS3TransferMultipartLimitIsPermanent(t *testing.T) {
 			// Non-seekable: a known (seekable) size would let
 			// transfermanager auto-raise the part size to fit within
 			// MaxUploadParts instead of ever exceeding it (see design
-			// decision 2's size-based upsizing).
-			payload := bigPayload(uploadPartSize*3 + 1024)
+			// decision 2's size-based upsizing). 20 bytes needs a third
+			// 8-byte part, past MaxUploadParts=2.
+			payload := bigPayload(20)
 			_, err := tm.UploadObject(context.Background(), &transfermanager.UploadObjectInput{
 				Bucket: aws.String("test-bucket"),
 				Key:    aws.String("test-key"),
