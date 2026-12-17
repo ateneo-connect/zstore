@@ -7,8 +7,8 @@
 // - No metadata or sharding overhead
 //
 // Key Operations:
-// - UploadToS3/UploadToGCS: Direct upload to storage without sharding
-// - DownloadFromS3/DownloadFromGCS: Direct download from storage without reconstruction
+// - UploadToRepository: Direct upload to storage without sharding
+// - DownloadFromRepository: Direct download from storage without reconstruction
 //
 // Use Cases:
 // - Simple file storage without fault tolerance requirements
