@@ -117,7 +117,7 @@ func TestS3MultipartFailureAndCancellationLeaveNoPartsIntegration(t *testing.T) 
 		ctx, cancel := context.WithCancel(context.Background())
 		errCh := make(chan error, 1)
 		go func() {
-			_, uerr := repo.Upload(ctx, key, cr)
+			_, uerr := repo.Upload(ctx, key, cr, objectstore.UploadOptions{})
 			errCh <- uerr
 		}()
 
@@ -149,7 +149,7 @@ func TestS3MultipartFailureAndCancellationLeaveNoPartsIntegration(t *testing.T) 
 
 		errCh := make(chan error, 1)
 		go func() {
-			_, uerr := repo.Upload(context.Background(), key, cr)
+			_, uerr := repo.Upload(context.Background(), key, cr, objectstore.UploadOptions{})
 			errCh <- uerr
 		}()
 

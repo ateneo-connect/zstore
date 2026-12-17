@@ -22,7 +22,7 @@ import (
 // equivalent of what a real S3 repository returns after a denied
 // multipart abort: see TestNetworkFailureStaysRetryableWhenAbortDenied
 // in internal/repository/objectstore for the provider-specific version
-// of this same scenario through a real S3ObjectRepository.
+// of this same scenario through a real provider repository.
 type abortOutcomeRepo struct {
 	*memstore.Store
 	aborts      int32
@@ -32,7 +32,7 @@ type abortOutcomeRepo struct {
 	ids map[string]bool
 }
 
-func (r *abortOutcomeRepo) Upload(ctx context.Context, key string, rd io.Reader) (string, error) {
+func (r *abortOutcomeRepo) Upload(ctx context.Context, key string, rd io.Reader, options objectstore.UploadOptions) (string, error) {
 	atomic.AddInt32(&r.aborts, 1)
 	r.mu.Lock()
 	r.ids[strings.Split(key, "/")[2]] = true // <prefix>/<file>/<upload_id>/shard_i

@@ -124,7 +124,7 @@ func TestUploadBodyStallCancelsBothProviderUploads(t *testing.T) {
 		repo := NewS3ObjectRepository(client, "test-bucket")
 
 		start := time.Now()
-		_, err := repo.Upload(context.Background(), "test-key", bytes.NewReader(bigPayload(bodySize)))
+		_, err := repo.Upload(context.Background(), "test-key", bytes.NewReader(bigPayload(bodySize)), UploadOptions{})
 		elapsed := time.Since(start)
 
 		if err == nil {
@@ -159,7 +159,7 @@ func TestUploadBodyStallCancelsBothProviderUploads(t *testing.T) {
 		repo := NewGCSObjectRepository(client, "test-bucket")
 
 		start := time.Now()
-		_, err := repo.Upload(context.Background(), "test-key", bytes.NewReader(bigPayload(bodySize)))
+		_, err := repo.Upload(context.Background(), "test-key", bytes.NewReader(bigPayload(bodySize)), UploadOptions{})
 		elapsed := time.Since(start)
 
 		if err == nil {
@@ -278,7 +278,7 @@ func TestUploadBodyEOFStillBoundsCommitWait(t *testing.T) {
 	repo := NewS3ObjectRepository(client, "test-bucket")
 
 	start := time.Now()
-	_, err := repo.Upload(context.Background(), "test-key", strings.NewReader("a small request body"))
+	_, err := repo.Upload(context.Background(), "test-key", strings.NewReader("a small request body"), UploadOptions{})
 	elapsed := time.Since(start)
 
 	if err == nil {

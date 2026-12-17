@@ -206,7 +206,7 @@ func TestS3MultipartFailureAbortsKnownUpload(t *testing.T) {
 	client, _ := newTestS3Client(t, fakeMultipartHandler(cfg))
 	repo := NewS3ObjectRepository(client, "test-bucket")
 
-	_, err := repo.Upload(context.Background(), "test-key", strings.NewReader(string(bigPayload(6*1024*1024))))
+	_, err := repo.Upload(context.Background(), "test-key", bytes.NewReader(bigPayload(6*1024*1024)), UploadOptions{})
 	if err == nil {
 		t.Fatal("expected an error from a failing part upload")
 	}
@@ -235,7 +235,7 @@ func TestS3MultipartAbortSurvivesTransferCancellation(t *testing.T) {
 	client, _ := newTestS3Client(t, fakeMultipartHandler(cfg))
 	repo := NewS3ObjectRepository(client, "test-bucket")
 
-	_, err := repo.Upload(ctx, "test-key", strings.NewReader(string(bigPayload(6*1024*1024))))
+	_, err := repo.Upload(ctx, "test-key", bytes.NewReader(bigPayload(6*1024*1024)), UploadOptions{})
 	if err == nil {
 		t.Fatal("expected an error from a failing part upload")
 	}
@@ -266,7 +266,7 @@ func TestS3MultipartAbortBoundsAndReportsCleanupFailure(t *testing.T) {
 		client, _ := newTestS3Client(t, fakeMultipartHandler(cfg))
 		repo := NewS3ObjectRepository(client, "test-bucket")
 
-		_, err := repo.Upload(context.Background(), "test-key", strings.NewReader(string(bigPayload(6*1024*1024))))
+		_, err := repo.Upload(context.Background(), "test-key", bytes.NewReader(bigPayload(6*1024*1024)), UploadOptions{})
 		if err == nil {
 			t.Fatal("expected an error from a failing part upload")
 		}
@@ -297,7 +297,7 @@ func TestS3MultipartAbortBoundsAndReportsCleanupFailure(t *testing.T) {
 		client, _ := newTestS3Client(t, fakeMultipartHandler(cfg))
 		repo := NewS3ObjectRepository(client, "test-bucket")
 
-		_, err := repo.Upload(context.Background(), "test-key", strings.NewReader(string(bigPayload(6*1024*1024))))
+		_, err := repo.Upload(context.Background(), "test-key", bytes.NewReader(bigPayload(6*1024*1024)), UploadOptions{})
 		if err == nil {
 			t.Fatal("expected the original part-upload failure")
 		}
@@ -327,7 +327,7 @@ func TestS3MultipartAbortBoundsAndReportsCleanupFailure(t *testing.T) {
 		repo := NewS3ObjectRepository(client, "test-bucket")
 
 		start := time.Now()
-		_, err := repo.Upload(context.Background(), "test-key", strings.NewReader(string(bigPayload(6*1024*1024))))
+		_, err := repo.Upload(context.Background(), "test-key", bytes.NewReader(bigPayload(6*1024*1024)), UploadOptions{})
 		elapsed := time.Since(start)
 
 		if err == nil {
@@ -354,7 +354,7 @@ func TestS3MultipartAbortSkipsCompletedAndUnstartedUploads(t *testing.T) {
 		client, _ := newTestS3Client(t, fakeMultipartHandler(cfg))
 		repo := NewS3ObjectRepository(client, "test-bucket")
 
-		if _, err := repo.Upload(context.Background(), "test-key", strings.NewReader(string(bigPayload(6*1024*1024)))); err != nil {
+		if _, err := repo.Upload(context.Background(), "test-key", bytes.NewReader(bigPayload(6*1024*1024)), UploadOptions{}); err != nil {
 			t.Fatalf("Upload: %v", err)
 		}
 		cfg.mu.Lock()
@@ -372,7 +372,7 @@ func TestS3MultipartAbortSkipsCompletedAndUnstartedUploads(t *testing.T) {
 		client, _ := newTestS3Client(t, fakeMultipartHandler(cfg))
 		repo := NewS3ObjectRepository(client, "test-bucket")
 
-		if _, err := repo.Upload(context.Background(), "test-key", strings.NewReader("small body")); err != nil {
+		if _, err := repo.Upload(context.Background(), "test-key", strings.NewReader("small body"), UploadOptions{}); err != nil {
 			t.Fatalf("Upload: %v", err)
 		}
 		cfg.mu.Lock()
@@ -410,7 +410,7 @@ func TestS3MultipartAbortSkipsCompletedAndUnstartedUploads(t *testing.T) {
 		client, _ := newTestS3Client(t, http.HandlerFunc(wrapped))
 		repo := NewS3ObjectRepository(client, "test-bucket")
 
-		if _, err := repo.Upload(context.Background(), "test-key", strings.NewReader(string(bigPayload(6*1024*1024)))); err == nil {
+		if _, err := repo.Upload(context.Background(), "test-key", bytes.NewReader(bigPayload(6*1024*1024)), UploadOptions{}); err == nil {
 			t.Fatal("expected an error when CreateMultipartUpload itself fails")
 		}
 		if abortCalled {
@@ -443,7 +443,7 @@ func TestS3TransferViewStaysPermanentThroughDeniedAbort(t *testing.T) {
 	client, _ := newTestS3Client(t, http.HandlerFunc(h))
 	repo := NewS3ObjectRepository(client, "test-bucket")
 
-	_, err := repo.Upload(context.Background(), "test-key", nonSeekableReader{bytes.NewReader(bigPayload(uploadPartSize*2 + 10))})
+	_, err := repo.Upload(context.Background(), "test-key", nonSeekableReader{bytes.NewReader(bigPayload(uploadPartSize*2 + 10))}, UploadOptions{})
 	if err == nil {
 		t.Fatal("expected failure")
 	}
@@ -641,7 +641,7 @@ func TestS3UploadRetainsMultipartTuningAndSuccessPath(t *testing.T) {
 	repo := NewS3ObjectRepository(client, "test-bucket")
 
 	const total = 4 * uploadPartSize // 20 MiB: 4 parts, forcing all 3 workers busy at once
-	result, err := repo.Upload(context.Background(), "test-key", strings.NewReader(string(bigPayload(total))))
+	result, err := repo.Upload(context.Background(), "test-key", bytes.NewReader(bigPayload(total)), UploadOptions{})
 	if err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
@@ -776,7 +776,7 @@ func TestS3TransferUploadThresholdBoundary(t *testing.T) {
 					body = nonSeekableReader{bytes.NewReader(payload)}
 				}
 
-				result, err := repo.Upload(context.Background(), "test-key", body)
+				result, err := repo.Upload(context.Background(), "test-key", body, UploadOptions{})
 				if err != nil {
 					t.Fatalf("Upload: %v", err)
 				}
@@ -837,7 +837,7 @@ func TestS3TransferAbortIsSingleAndAfterWorkers(t *testing.T) {
 	// 3 parts: part 1 fails immediately, parts 2 and 3 each take
 	// partDelay to respond - so if abort ran before every worker
 	// returned, it would arrive before those delayed responses.
-	_, err := repo.Upload(context.Background(), "test-key", strings.NewReader(string(bigPayload(uploadPartSize*2+1024))))
+	_, err := repo.Upload(context.Background(), "test-key", bytes.NewReader(bigPayload(uploadPartSize*2+1024)), UploadOptions{})
 	if err == nil {
 		t.Fatal("expected an error from a failing part upload")
 	}

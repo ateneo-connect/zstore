@@ -197,8 +197,9 @@ func BenchmarkRawFileService_UploadFile(b *testing.B) {
 					for i := 0; i < b.N; i++ {
 						key := "benchmark/raw-test-file"
 						reader := bytes.NewReader(data)
+						knownSize := int64(size.size)
 
-						err := rawFileService.UploadToRepository(context.Background(), bucketConfig.BucketName, key, reader, objectstore.RepositoryType(bucketConfig.Platform), bucketConfig.Region)
+						err := rawFileService.UploadToRepository(context.Background(), bucketConfig.BucketName, key, reader, objectstore.RepositoryType(bucketConfig.Platform), bucketConfig.Region, objectstore.UploadOptions{Size: &knownSize})
 						if err != nil {
 							b.Fatalf("Raw UploadFile failed: %v", err)
 						}
@@ -236,8 +237,9 @@ func BenchmarkRawFileService_DownloadFile(b *testing.B) {
 					data := make([]byte, size.size)
 					rand.Read(data)
 					key := "benchmark/raw-download-test-file"
+					knownSize := int64(size.size)
 
-					err := rawFileService.UploadToRepository(context.Background(), bucketConfig.BucketName, key, bytes.NewReader(data), objectstore.RepositoryType(bucketConfig.Platform), bucketConfig.Region)
+					err := rawFileService.UploadToRepository(context.Background(), bucketConfig.BucketName, key, bytes.NewReader(data), objectstore.RepositoryType(bucketConfig.Platform), bucketConfig.Region, objectstore.UploadOptions{Size: &knownSize})
 					if err != nil {
 						b.Fatalf("Setup failed: %v", err)
 					}
@@ -281,8 +283,9 @@ func BenchmarkRawFileService_CrossProvider_Comparison(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				key := "benchmark/cross-provider-test"
 				reader := bytes.NewReader(data)
+				knownSize := int64(len(data))
 
-				err := rawFileService.UploadToRepository(context.Background(), bucketConfig.BucketName, key, reader, objectstore.RepositoryType(bucketConfig.Platform), bucketConfig.Region)
+				err := rawFileService.UploadToRepository(context.Background(), bucketConfig.BucketName, key, reader, objectstore.RepositoryType(bucketConfig.Platform), bucketConfig.Region, objectstore.UploadOptions{Size: &knownSize})
 				if err != nil {
 					b.Fatalf("Raw UploadFile failed: %v", err)
 				}

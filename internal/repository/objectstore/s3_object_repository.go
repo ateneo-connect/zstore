@@ -54,6 +54,34 @@ const (
 type S3ObjectRepository struct {
 	client     *s3.Client
 	bucketName string
+
+	// newTransferManager, if non-nil, replaces the production
+	// transfermanager.New call in Upload. NewS3ObjectRepository never
+	// sets it: production Upload always builds the real transfermanager
+	// with the fixed tuning constants below. Tests in this package
+	// (unexported, so only they can) set it to capture the actual
+	// UploadObjectInput/Options a call would use, or to run the real SDK
+	// with test-only scaled part size/threshold/max parts against a
+	// fake S3APIClient - without an exported test-only knob or a
+	// package-global mutation.
+	newTransferManager func(client transfermanager.S3APIClient) *transfermanager.Client
+}
+
+// transferManager returns the transfermanager.Client Upload sends client
+// through: the real production tuning, unless newTransferManager has been
+// set to substitute a fake or scaled one.
+func (r *S3ObjectRepository) transferManager(client transfermanager.S3APIClient) *transfermanager.Client {
+	if r.newTransferManager != nil {
+		return r.newTransferManager(client)
+	}
+	return transfermanager.New(client, func(o *transfermanager.Options) {
+		o.PartSizeBytes = uploadPartSize
+		o.Concurrency = uploadConcurrency
+		o.MultipartUploadThreshold = uploadMultipartThreshold
+		o.MaxUploadParts = uploadMaxParts
+		o.FailTimeout = multipartAbortTimeout
+		o.RequestChecksumCalculation = r.client.Options().RequestChecksumCalculation
+	})
 }
 
 // GetBucketName returns the bucket name.
@@ -86,25 +114,25 @@ func (r *S3ObjectRepository) GetStorageType() string {
 // would need more than uploadMaxParts parts, i.e. above
 // uploadMaxParts*uploadPartSize bytes (~48.8 GiB at these settings); this
 // migration does not change that ceiling (zstore issue #24).
-func (r *S3ObjectRepository) Upload(ctx context.Context, key string, reader io.Reader) (string, error) {
+func (r *S3ObjectRepository) Upload(ctx context.Context, key string, reader io.Reader, options UploadOptions) (string, error) {
+	if err := options.Validate(); err != nil {
+		return "", err
+	}
+
 	guardedCtx, cancel := newUploadWatchdogContext(ctx)
 	defer cancel(nil)
 
 	adapter := &s3AbortAdapter{Client: r.client, originalCtx: ctx, bucket: r.bucketName, key: key}
-	tm := transfermanager.New(adapter, func(o *transfermanager.Options) {
-		o.PartSizeBytes = uploadPartSize
-		o.Concurrency = uploadConcurrency
-		o.MultipartUploadThreshold = uploadMultipartThreshold
-		o.MaxUploadParts = uploadMaxParts
-		o.FailTimeout = multipartAbortTimeout
-		o.RequestChecksumCalculation = r.client.Options().RequestChecksumCalculation
-	})
+	tm := r.transferManager(adapter)
 
-	_, err := tm.UploadObject(guardedCtx, &transfermanager.UploadObjectInput{
-		Bucket: aws.String(r.bucketName),
-		Key:    aws.String(key),
-		Body:   reader,
-	})
+	input := &transfermanager.UploadObjectInput{
+		Bucket:        aws.String(r.bucketName),
+		Key:           aws.String(key),
+		Body:          reader,
+		ContentLength: options.Size,
+	}
+
+	_, err := tm.UploadObject(guardedCtx, input)
 	if err != nil {
 		if isUploadBodyStall(guardedCtx) {
 			err = fmt.Errorf("%w: %w", zerrors.ErrUploadBodyStalled, err)

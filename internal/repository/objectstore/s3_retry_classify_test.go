@@ -367,7 +367,7 @@ func TestS3TransferMultipartLimitIsPermanent(t *testing.T) {
 			h := &abortOutcomeS3Handler{abortStatus: c.abortStatus}
 			repo := newAbortOutcomeS3Repo(t, h)
 
-			_, err := repo.Upload(context.Background(), key, strings.NewReader(string(bigPayload(6*1024*1024))))
+			_, err := repo.Upload(context.Background(), key, bytes.NewReader(bigPayload(6*1024*1024)), UploadOptions{})
 			if err == nil {
 				t.Fatal("expected a network failure")
 			}
@@ -399,7 +399,7 @@ func TestNetworkFailureStaysRetryableWhenAbortDenied(t *testing.T) {
 			repo := newAbortOutcomeS3Repo(t, h)
 			payload := bigPayload(6 * 1024 * 1024) // > 5 MiB part: multipart
 
-			_, err := repo.Upload(context.Background(), "k", strings.NewReader(string(payload)))
+			_, err := repo.Upload(context.Background(), "k", bytes.NewReader(payload), UploadOptions{})
 			if err == nil {
 				t.Fatal("expected a network failure")
 			}

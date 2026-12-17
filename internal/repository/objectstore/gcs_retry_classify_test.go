@@ -59,7 +59,7 @@ func TestGCSUploadClassifiesCopyAndCommitFailures(t *testing.T) {
 		writer := &fakeGCSWriter{}
 		repo := &GCSObjectRepository{bucketName: "test-bucket", newWriter: func(ctx context.Context, key string) gcsWriter { return writer }}
 
-		_, err := repo.Upload(context.Background(), "test-key", errorReader{&googleapi.Error{Code: 403}})
+		_, err := repo.Upload(context.Background(), "test-key", errorReader{&googleapi.Error{Code: 403}}, UploadOptions{})
 		if err == nil {
 			t.Fatal("expected a copy error")
 		}
@@ -78,7 +78,7 @@ func TestGCSUploadClassifiesCopyAndCommitFailures(t *testing.T) {
 		writer := &fakeGCSWriter{closeErr: &googleapi.Error{Code: 403}}
 		repo := &GCSObjectRepository{bucketName: "test-bucket", newWriter: func(ctx context.Context, key string) gcsWriter { return writer }}
 
-		_, err := repo.Upload(context.Background(), "test-key", strings.NewReader("hello"))
+		_, err := repo.Upload(context.Background(), "test-key", strings.NewReader("hello"), UploadOptions{})
 		if err == nil {
 			t.Fatal("expected a Close error")
 		}

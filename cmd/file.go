@@ -328,7 +328,7 @@ func uploadFile(ctx context.Context, key string, src *os.File, size int64, p ser
 // needs, narrowed to a consumer-defined interface so runUploadRaw can
 // be unit tested against a fake instead of a real S3/GCS backend.
 type rawUploader interface {
-	UploadToRepository(ctx context.Context, bucketName, key string, reader io.Reader, providerType objectstore.RepositoryType, region string) error
+	UploadToRepository(ctx context.Context, bucketName, key string, reader io.Reader, providerType objectstore.RepositoryType, region string, options objectstore.UploadOptions) error
 }
 
 // runUploadRaw implements upload-raw: it parses url and validates the
@@ -383,7 +383,7 @@ func runUploadRaw(ctx context.Context, uploader rawUploader, filePath, url strin
 		src = io.TeeReader(file, bar)
 	}
 
-	if err := uploader.UploadToRepository(ctx, bucket, key, src, providerType, region); err != nil {
+	if err := uploader.UploadToRepository(ctx, bucket, key, src, providerType, region, objectstore.UploadOptions{}); err != nil {
 		if bar != nil {
 			bar.Exit()
 		}

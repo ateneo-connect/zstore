@@ -92,7 +92,7 @@ type stallingRepo struct {
 	calls int32
 }
 
-func (r *stallingRepo) Upload(ctx context.Context, key string, rd io.Reader) (string, error) {
+func (r *stallingRepo) Upload(ctx context.Context, key string, rd io.Reader, options objectstore.UploadOptions) (string, error) {
 	atomic.AddInt32(&r.calls, 1)
 	io.Copy(io.Discard, rd)
 	return "", fmt.Errorf("%w: %w", zerrors.ErrUploadBodyStalled, context.Canceled)

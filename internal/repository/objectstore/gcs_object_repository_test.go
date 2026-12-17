@@ -82,6 +82,56 @@ type errorReader struct{ err error }
 
 func (r errorReader) Read(p []byte) (int, error) { return 0, r.err }
 
+// TestGCSUploadAcceptsKnownSize covers "Other providers accept the size
+// option" and "Empty and unknown are distinct inputs" for GCS: a known
+// positive size, a known zero size, and an absent size all leave the
+// stored bytes, success path, and source-error identity unchanged -
+// GCS's writer seam needs no size hint to tune anything.
+func TestGCSUploadAcceptsKnownSize(t *testing.T) {
+	known := int64(5)
+	zero := int64(0)
+	cases := []struct {
+		name string
+		size *int64
+		body string
+	}{
+		{"known positive", &known, "hello"},
+		{"known zero (empty body)", &zero, ""},
+		{"absent", nil, "hello"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			writer := &fakeGCSWriter{}
+			repo := &GCSObjectRepository{bucketName: "test-bucket", newWriter: func(ctx context.Context, key string) gcsWriter { return writer }}
+
+			loc, err := repo.Upload(context.Background(), "test-key", strings.NewReader(c.body), UploadOptions{Size: c.size})
+			if err != nil {
+				t.Fatalf("Upload: %v", err)
+			}
+			if loc != "test-bucket/test-key" {
+				t.Errorf("location = %q, want %q", loc, "test-bucket/test-key")
+			}
+			if string(writer.written) != c.body {
+				t.Errorf("written = %q, want %q", writer.written, c.body)
+			}
+			if !writer.closed {
+				t.Error("expected Close to have been called")
+			}
+		})
+	}
+
+	t.Run("source error identity survives a known size", func(t *testing.T) {
+		writer := &fakeGCSWriter{}
+		repo := &GCSObjectRepository{bucketName: "test-bucket", newWriter: func(ctx context.Context, key string) gcsWriter { return writer }}
+		cause := errors.New("boom")
+
+		_, err := repo.Upload(context.Background(), "test-key", errorReader{cause}, UploadOptions{Size: &known})
+		if !errors.Is(err, cause) {
+			t.Errorf("expected the reader's own cause to survive, got %v", err)
+		}
+	})
+}
+
 // TestGCSOpenReaderReportsObjectSize covers "Ranged read reports full
 // object size": OpenReader must return the full object size from the
 // range reader's Attrs.Size field (not the deprecated Size method) and

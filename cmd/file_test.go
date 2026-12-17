@@ -1401,11 +1401,11 @@ func TestTransferProgressFinishesOnlyAfterOperationSuccess(t *testing.T) {
 // calls fn, for driving runUploadRaw in tests without a real S3/GCS
 // backend.
 type fakeRawUploader struct {
-	fn func(ctx context.Context, bucketName, key string, reader io.Reader, providerType objectstore.RepositoryType, region string) error
+	fn func(ctx context.Context, bucketName, key string, reader io.Reader, providerType objectstore.RepositoryType, region string, options objectstore.UploadOptions) error
 }
 
-func (f *fakeRawUploader) UploadToRepository(ctx context.Context, bucketName, key string, reader io.Reader, providerType objectstore.RepositoryType, region string) error {
-	return f.fn(ctx, bucketName, key, reader, providerType, region)
+func (f *fakeRawUploader) UploadToRepository(ctx context.Context, bucketName, key string, reader io.Reader, providerType objectstore.RepositoryType, region string, options objectstore.UploadOptions) error {
+	return f.fn(ctx, bucketName, key, reader, providerType, region, options)
 }
 
 // TestRawUploadProgressFinishesOnlyAfterSuccess covers "upload-raw
@@ -1421,7 +1421,7 @@ func TestRawUploadProgressFinishesOnlyAfterSuccess(t *testing.T) {
 	}
 
 	t.Run("success", func(t *testing.T) {
-		uploader := &fakeRawUploader{fn: func(context.Context, string, string, io.Reader, objectstore.RepositoryType, string) error {
+		uploader := &fakeRawUploader{fn: func(context.Context, string, string, io.Reader, objectstore.RepositoryType, string, objectstore.UploadOptions) error {
 			return nil
 		}}
 		rec := withRecordingProgress(t)
@@ -1440,7 +1440,7 @@ func TestRawUploadProgressFinishesOnlyAfterSuccess(t *testing.T) {
 	})
 
 	t.Run("failure after transferring all bytes", func(t *testing.T) {
-		uploader := &fakeRawUploader{fn: func(_ context.Context, _, _ string, reader io.Reader, _ objectstore.RepositoryType, _ string) error {
+		uploader := &fakeRawUploader{fn: func(_ context.Context, _, _ string, reader io.Reader, _ objectstore.RepositoryType, _ string, _ objectstore.UploadOptions) error {
 			if _, err := io.Copy(io.Discard, reader); err != nil {
 				t.Fatalf("io.Copy: %v", err)
 			}

@@ -576,7 +576,7 @@ func (s *FileService) upload(ctx context.Context, m uploadMeta) error {
 		wg.Add(1)
 		go func(i int, key string, repo objectstore.ObjectRepository, pr *io.PipeReader) {
 			defer wg.Done()
-			_, err := repo.Upload(uploadCtx, key, pr)
+			_, err := repo.Upload(uploadCtx, key, pr, objectstore.UploadOptions{})
 			if err != nil {
 				// Record the cause before closing the pipe: closing first
 				// would let the encoder's blocked Write see io.ErrClosedPipe
