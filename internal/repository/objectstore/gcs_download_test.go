@@ -360,6 +360,50 @@ func (b *faultyBody) Close() error {
 	return closeErr
 }
 
+// observingRT wraps every response body, recording how many bytes the
+// adapter actually pulled from it and whether it was closed - without
+// altering any behavior - so a test can assert "the reader was
+// closed" or "no body bytes were consumed" directly, instead of only
+// inferring it from the returned error.
+type observingRT struct {
+	inner    http.RoundTripper
+	bodyRead int64
+	closed   int32
+}
+
+func (rt *observingRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := rt.inner.RoundTrip(req)
+	if err != nil {
+		return resp, err
+	}
+	resp.Body = &observingBody{ReadCloser: resp.Body, rt: rt}
+	return resp, nil
+}
+
+func (rt *observingRT) wasClosed() bool {
+	return atomic.LoadInt32(&rt.closed) == 1
+}
+
+func (rt *observingRT) bytesRead() int64 {
+	return atomic.LoadInt64(&rt.bodyRead)
+}
+
+type observingBody struct {
+	io.ReadCloser
+	rt *observingRT
+}
+
+func (b *observingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	atomic.AddInt64(&b.rt.bodyRead, int64(n))
+	return n, err
+}
+
+func (b *observingBody) Close() error {
+	atomic.StoreInt32(&b.rt.closed, 1)
+	return b.ReadCloser.Close()
+}
+
 // TestGCSDownloadStreamsSequentially covers "Output precedes complete
 // input": a server that flushes a first piece and withholds the rest
 // of the same response until the destination receives bytes must
@@ -466,7 +510,8 @@ func TestGCSDownloadCopyBoundaries(t *testing.T) {
 			}
 			srv := httptest.NewServer(fake)
 			t.Cleanup(srv.Close)
-			client := newTestGCSClient(t, srv.URL, nil)
+			rt := &observingRT{inner: NewUploadGuardedTransport()}
+			client := newTestGCSClient(t, srv.URL, rt)
 			repo := NewGCSObjectRepository(client, "test-bucket")
 
 			dest := &countingWriterAt{inner: newInMemoryWriterAt(int64(c.size))}
@@ -478,6 +523,9 @@ func TestGCSDownloadCopyBoundaries(t *testing.T) {
 			}
 			if c.size == 0 && dest.calls != 0 {
 				t.Errorf("empty object made %d destination writes, want 0", dest.calls)
+			}
+			if !rt.wasClosed() {
+				t.Error("Download succeeded without closing the reader")
 			}
 		})
 	}
@@ -544,7 +592,8 @@ func TestGCSDownloadDestinationFailure(t *testing.T) {
 		fake := &gcsReadFake{data: data, generation: 1}
 		srv := httptest.NewServer(fake)
 		t.Cleanup(srv.Close)
-		client := newTestGCSClient(t, srv.URL, nil)
+		rt := &observingRT{inner: NewUploadGuardedTransport()}
+		client := newTestGCSClient(t, srv.URL, rt)
 		repo := NewGCSObjectRepository(client, "test-bucket")
 
 		wantErr := errors.New("simulated destination failure")
@@ -554,18 +603,25 @@ func TestGCSDownloadDestinationFailure(t *testing.T) {
 		if !errors.Is(err, wantErr) {
 			t.Errorf("Download error = %v, want it to wrap %v", err, wantErr)
 		}
+		if !rt.wasClosed() {
+			t.Error("a destination write failure must still close the reader before Download returns")
+		}
 	})
 
 	t.Run("short write with nil error", func(t *testing.T) {
 		fake := &gcsReadFake{data: data, generation: 1}
 		srv := httptest.NewServer(fake)
 		t.Cleanup(srv.Close)
-		client := newTestGCSClient(t, srv.URL, nil)
+		rt := &observingRT{inner: NewUploadGuardedTransport()}
+		client := newTestGCSClient(t, srv.URL, rt)
 		repo := NewGCSObjectRepository(client, "test-bucket")
 
 		err := repo.Download(context.Background(), "test-key", shortWriterAt{})
 		if !errors.Is(err, io.ErrShortWrite) {
 			t.Errorf("Download error = %v, want errors.Is(_, io.ErrShortWrite)", err)
+		}
+		if !rt.wasClosed() {
+			t.Error("a short-write failure must still close the reader before Download returns")
 		}
 	})
 }
@@ -1016,7 +1072,8 @@ func TestGCSDownloadRejectsUnpinnedReader(t *testing.T) {
 			}
 			srv := httptest.NewServer(http.HandlerFunc(handler))
 			t.Cleanup(srv.Close)
-			client := newTestGCSClient(t, srv.URL, nil)
+			rt := &observingRT{inner: NewUploadGuardedTransport()}
+			client := newTestGCSClient(t, srv.URL, rt)
 			repo := NewGCSObjectRepository(client, "test-bucket")
 
 			dest := &countingWriterAt{inner: newInMemoryWriterAt(int64(len(data)))}
@@ -1029,6 +1086,9 @@ func TestGCSDownloadRejectsUnpinnedReader(t *testing.T) {
 			}
 			if got := atomic.LoadInt32(&reqs); got != 1 {
 				t.Errorf("server received %d requests, want exactly 1 (no retry against latest)", got)
+			}
+			if got := rt.bytesRead(); got != 0 {
+				t.Errorf("adapter consumed %d body bytes before rejecting the unpinned reader, want 0", got)
 			}
 		})
 	}
