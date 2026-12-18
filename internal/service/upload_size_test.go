@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -180,27 +181,102 @@ func TestUploadRejectsUnrepresentableShardSize(t *testing.T) {
 	}
 }
 
+// onceFailingRepo wraps a *sizeRecordingRepo, deterministically failing
+// exactly the first Upload call that any instance sharing once
+// observes - regardless of which shard or bucket it lands on - and
+// succeeding for every other call, including the rest of that same
+// attempt and the whole retry. This forces exactly one retryable
+// failure without any sleep-based timing: whichever shard's goroutine
+// happens to call Upload first "wins" the once.Do race, but that one
+// failure is itself guaranteed, deterministically, to happen exactly
+// once and during the first attempt (the retry loop never starts a
+// second attempt until the first one has already finished failing).
+// The failing call's size is still recorded, so every attempt's exact
+// size - including the one that fails - can be checked.
+type onceFailingRepo struct {
+	*sizeRecordingRepo
+	once *sync.Once
+}
+
+func (r *onceFailingRepo) Upload(ctx context.Context, key string, rd io.Reader, options objectstore.UploadOptions) (string, error) {
+	failThisCall := false
+	r.once.Do(func() { failThisCall = true })
+	if failThisCall {
+		r.mu.Lock()
+		r.sizes[key] = options.Size
+		r.mu.Unlock()
+		io.Copy(io.Discard, rd)
+		return "", errors.New("simulated transient failure")
+	}
+	return r.sizeRecordingRepo.Upload(ctx, key, rd, options)
+}
+
+// resettableProgress is an UploadParams.Progress that counts bytes and,
+// separately, how many times Reset was called - so a test can assert
+// progress was actually reset between retry attempts instead of only
+// inferring it.
+type resettableProgress struct {
+	mu             sync.Mutex
+	written, reset int
+}
+
+func (p *resettableProgress) Write(b []byte) (int, error) {
+	p.mu.Lock()
+	p.written += len(b)
+	p.mu.Unlock()
+	return len(b), nil
+}
+
+func (p *resettableProgress) Reset() {
+	p.mu.Lock()
+	p.reset++
+	p.mu.Unlock()
+}
+
+// uploadIDFromShardKey extracts the upload_id segment from a shard key
+// of the form "<prefix>/<fileName>/<uploadID>/shard_<i>" - valid for
+// any prefix/fileName pair that is itself a single path segment, as
+// used by this test's own key.
+func uploadIDFromShardKey(key string) string {
+	parts := strings.Split(key, "/")
+	return parts[len(parts)-2]
+}
+
 // TestUploadSizeSurvivesRetries covers "Size is consistent across
-// retries": a tiny file's first attempt fails transiently (one bucket
-// briefly unavailable) and a later attempt succeeds. Every Upload call
-// recorded across both attempts - the failed first attempt's and the
-// successful retry's, each under its own fresh upload_id - must carry
-// exactly the same framed length, since the source file's content and
-// coding shape never change between attempts.
+// retries": a tiny file's first attempt fails transiently (exactly one
+// shard Upload call, deterministically, via onceFailingRepo - not a
+// sleep-based toggle) and the retry succeeds. It asserts every part of
+// that scenario's THEN: a retry actually happened, each attempt used
+// its own fresh upload_id, progress was reset between attempts,
+// cleanup of the failed attempt's shards ran before the retry, and the
+// exact framed size was forwarded on every attempt, including the one
+// that failed.
 func TestUploadSizeSurvivesRetries(t *testing.T) {
-	withUploadRetryBackoff(t, func(int) time.Duration { return 20 * time.Millisecond })
-	fileService, stores := newSizeRecordingFileService(t, "bucket-a", "bucket-b", "bucket-c")
-	ctx := context.Background()
+	withUploadRetryBackoff(t, func(int) time.Duration { return 0 })
 
-	stores["bucket-b"].SetFailing(true)
-	go func() {
-		time.Sleep(5 * time.Millisecond)
-		stores["bucket-b"].SetFailing(false)
-	}()
+	registry := placement.NewBucketRegistry()
+	stores := map[string]*sizeRecordingRepo{}
+	var once sync.Once
+	for i, name := range []string{"bucket-a", "bucket-b", "bucket-c"} {
+		storageType := "s3"
+		if i%2 == 1 {
+			storageType = "gcs"
+		}
+		base := newSizeRecordingRepo(name, storageType)
+		stores[name] = base
+		wrapped := &onceFailingRepo{sizeRecordingRepo: base, once: &once}
+		if err := registry.RegisterBucket(name, wrapped); err != nil {
+			t.Fatalf("register bucket %s: %v", name, err)
+		}
+	}
+	fileService := NewFileService(registry, newMemMetadataRepo(), placement.RoundRobinStrategy)
 
+	progress := &resettableProgress{}
 	p := testParams()
+	p.Progress = progress
 	data := makeTestData(700)
 	key := "unittest/size-survives-retries.bin"
+	ctx := context.Background()
 
 	if err := fileService.UploadFile(ctx, key, tempFileWithData(t, data), p); err != nil {
 		t.Fatalf("UploadFile: %v", err)
@@ -215,24 +291,62 @@ func TestUploadSizeSurvivesRetries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ObjectSize: %v", err)
 	}
-
 	total := p.DataShards + p.ParityShards
-	seen := 0
+
+	// Group every recorded Upload call (successful or not, across both
+	// attempts) by its embedded upload_id, checking the exact size on
+	// every single one along the way.
+	byUploadID := map[string][]string{}
 	for _, store := range stores {
 		store.mu.Lock()
 		for key, size := range store.sizes {
-			seen++
+			id := uploadIDFromShardKey(key)
+			byUploadID[id] = append(byUploadID[id], key)
 			if size == nil || *size != wantSize {
 				t.Errorf("key %s: recorded options.Size = %v, want %d", key, size, wantSize)
 			}
 		}
 		store.mu.Unlock()
 	}
-	// The successful (second) attempt alone writes `total` distinct
-	// shard keys, under its own fresh upload_id - so this holds
-	// regardless of how many of the failed first attempt's calls
-	// happened to be recorded before it was cancelled.
-	if seen < total {
-		t.Errorf("recorded %d Upload calls across both attempts, want at least %d", seen, total)
+
+	// A retry actually happened, each attempt under its own fresh
+	// upload_id: at least two distinct upload_ids were recorded, and
+	// the metadata's own upload_id - the successful attempt - is one
+	// of them, with exactly one recorded call per shard.
+	if len(byUploadID) < 2 {
+		t.Fatalf("recorded %d distinct upload_id(s) across all Upload calls, want at least 2 (a retry must have happened)", len(byUploadID))
+	}
+	finalKeys, ok := byUploadID[meta.UploadID]
+	if !ok {
+		t.Fatalf("metadata's upload_id %s was never recorded by any Upload call", meta.UploadID)
+	}
+	if len(finalKeys) != total {
+		t.Errorf("final attempt %s recorded %d Upload call(s), want %d (one per shard)", meta.UploadID, len(finalKeys), total)
+	}
+
+	// Cleanup of the failed attempt ran before the retry: none of any
+	// earlier (non-final) attempt's shard keys remain stored anywhere,
+	// checked with no WaitForCleanup call - a retried attempt's
+	// cleanup runs synchronously before the next attempt starts (see
+	// cleanupFailedUploadNow), not in the background after UploadFile
+	// has already returned.
+	for id, keys := range byUploadID {
+		if id == meta.UploadID {
+			continue
+		}
+		for _, key := range keys {
+			for bucketName, store := range stores {
+				if store.Has(key) {
+					t.Errorf("failed attempt %s's shard %s is still stored in bucket %s after a successful retry: cleanup did not run before the retry", id, key, bucketName)
+				}
+			}
+		}
+	}
+
+	// Progress reset once per attempt (UploadFile resets at the start
+	// of every attempt, including the first) - two attempts here, so
+	// exactly two resets, not merely "at least one".
+	if progress.reset != 2 {
+		t.Errorf("progress was reset %d time(s), want exactly 2 (once per attempt)", progress.reset)
 	}
 }
