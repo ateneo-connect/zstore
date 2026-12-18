@@ -212,13 +212,21 @@ func TestS3StreamDownloadUsesOneGetObject(t *testing.T) {
 		t.Errorf("peak simultaneously in-flight data requests = %d, want exactly 1", peak)
 	}
 
+	// The spec fixes this bound at 32768 bytes, independent of
+	// whatever downloadCopyBufferSize happens to be set to; also pin
+	// the constant itself, so a future change to it cannot silently
+	// raise the bound this scenario actually requires.
+	const maxWrite = 32768
+	if downloadCopyBufferSize != maxWrite {
+		t.Errorf("downloadCopyBufferSize = %d, want %d", downloadCopyBufferSize, maxWrite)
+	}
 	var wantOffset int64
 	for _, call := range dest.Writes() {
 		if call.off != wantOffset {
 			t.Errorf("write at offset %d, want %d (strictly increasing, contiguous)", call.off, wantOffset)
 		}
-		if call.n > downloadCopyBufferSize {
-			t.Errorf("write of %d bytes exceeds downloadCopyBufferSize (%d)", call.n, downloadCopyBufferSize)
+		if call.n > maxWrite {
+			t.Errorf("write of %d bytes exceeds %d", call.n, maxWrite)
 		}
 		wantOffset += int64(call.n)
 	}
