@@ -20,6 +20,7 @@ import (
 	"unsafe"
 
 	"cloud.google.com/go/storage"
+	"google.golang.org/api/googleapi"
 )
 
 // gcsReadRequest records one request a gcsReadFake received against a
@@ -1516,6 +1517,50 @@ func TestGCSDownloadClassifiesSDKFailures(t *testing.T) {
 		}
 		if got := atomic.LoadInt32(&reqs); got != 0 {
 			t.Errorf("server received %d requests for an already-canceled context, want 0", got)
+		}
+	})
+
+	t.Run("body consumption/reopen failure classifies permanent", func(t *testing.T) {
+		data := bigPayload(2 * gcsDownloadBufferSize)
+		fake := &gcsReadFake{data: data, generation: 42}
+		fake.respond = func(n int, w http.ResponseWriter, r *http.Request) bool {
+			if n == 1 {
+				writeTruncated(w, data, gcsDownloadBufferSize, 42)
+				return true
+			}
+			// The reopen itself fails with a permanent status.
+			w.WriteHeader(http.StatusForbidden)
+			return true
+		}
+		srv := httptest.NewServer(fake)
+		t.Cleanup(srv.Close)
+		client := newTestGCSClient(t, srv.URL, nil)
+		repo := NewGCSObjectRepository(client, "test-bucket")
+
+		err := repo.Download(context.Background(), "test-key", newInMemoryWriterAt(int64(len(data))))
+		if err == nil {
+			t.Fatal("expected a body-reopen failure")
+		}
+		if !errors.Is(err, ErrPermanent) {
+			t.Errorf("err = %v, want errors.Is(_, ErrPermanent) for a 403 reopen", err)
+		}
+	})
+
+	t.Run("reader Close failure classifies permanent", func(t *testing.T) {
+		data := bigPayload(2000)
+		rt := &faultyBodyRT{inner: NewUploadGuardedTransport(), onlyRequest: 1, closeErr: &googleapi.Error{Code: 403}}
+		fake := &gcsReadFake{data: data, generation: 1}
+		srv := httptest.NewServer(fake)
+		t.Cleanup(srv.Close)
+		client := newTestGCSClient(t, srv.URL, rt)
+		repo := NewGCSObjectRepository(client, "test-bucket")
+
+		err := repo.Download(context.Background(), "test-key", newInMemoryWriterAt(int64(len(data))))
+		if err == nil {
+			t.Fatal("expected a reader-close failure")
+		}
+		if !errors.Is(err, ErrPermanent) {
+			t.Errorf("err = %v, want errors.Is(_, ErrPermanent) for a 403 Close failure", err)
 		}
 	})
 }
