@@ -39,6 +39,12 @@ type gcsResumableUploadFake struct {
 	// I/O on it), so the test itself closes this once it no longer
 	// needs the fake to keep blocking, rather than relying on that.
 	blockChunks chan struct{}
+	// chunkBlocked, if non-nil, is closed the first time a chunk
+	// request actually reaches the blockChunks gate - letting a test
+	// wait for a real in-flight chunk request before acting, instead
+	// of sleeping a guessed duration.
+	chunkBlocked     chan struct{}
+	chunkBlockedOnce sync.Once
 
 	mu              sync.Mutex
 	initiateCalls   int
@@ -82,6 +88,9 @@ func (f *gcsResumableUploadFake) ServeHTTP(w http.ResponseWriter, r *http.Reques
 	}
 
 	if f.blockChunks != nil {
+		if f.chunkBlocked != nil {
+			f.chunkBlockedOnce.Do(func() { close(f.chunkBlocked) })
+		}
 		<-f.blockChunks
 		return
 	}
@@ -246,6 +255,7 @@ func TestGCSUploadHTTPCancellationDoesNotCommit(t *testing.T) {
 
 	fake := newGCSResumableUploadFake()
 	fake.blockChunks = make(chan struct{})
+	fake.chunkBlocked = make(chan struct{})
 	repo := newGCSUploadFakeRepo(t, fake, chunkSize, 0)
 	// Registered after newGCSUploadFakeRepo's own t.Cleanup(srv.Close)
 	// - Cleanup runs LIFO - so this unblocks the fake's handler before
@@ -259,7 +269,11 @@ func TestGCSUploadHTTPCancellationDoesNotCommit(t *testing.T) {
 		done <- err
 	}()
 
-	time.Sleep(200 * time.Millisecond)
+	select {
+	case <-fake.chunkBlocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for a chunk request to actually reach the fake")
+	}
 	cancel()
 
 	select {
