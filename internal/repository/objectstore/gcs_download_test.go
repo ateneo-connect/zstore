@@ -232,6 +232,32 @@ func gzipCompress(t *testing.T, data []byte) []byte {
 	return buf.Bytes()
 }
 
+// gzipCompressWithFlushPoint compresses first followed by rest as one
+// gzip stream, flushing after first so that prefix is independently
+// decodable (flate.Writer.Flush emits a byte-aligned sync point) -
+// returning the full compressed bytes and the byte offset right after
+// that flush, so a test can serve the stream in two pieces and prove
+// the decoder actually produces output from just the first piece.
+func gzipCompressWithFlushPoint(t *testing.T, first, rest []byte) (compressed []byte, flushOffset int) {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	if _, err := gw.Write(first); err != nil {
+		t.Fatalf("gzip Write: %v", err)
+	}
+	if err := gw.Flush(); err != nil {
+		t.Fatalf("gzip Flush: %v", err)
+	}
+	flushOffset = buf.Len()
+	if _, err := gw.Write(rest); err != nil {
+		t.Fatalf("gzip Write: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip Close: %v", err)
+	}
+	return buf.Bytes(), flushOffset
+}
+
 // countingWriterAt counts WriteAt calls, for asserting an empty object
 // makes no destination write at all.
 type countingWriterAt struct {
@@ -1237,6 +1263,10 @@ func TestGCSDownloadPreservesTranscoding(t *testing.T) {
 			w.Header().Set("X-Goog-Generation", "1")
 			w.Header().Set("Content-Encoding", "gzip")
 			w.Header().Set("X-Goog-Stored-Content-Encoding", "gzip")
+			// The real X-Goog-Hash describes the stored (encoded)
+			// bytes, never the decoded output: this header's CRC32C
+			// is of compressed, not data.
+			w.Header().Set("X-Goog-Hash", crc32cHeader(compressed))
 			w.Header().Set("Content-Length", strconv.Itoa(len(compressed)))
 			w.WriteHeader(http.StatusOK)
 			w.Write(compressed)
@@ -1253,6 +1283,105 @@ func TestGCSDownloadPreservesTranscoding(t *testing.T) {
 		}
 		if !bytes.Equal(dest.Bytes(), data) {
 			t.Error("destination bytes do not match the decoded object")
+		}
+	})
+
+	t.Run("transport-decoded gzip produces output before full input", func(t *testing.T) {
+		data := bigPayload(50000)
+		half := len(data) / 2
+		compressed, flushOffset := gzipCompressWithFlushPoint(t, data[:half], data[half:])
+		release := make(chan struct{})
+		fake := &gcsReadFake{}
+		fake.respond = func(n int, w http.ResponseWriter, r *http.Request) bool {
+			w.Header().Set("X-Goog-Generation", "1")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("X-Goog-Stored-Content-Encoding", "gzip")
+			w.Header().Set("Content-Length", strconv.Itoa(len(compressed)))
+			w.WriteHeader(http.StatusOK)
+			w.Write(compressed[:flushOffset])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-release
+			w.Write(compressed[flushOffset:])
+			return true
+		}
+		srv := httptest.NewServer(fake)
+		t.Cleanup(srv.Close)
+		client := newTestGCSClient(t, srv.URL, nil)
+		repo := NewGCSObjectRepository(client, "test-bucket")
+
+		dest := &signalingWriterAt{inner: newInMemoryWriterAt(int64(len(data))), firstWrite: make(chan struct{})}
+		done := make(chan error, 1)
+		go func() { done <- repo.Download(context.Background(), "test-key", dest) }()
+
+		select {
+		case <-dest.firstWrite:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Download never wrote a first piece while the rest of the compressed response was withheld")
+		}
+
+		close(release)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Download: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Download did not return after the gate was released")
+		}
+		if !bytes.Equal(dest.inner.Bytes(), data) {
+			t.Error("destination bytes do not match the decoded object")
+		}
+	})
+
+	t.Run("cancellation during gzip body consumption closes the reader", func(t *testing.T) {
+		data := bigPayload(50000)
+		half := len(data) / 2
+		compressed, flushOffset := gzipCompressWithFlushPoint(t, data[:half], data[half:])
+		block := make(chan struct{})
+		fake := &gcsReadFake{}
+		fake.respond = func(n int, w http.ResponseWriter, r *http.Request) bool {
+			w.Header().Set("X-Goog-Generation", "1")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("X-Goog-Stored-Content-Encoding", "gzip")
+			w.Header().Set("Content-Length", strconv.Itoa(len(compressed)))
+			w.WriteHeader(http.StatusOK)
+			w.Write(compressed[:flushOffset])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-block
+			return true
+		}
+		srv := httptest.NewServer(fake)
+		t.Cleanup(func() { close(block); srv.Close() })
+		rt := &observingRT{inner: NewUploadGuardedTransport()}
+		client := newTestGCSClient(t, srv.URL, rt)
+		repo := NewGCSObjectRepository(client, "test-bucket")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		dest := &signalingWriterAt{inner: newInMemoryWriterAt(int64(len(data))), firstWrite: make(chan struct{})}
+		done := make(chan error, 1)
+		go func() { done <- repo.Download(ctx, "test-key", dest) }()
+
+		select {
+		case <-dest.firstWrite:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for the first destination write")
+		}
+		cancel()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("err = %v, want errors.Is(err, context.Canceled)", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Download did not return promptly after cancellation")
+		}
+		if !rt.wasClosed() {
+			t.Error("cancellation during gzip body consumption must close the reader before Download returns")
 		}
 	})
 
