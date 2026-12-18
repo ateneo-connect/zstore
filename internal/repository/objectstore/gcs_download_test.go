@@ -369,6 +369,13 @@ type observingRT struct {
 	inner    http.RoundTripper
 	bodyRead int64
 	closed   int32
+	// splitEOF, if true, turns every (n>0, io.EOF) read this body
+	// delivers into (n, nil) immediately followed by a separate
+	// (0, io.EOF) read - the shape a premature "stop once every
+	// declared byte is seen" bug would miss, since net/http otherwise
+	// always returns a known-Content-Length body's final bytes
+	// together with io.EOF in one Read call.
+	splitEOF bool
 }
 
 func (rt *observingRT) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -390,12 +397,20 @@ func (rt *observingRT) bytesRead() int64 {
 
 type observingBody struct {
 	io.ReadCloser
-	rt *observingRT
+	rt         *observingRT
+	pendingEOF bool
 }
 
 func (b *observingBody) Read(p []byte) (int, error) {
+	if b.pendingEOF {
+		return 0, io.EOF
+	}
 	n, err := b.ReadCloser.Read(p)
 	atomic.AddInt64(&b.rt.bodyRead, int64(n))
+	if b.rt.splitEOF && err == io.EOF && n > 0 {
+		b.pendingEOF = true
+		return n, nil
+	}
 	return n, err
 }
 
@@ -1142,6 +1157,33 @@ func TestGCSDownloadVerifiesCRC32C(t *testing.T) {
 		err := repo.Download(context.Background(), "test-key", newInMemoryWriterAt(int64(len(data))))
 		if err == nil {
 			t.Fatal("expected a CRC mismatch error")
+		}
+	})
+
+	t.Run("corruption is still caught when EOF arrives on a separate read", func(t *testing.T) {
+		// With a known Content-Length, net/http always returns the
+		// final bytes together with io.EOF in one Read call, so the
+		// final-chunk CRC check already fires inline above without
+		// needing to loop again. That shape alone cannot distinguish
+		// "read through SDK EOF" from "stop once every declared byte
+		// is written": splitting the last (n, io.EOF) into (n, nil)
+		// then a separate (0, io.EOF) forces a further adapter Read
+		// call - the one a premature-stop bug would skip - and that
+		// is exactly where this exact-buffer-multiple corruption
+		// would otherwise go undetected.
+		data := bigPayload(3 * gcsDownloadBufferSize)
+		corrupted := append([]byte{}, data...)
+		corrupted[0] ^= 0xFF
+		fake := &gcsReadFake{data: data, generation: 1, crc: crc32cHeader(corrupted)}
+		srv := httptest.NewServer(fake)
+		t.Cleanup(srv.Close)
+		rt := &observingRT{inner: NewUploadGuardedTransport(), splitEOF: true}
+		client := newTestGCSClient(t, srv.URL, rt)
+		repo := NewGCSObjectRepository(client, "test-bucket")
+
+		err := repo.Download(context.Background(), "test-key", newInMemoryWriterAt(int64(len(data))))
+		if err == nil {
+			t.Fatal("corrupted exact-buffer-multiple body accepted: Download stopped before SDK EOF/CRC check")
 		}
 	})
 
