@@ -702,10 +702,10 @@ func TestGCSDownloadCancellationClosesReader(t *testing.T) {
 	})
 
 	t.Run("blocked open", func(t *testing.T) {
+		started := make(chan struct{})
 		block := make(chan struct{})
-		var reqs int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			atomic.AddInt32(&reqs, 1)
+			close(started)
 			<-block
 		}))
 		t.Cleanup(func() { close(block); srv.Close() })
@@ -716,9 +716,10 @@ func TestGCSDownloadCancellationClosesReader(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- repo.Download(ctx, "test-key", newInMemoryWriterAt(0)) }()
 
-		deadline := time.Now().Add(5 * time.Second)
-		for atomic.LoadInt32(&reqs) < 1 && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for the open request to reach the server")
 		}
 		cancel()
 
@@ -734,7 +735,6 @@ func TestGCSDownloadCancellationClosesReader(t *testing.T) {
 
 	t.Run("active body", func(t *testing.T) {
 		data := bigPayload(5000)
-		started := make(chan struct{})
 		block := make(chan struct{})
 		handler := func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Goog-Generation", "1")
@@ -744,22 +744,30 @@ func TestGCSDownloadCancellationClosesReader(t *testing.T) {
 			if f, ok := w.(http.Flusher); ok {
 				f.Flush()
 			}
-			close(started)
 			<-block
 		}
 		srv := httptest.NewServer(http.HandlerFunc(handler))
 		t.Cleanup(func() { close(block); srv.Close() })
-		client := newTestGCSClient(t, srv.URL, nil)
+		rt := &observingRT{inner: NewUploadGuardedTransport()}
+		client := newTestGCSClient(t, srv.URL, rt)
 		repo := NewGCSObjectRepository(client, "test-bucket")
 
 		ctx, cancel := context.WithCancel(context.Background())
+		// Sync on the first destination write, not the server having
+		// flushed something: a flushed response can still be in
+		// flight when the server-side handler observes it, so the
+		// client may not yet have parsed response headers - canceling
+		// at that point could land in NewReader's open instead of
+		// active body consumption. The first WriteAt only happens
+		// once the adapter has actually read a body byte.
+		dest := &signalingWriterAt{inner: newInMemoryWriterAt(int64(len(data))), firstWrite: make(chan struct{})}
 		done := make(chan error, 1)
-		go func() { done <- repo.Download(ctx, "test-key", newInMemoryWriterAt(int64(len(data)))) }()
+		go func() { done <- repo.Download(ctx, "test-key", dest) }()
 
 		select {
-		case <-started:
+		case <-dest.firstWrite:
 		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for the response body to start streaming")
+			t.Fatal("timed out waiting for the first destination write")
 		}
 		cancel()
 
@@ -771,11 +779,16 @@ func TestGCSDownloadCancellationClosesReader(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("Download did not return promptly after cancellation")
 		}
+		if !rt.wasClosed() {
+			t.Error("cancellation during an active body must close the reader before Download returns")
+		}
 	})
 
 	t.Run("SDK-recovery cancellation", func(t *testing.T) {
 		data := bigPayload(5000)
 		var reqs int32
+		reopenBlocked := make(chan struct{})
+		var reopenBlockedOnce sync.Once
 		block := make(chan struct{})
 		handler := func(w http.ResponseWriter, r *http.Request) {
 			n := atomic.AddInt32(&reqs, 1)
@@ -784,6 +797,7 @@ func TestGCSDownloadCancellationClosesReader(t *testing.T) {
 				writeTruncated(w, data, 1, 0)
 				return
 			}
+			reopenBlockedOnce.Do(func() { close(reopenBlocked) })
 			<-block
 		}
 		srv := httptest.NewServer(http.HandlerFunc(handler))
@@ -795,14 +809,11 @@ func TestGCSDownloadCancellationClosesReader(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- repo.Download(ctx, "test-key", newInMemoryWriterAt(int64(len(data)))) }()
 
-		deadline := time.Now().Add(5 * time.Second)
-		for atomic.LoadInt32(&reqs) < 2 && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
+		select {
+		case <-reopenBlocked:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for the SDK's reopen request to reach the server")
 		}
-		if atomic.LoadInt32(&reqs) < 2 {
-			t.Fatal("timed out waiting for the SDK's reopen request")
-		}
-		time.Sleep(100 * time.Millisecond)
 		cancel()
 
 		select {
