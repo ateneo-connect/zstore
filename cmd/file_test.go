@@ -1408,12 +1408,49 @@ func (f *fakeRawUploader) UploadToRepository(ctx context.Context, bucketName, ke
 	return f.fn(ctx, bucketName, key, reader, providerType, region, options)
 }
 
+// countingProgressBar is a progressCloser that counts the bytes it
+// receives and how many times Finish/Exit were called, for a test
+// asserting that only a non-quiet upload actually wraps its source
+// with a counting progress writer.
+type countingProgressBar struct {
+	mu              sync.Mutex
+	written         int
+	finishes, exits int
+}
+
+func (b *countingProgressBar) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	b.written += len(p)
+	b.mu.Unlock()
+	return len(p), nil
+}
+
+func (b *countingProgressBar) Finish() error {
+	b.mu.Lock()
+	b.finishes++
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *countingProgressBar) Exit() error {
+	b.mu.Lock()
+	b.exits++
+	b.mu.Unlock()
+	return nil
+}
+
 // TestRawUploadPassesKnownSizeWithAndWithoutProgress covers "Quiet and
 // visible progress receive the same length" and "Empty raw file":
 // upload-raw must obtain a regular source file's size before wrapping
 // it for progress, and forward that exact byte count - including zero
 // for an empty file - to raw service identically whether or not a
-// progress bar is shown, for both supported provider URLs.
+// progress bar is shown, for both supported provider URLs. It also
+// covers the same scenario's "only the non-quiet reader counts
+// progress": a real (non-substituted-to-always-be-non-nil) progressCloser
+// double is installed per call, exactly mirroring newProgressBar's own
+// nil-for-quiet behavior, so a quiet upload that still produced a
+// counting bar - or a visible upload whose bar never actually saw the
+// bytes - would be caught here.
 func TestRawUploadPassesKnownSizeWithAndWithoutProgress(t *testing.T) {
 	cases := []struct {
 		name string
@@ -1432,9 +1469,22 @@ func TestRawUploadPassesKnownSizeWithAndWithoutProgress(t *testing.T) {
 				t.Fatalf("WriteFile: %v", err)
 			}
 
+			orig := newProgressBarFn
+			t.Cleanup(func() { newProgressBarFn = orig })
+
 			var sizes []*int64
 			var bodies [][]byte
+			var bars []*countingProgressBar // bars[i] stays nil for the quiet call
 			for _, quiet := range []bool{false, true} {
+				var bar *countingProgressBar
+				newProgressBarFn = func(size int64, q bool, description string) progressCloser {
+					if q {
+						return nil
+					}
+					bar = &countingProgressBar{}
+					return bar
+				}
+
 				uploader := &fakeRawUploader{fn: func(_ context.Context, _, _ string, reader io.Reader, _ objectstore.RepositoryType, _ string, options objectstore.UploadOptions) error {
 					data, err := io.ReadAll(reader)
 					if err != nil {
@@ -1455,6 +1505,7 @@ func TestRawUploadPassesKnownSizeWithAndWithoutProgress(t *testing.T) {
 				if dest == "" {
 					t.Errorf("runUploadRaw (quiet=%v): expected a non-empty destination on success", quiet)
 				}
+				bars = append(bars, bar)
 			}
 
 			if len(sizes) != 2 || sizes[0] == nil || sizes[1] == nil {
@@ -1465,6 +1516,23 @@ func TestRawUploadPassesKnownSizeWithAndWithoutProgress(t *testing.T) {
 			}
 			if !bytes.Equal(bodies[0], c.body) || !bytes.Equal(bodies[1], c.body) {
 				t.Errorf("uploaded bytes: visible=%q quiet=%q, want both %q", bodies[0], bodies[1], c.body)
+			}
+
+			visibleBar, quietBar := bars[0], bars[1]
+			if visibleBar == nil {
+				t.Fatal("visible-progress mode never created a progress bar")
+			}
+			if visibleBar.written != len(c.body) {
+				t.Errorf("visible-progress bar counted %d bytes, want %d (the source was never actually teed through it)", visibleBar.written, len(c.body))
+			}
+			if visibleBar.finishes != 1 {
+				t.Errorf("visible-progress bar Finish called %d times, want exactly 1", visibleBar.finishes)
+			}
+			if visibleBar.exits != 0 {
+				t.Errorf("visible-progress bar Exit called %d times, want 0 on success", visibleBar.exits)
+			}
+			if quietBar != nil {
+				t.Errorf("quiet mode created a progress bar (counted %d bytes); want none at all", quietBar.written)
 			}
 		})
 	}
