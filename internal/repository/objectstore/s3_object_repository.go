@@ -419,20 +419,31 @@ func (r *S3ObjectRepository) OpenReader(ctx context.Context, key string, offset,
 
 // contentRangeTotal parses the total object size out of a Content-Range
 // header of the form "bytes start-end/total", returning -1 if header is nil
-// or not in that form.
+// or not in that form. Unlike parseContentRange, below, this never requires
+// start to parse: OpenReader only ever needs the total, and S3 may answer a
+// ranged request against a zero-byte object with "bytes */0" - a start that
+// is deliberately not a number.
 func contentRangeTotal(header *string) int64 {
 	if header == nil {
 		return -1
 	}
-	_, total, ok := parseContentRange(*header)
+	_, totalStr, ok := strings.Cut(*header, "/")
 	if !ok {
+		return -1
+	}
+	total, err := strconv.ParseInt(totalStr, 10, 64)
+	if err != nil {
 		return -1
 	}
 	return total
 }
 
 // parseContentRange parses a Content-Range header of the form "bytes
-// start-end/total", returning ok false if header is not in that form.
+// start-end/total" for validateResumedResponse, which needs both the start
+// and the total to compare against the download's own expectations -
+// unlike contentRangeTotal, above, an unparseable start makes the whole
+// header invalid here, since there is nothing useful to compare an unknown
+// start against.
 func parseContentRange(header string) (start, total int64, ok bool) {
 	rangePart, totalStr, ok := strings.Cut(header, "/")
 	if !ok {
