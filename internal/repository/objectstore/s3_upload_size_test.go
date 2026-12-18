@@ -404,6 +404,74 @@ func TestS3SizedUploadEmptyBody(t *testing.T) {
 func TestS3SizedUploadPreservesFailureCleanup(t *testing.T) {
 	const size = int64(32)
 
+	t.Run("caller cancellation on a non-seekable sized body uses a detached cleanup context", func(t *testing.T) {
+		// A barrier, not a sleep: the handler signals partReceived the
+		// moment the first part's request reaches it, and then holds
+		// that request open (via release) until the test has already
+		// canceled ctx - so the cancellation is what actually fails the
+		// transfer, not a server-side error.
+		partReceived := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+
+		cfg := &multipartHandlerConfig{t: t}
+		baseHandler := fakeMultipartHandler(cfg)
+		handler := func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPut && r.URL.Query().Get("partNumber") == "1" {
+				once.Do(func() { close(partReceived) })
+				<-release
+			}
+			baseHandler(w, r)
+		}
+		client, _ := newTestS3Client(t, http.HandlerFunc(handler))
+		repo := NewS3ObjectRepository(client, "test-bucket")
+		repo.runTransfer = scaledTransfer(8, 4)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		pr, pw := io.Pipe()
+		sz := size
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := repo.Upload(ctx, "test-key", pr, UploadOptions{Size: &sz})
+			errCh <- err
+		}()
+		go func() {
+			pw.Write(make([]byte, size))
+			pw.Close()
+		}()
+
+		select {
+		case <-partReceived:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for the first part request")
+		}
+		cancel()
+		close(release)
+
+		err := <-errCh
+		if err == nil {
+			t.Fatal("expected an error from the canceled upload")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("expected the caller's cancellation cause to remain errors.Is-matchable, got: %v", err)
+		}
+
+		cfg.mu.Lock()
+		defer cfg.mu.Unlock()
+		if len(cfg.abortRequests) != 1 {
+			t.Fatalf("AbortMultipartUpload called %d times, want exactly 1", len(cfg.abortRequests))
+		}
+		if cfg.abortRequests[0].uploadID != fakeUploadID {
+			t.Errorf("abort uploadId = %q, want %q", cfg.abortRequests[0].uploadID, fakeUploadID)
+		}
+		// The abort reaching the server at all proves it ran on a live
+		// (detached) cleanup context, not the caller's own - which is
+		// already canceled by this point: a request built from it
+		// would fail immediately, before ever reaching the server
+		// (net/http checks ctx.Err() before sending), so abortRequests
+		// would stay empty instead of recording exactly one call.
+	})
+
 	t.Run("abort succeeds", func(t *testing.T) {
 		cfg := &multipartHandlerConfig{t: t, failUploadPartNum: 1}
 		client, _ := newTestS3Client(t, fakeMultipartHandler(cfg))
