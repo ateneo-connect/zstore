@@ -155,10 +155,13 @@ func newGCSUploadFakeRepo(t *testing.T, fake *gcsResumableUploadFake, chunkSize 
 // findings against the real pinned SDK and a local resumable fake: one
 // initial request on unconditional initiation failure (no retry), a
 // same-session chunk retry at the same offset after a transient
-// failure, sequential chunk requests, terminal status propagation once
-// a chunk exhausts its retry deadline, and that a copy/source failure
-// cancels instead of committing. Production upload behavior itself is
-// unchanged; this only exercises it against real HTTP.
+// failure, sequential chunk requests, and terminal status propagation
+// once a chunk exhausts its retry deadline - none of these ever
+// commit. Production upload behavior itself is unchanged; this only
+// exercises it against real HTTP. Copy/source-failure cancellation is
+// not exercised here (see the comment at the end of this function);
+// it is covered only by the fake-writer
+// TestUploadViaWriter_CopyErrorCancelsInsteadOfClosing.
 func TestGCSUploadHTTPRetryPhases(t *testing.T) {
 	t.Run("one initial request on unconditional initiation failure", func(t *testing.T) {
 		fake := newGCSResumableUploadFake()
