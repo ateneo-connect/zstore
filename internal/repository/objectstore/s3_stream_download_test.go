@@ -151,16 +151,21 @@ func (w *recordingWriterAt) Writes() []writeRecord {
 // blockingWriterAt wraps a recordingWriterAt, blocking the Nth
 // WriteAt call (1-indexed) until release is closed, and failing with
 // failErr on any call at or after failAt - for exercising
-// pending-write and stop-before-return semantics.
+// pending-write and stop-before-return semantics. If entered is
+// non-nil, it is closed exactly once, right before the blockAt call
+// starts blocking, so a caller can wait for that moment instead of a
+// sleep.
 type blockingWriterAt struct {
 	inner   *recordingWriterAt
 	blockAt int32
 	release chan struct{}
+	entered chan struct{}
 
 	failAt  int32
 	failErr error
 
-	calls int32
+	calls     int32
+	enterOnce sync.Once
 }
 
 func (w *blockingWriterAt) WriteAt(p []byte, off int64) (int, error) {
@@ -169,6 +174,9 @@ func (w *blockingWriterAt) WriteAt(p []byte, off int64) (int, error) {
 		return 0, w.failErr
 	}
 	if w.blockAt != 0 && n == w.blockAt {
+		if w.entered != nil {
+			w.enterOnce.Do(func() { close(w.entered) })
+		}
 		<-w.release
 	}
 	return w.inner.WriteAt(p, off)
@@ -814,7 +822,7 @@ func TestS3StreamDownloadWaitsForDestinationWrites(t *testing.T) {
 	}
 	repo := newStreamDownloadTestClient(t, fake)
 
-	dest := &blockingWriterAt{inner: newRecordingWriterAt(size), blockAt: 1, release: make(chan struct{})}
+	dest := &blockingWriterAt{inner: newRecordingWriterAt(size), blockAt: 1, release: make(chan struct{}), entered: make(chan struct{})}
 
 	done := make(chan error, 1)
 	go func() {
@@ -822,9 +830,18 @@ func TestS3StreamDownloadWaitsForDestinationWrites(t *testing.T) {
 	}()
 
 	select {
+	case <-dest.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the blocked write to be entered")
+	}
+	// Download is synchronously blocked inside this very WriteAt call
+	// on the goroutine that would otherwise return it: once entered
+	// has fired, a non-blocking check is deterministic, not a race
+	// against an arbitrary window.
+	select {
 	case <-done:
 		t.Fatal("Download returned before its blocked write was released")
-	case <-time.After(200 * time.Millisecond):
+	default:
 	}
 
 	close(dest.release)
@@ -867,10 +884,12 @@ func TestS3StreamDownloadStopsOnWriteError(t *testing.T) {
 		t.Errorf("got %d requests, want exactly 1 (no resume after a destination failure)", got)
 	}
 
-	callsAtReturn := atomic.LoadInt32(&dest.calls)
-	time.Sleep(50 * time.Millisecond)
-	if got := atomic.LoadInt32(&dest.calls); got != callsAtReturn {
-		t.Errorf("WriteAt was called %d more time(s) after Download returned", got-callsAtReturn)
+	// Download's writes are synchronous in the calling goroutine (see
+	// its doc comment): nothing else can call WriteAt concurrently, so
+	// the count is already final the instant Download has returned -
+	// no wait is needed to make this check deterministic.
+	if got := atomic.LoadInt32(&dest.calls); got != 1 {
+		t.Errorf("WriteAt was called %d times, want exactly 1 (no further writes after the failing one)", got)
 	}
 }
 
