@@ -48,7 +48,11 @@ func (r *GCSObjectRepository) openWriter(ctx context.Context, key string) gcsWri
 // value uploadWatchdogTransport looks for on every authenticated HTTP
 // request this call issues (see newUploadWatchdogContext); canceling
 // it stops this call without touching the caller's own ctx.
-func (r *GCSObjectRepository) Upload(ctx context.Context, key string, reader io.Reader) (string, error) {
+func (r *GCSObjectRepository) Upload(ctx context.Context, key string, reader io.Reader, options UploadOptions) (string, error) {
+	if err := options.Validate(); err != nil {
+		return "", err
+	}
+
 	log.Debugf("Uploading to GCS: gs://%s/%s", r.bucketName, key)
 
 	guardedCtx, cancel := newUploadWatchdogContext(ctx)

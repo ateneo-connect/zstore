@@ -137,8 +137,13 @@ func (s *Store) checkAvailable(key string) error {
 	return nil
 }
 
-// Upload stores the full contents of r under key.
-func (s *Store) Upload(ctx context.Context, key string, r io.Reader) (string, error) {
+// Upload stores the full contents of r under key. options.Size, if
+// present, is accepted and validated but otherwise ignored: this store
+// needs no size hint to buffer or tune a transfer.
+func (s *Store) Upload(ctx context.Context, key string, r io.Reader, options objectstore.UploadOptions) (string, error) {
+	if err := options.Validate(); err != nil {
+		return "", err
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}

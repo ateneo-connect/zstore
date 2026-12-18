@@ -167,7 +167,8 @@ func flipByteInObject(ctx context.Context, repo objectstore.ObjectRepository, ke
 
 	data[offset] ^= 0x01
 
-	if _, err := repo.Upload(ctx, key, bytes.NewReader(data)); err != nil {
+	size := int64(len(data))
+	if _, err := repo.Upload(ctx, key, bytes.NewReader(data), objectstore.UploadOptions{Size: &size}); err != nil {
 		return fmt.Errorf("upload: %w", err)
 	}
 	return nil

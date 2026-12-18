@@ -7,8 +7,8 @@
 // - No metadata or sharding overhead
 //
 // Key Operations:
-// - UploadToS3/UploadToGCS: Direct upload to storage without sharding
-// - DownloadFromS3/DownloadFromGCS: Direct download from storage without reconstruction
+// - UploadToRepository: Direct upload to storage without sharding
+// - DownloadFromRepository: Direct download from storage without reconstruction
 //
 // Use Cases:
 // - Simple file storage without fault tolerance requirements
@@ -25,13 +25,23 @@ import (
 	"github.com/zzenonn/zstore/internal/repository/objectstore"
 )
 
+// repositoryFactory is the subset of *objectstore.ObjectRepositoryFactory
+// RawFileService needs: a private interface, not the concrete factory
+// type, so a service-package test can supply a neutral recording
+// repository (without any provider SDK import, and without a production
+// provider switch) in place of the real factory, which already satisfies
+// this interface.
+type repositoryFactory interface {
+	CreateRepository(objectstore.BucketConfig) (objectstore.ObjectRepository, error)
+}
+
 // RawFileService provides direct file operations without erasure coding using existing repositories
 type RawFileService struct {
-	factory *objectstore.ObjectRepositoryFactory
+	factory repositoryFactory
 }
 
 // NewRawFileService creates a new RawFileService that uses the repository factory
-func NewRawFileService(factory *objectstore.ObjectRepositoryFactory) *RawFileService {
+func NewRawFileService(factory repositoryFactory) *RawFileService {
 	return &RawFileService{
 		factory: factory,
 	}
@@ -40,7 +50,9 @@ func NewRawFileService(factory *objectstore.ObjectRepositoryFactory) *RawFileSer
 // UploadToRepository uploads a file directly to a repository without
 // erasure coding. reader may already be wrapped with a progress bar by
 // the caller (see cmd's upload-raw, the only caller that shows one).
-func (r *RawFileService) UploadToRepository(ctx context.Context, bucketName, key string, reader io.Reader, providerType objectstore.RepositoryType, region string) error {
+// options is forwarded unchanged to the repository: this service never
+// seeks, counts, buffers, or otherwise interprets it.
+func (r *RawFileService) UploadToRepository(ctx context.Context, bucketName, key string, reader io.Reader, providerType objectstore.RepositoryType, region string, options objectstore.UploadOptions) error {
 	log.Debugf("Uploading raw file %s to bucket %s", key, bucketName)
 
 	// Create repository for this bucket with specified provider type and region
@@ -49,7 +61,7 @@ func (r *RawFileService) UploadToRepository(ctx context.Context, bucketName, key
 		return err
 	}
 
-	_, err = repo.Upload(ctx, key, reader)
+	_, err = repo.Upload(ctx, key, reader, options)
 	return err
 }
 

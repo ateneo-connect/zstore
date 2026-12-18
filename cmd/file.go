@@ -328,7 +328,7 @@ func uploadFile(ctx context.Context, key string, src *os.File, size int64, p ser
 // needs, narrowed to a consumer-defined interface so runUploadRaw can
 // be unit tested against a fake instead of a real S3/GCS backend.
 type rawUploader interface {
-	UploadToRepository(ctx context.Context, bucketName, key string, reader io.Reader, providerType objectstore.RepositoryType, region string) error
+	UploadToRepository(ctx context.Context, bucketName, key string, reader io.Reader, providerType objectstore.RepositoryType, region string, options objectstore.UploadOptions) error
 }
 
 // runUploadRaw implements upload-raw: it parses url and validates the
@@ -377,13 +377,23 @@ func runUploadRaw(ctx context.Context, uploader rawUploader, filePath, url strin
 		return "", fmt.Errorf("stat %s: %w", filePath, err)
 	}
 
+	// A regular file's stat size is a reliable remaining-byte count for
+	// the still-unread reader about to be constructed below; any other
+	// source (FIFO, device) keeps Size absent rather than claiming its
+	// stat size is a trustworthy stream length.
+	var options objectstore.UploadOptions
+	if stat.Mode().IsRegular() {
+		size := stat.Size()
+		options.Size = &size
+	}
+
 	bar := newProgressBarFn(stat.Size(), quiet, "uploading")
 	var src io.Reader = file
 	if bar != nil {
 		src = io.TeeReader(file, bar)
 	}
 
-	if err := uploader.UploadToRepository(ctx, bucket, key, src, providerType, region); err != nil {
+	if err := uploader.UploadToRepository(ctx, bucket, key, src, providerType, region, options); err != nil {
 		if bar != nil {
 			bar.Exit()
 		}

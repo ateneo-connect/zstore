@@ -30,6 +30,7 @@ import (
 	zerrors "github.com/zzenonn/zstore/internal/errors"
 	"github.com/zzenonn/zstore/internal/placement"
 	"github.com/zzenonn/zstore/internal/repository/objectstore"
+	"github.com/zzenonn/zstore/internal/shardobjectformat"
 	"github.com/zzenonn/zstore/internal/striping"
 )
 
@@ -122,6 +123,18 @@ func validateObjectKey(key string) error {
 	return nil
 }
 
+// framedShardSize returns the exact number of bytes upload emits for one
+// shard object of this coding shape and original length, derived with
+// shardobjectformat.ObjectSize on a representative header: header index
+// and upload hash do not affect that size, so every data and parity
+// shard of the same attempt shares this result. The caller propagates
+// any error unwrapped (see shardobjectformat.ObjectSize), preserving its
+// original ErrBadShardHeader classification.
+func framedShardSize(dataShards, parityShards int, blockSize, length int64) (int64, error) {
+	h := shardHeader(dataShards, parityShards, 0, uint32(blockSize), "", length)
+	return shardobjectformat.ObjectSize(h)
+}
+
 // UploadParams carries the knobs for the streaming upload path.
 type UploadParams struct {
 	DataShards   int
@@ -185,6 +198,14 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 	size := stat.Size()
 	if size == 0 {
 		return zerrors.ErrEmptyFile
+	}
+
+	// Checked before any hash worker, encoder construction, metadata
+	// read, or the attempt loop starts: a framed size that cannot be
+	// represented must fail here, not partway into a retry or transfer.
+	shardSize, err := framedShardSize(p.DataShards, p.ParityShards, p.BlockSize, size)
+	if err != nil {
+		return err
 	}
 
 	// Read the existing metadata, if any, so a successful upload can clean
@@ -278,6 +299,7 @@ func (s *FileService) UploadFile(ctx context.Context, key string, f *os.File, p 
 			dataShards:   p.DataShards,
 			parityShards: p.ParityShards,
 			blockSize:    p.BlockSize,
+			shardSize:    shardSize,
 			encoder:      enc,
 			progress:     p.Progress,
 		}
@@ -450,8 +472,13 @@ type uploadMeta struct {
 	length                     int64
 	dataShards, parityShards   int
 	blockSize                  int64
-	encoder                    *striping.Encoder
-	progress                   io.Writer
+	// shardSize is the exact framed byte count every shard of this
+	// attempt emits (see framedShardSize), carried unchanged across
+	// retries since the source file's content never changes between
+	// attempts.
+	shardSize int64
+	encoder   *striping.Encoder
+	progress  io.Writer
 }
 
 // upload encodes and uploads every shard of one attempt: data_shards+
@@ -576,7 +603,8 @@ func (s *FileService) upload(ctx context.Context, m uploadMeta) error {
 		wg.Add(1)
 		go func(i int, key string, repo objectstore.ObjectRepository, pr *io.PipeReader) {
 			defer wg.Done()
-			_, err := repo.Upload(uploadCtx, key, pr)
+			size := m.shardSize
+			_, err := repo.Upload(uploadCtx, key, pr, objectstore.UploadOptions{Size: &size})
 			if err != nil {
 				// Record the cause before closing the pipe: closing first
 				// would let the encoder's blocked Write see io.ErrClosedPipe

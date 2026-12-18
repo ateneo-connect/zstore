@@ -1,6 +1,7 @@
 package objectstore_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -185,8 +186,9 @@ func bigPayload(n int) []byte {
 // observed as the true peak number of simultaneously in-flight
 // UploadPart calls, not the tuning constant - for both a plain
 // file-like seekable reader and a progress-wrapped (non-seekable-
-// looking) reader, without any erasure coding or metadata
-// publication.
+// looking) reader, each forwarding its known size (as cmd's upload-raw
+// does, stating before wrapping), without any erasure coding or
+// metadata publication.
 func TestRawS3UploadUsesRepositoryTuning(t *testing.T) {
 	const partSize = 5 * 1024 * 1024
 	const concurrency = 3
@@ -206,12 +208,13 @@ func TestRawS3UploadUsesRepositoryTuning(t *testing.T) {
 			rawSvc := service.NewRawFileService(factory)
 
 			payload := bigPayload(total)
-			var body io.Reader = strings.NewReader(string(payload))
+			var body io.Reader = bytes.NewReader(payload)
 			if c.wrapTee {
 				body = io.TeeReader(body, io.Discard)
 			}
+			size := int64(total)
 
-			err := rawSvc.UploadToRepository(context.Background(), "test-bucket", "test-key", body, objectstore.S3Type, "us-east-1")
+			err := rawSvc.UploadToRepository(context.Background(), "test-bucket", "test-key", body, objectstore.S3Type, "us-east-1", objectstore.UploadOptions{Size: &size})
 			if err != nil {
 				t.Fatalf("UploadToRepository: %v", err)
 			}

@@ -3,6 +3,7 @@ package memstore
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 
@@ -77,7 +78,7 @@ func TestMemstoreErrorClassification(t *testing.T) {
 	t.Run("bucket outage stays unmarked", func(t *testing.T) {
 		s.SetFailing(true)
 		defer s.SetFailing(false)
-		_, err := s.Upload(context.Background(), "data/file/shard_0", strings.NewReader("x"))
+		_, err := s.Upload(context.Background(), "data/file/shard_0", strings.NewReader("x"), objectstore.UploadOptions{})
 		if errors.Is(err, objectstore.ErrPermanent) {
 			t.Errorf("a bucket outage must not be marked permanent, got %v", err)
 		}
@@ -102,7 +103,7 @@ func TestMemstoreUploadPreservesReaderCauses(t *testing.T) {
 	t.Run("unclassified reader failure stays unmarked", func(t *testing.T) {
 		s := New("bucket", "gcs")
 		cause := errors.New("boom")
-		_, err := s.Upload(context.Background(), "k", &errReader{err: cause})
+		_, err := s.Upload(context.Background(), "k", &errReader{err: cause}, objectstore.UploadOptions{})
 		if !errors.Is(err, cause) {
 			t.Errorf("expected the reader's own cause to survive, got %v", err)
 		}
@@ -114,7 +115,7 @@ func TestMemstoreUploadPreservesReaderCauses(t *testing.T) {
 	t.Run("reader's own permanent marker survives", func(t *testing.T) {
 		s := New("bucket", "s3")
 		cause := objectstore.MarkPermanent(errors.New("boom"))
-		_, err := s.Upload(context.Background(), "k", &errReader{err: cause})
+		_, err := s.Upload(context.Background(), "k", &errReader{err: cause}, objectstore.UploadOptions{})
 		if !errors.Is(err, objectstore.ErrPermanent) {
 			t.Errorf("expected the reader's own permanent marker to survive, got %v", err)
 		}
@@ -124,11 +125,75 @@ func TestMemstoreUploadPreservesReaderCauses(t *testing.T) {
 		s := New("bucket", "s3")
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		_, err := s.Upload(ctx, "k", &errReader{err: context.Canceled})
+		_, err := s.Upload(ctx, "k", &errReader{err: context.Canceled}, objectstore.UploadOptions{})
 		if !errors.Is(err, context.Canceled) {
 			t.Errorf("expected context.Canceled to survive, got %v", err)
 		}
 	})
+}
+
+// TestMemstoreUploadSizeOptions covers "Invalid size is rejected" and
+// "Other providers accept the size option" for the in-memory store: a
+// negative size fails permanently before any read or stored byte, and a
+// known positive, known zero, or absent size all succeed unchanged.
+func TestMemstoreUploadSizeOptions(t *testing.T) {
+	t.Run("negative size rejected before reading", func(t *testing.T) {
+		s := New("bucket", "s3")
+		size := int64(-1)
+		reader := &countingReader{Reader: strings.NewReader("hello")}
+		_, err := s.Upload(context.Background(), "k", reader, objectstore.UploadOptions{Size: &size})
+		if !errors.Is(err, objectstore.ErrPermanent) {
+			t.Errorf("expected ErrPermanent for negative size, got %v", err)
+		}
+		if reader.reads != 0 {
+			t.Errorf("expected no read before the negative-size check, got %d reads", reader.reads)
+		}
+		if s.Has("k") {
+			t.Error("a rejected negative-size upload must not store anything")
+		}
+	})
+
+	t.Run("known, zero and absent sizes are accepted unchanged", func(t *testing.T) {
+		known := int64(5)
+		zero := int64(0)
+		cases := []struct {
+			name string
+			size *int64
+			body string
+		}{
+			{"known positive", &known, "hello"},
+			{"known zero", &zero, ""},
+			{"absent", nil, "hello"},
+		}
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				s := New("bucket", "s3")
+				loc, err := s.Upload(context.Background(), "k", strings.NewReader(c.body), objectstore.UploadOptions{Size: c.size})
+				if err != nil {
+					t.Fatalf("Upload: %v", err)
+				}
+				if loc != "bucket/k" {
+					t.Errorf("location = %q, want %q", loc, "bucket/k")
+				}
+				got, ok := s.Get("k")
+				if !ok || string(got) != c.body {
+					t.Errorf("stored content = %q, ok=%v, want %q", got, ok, c.body)
+				}
+			})
+		}
+	})
+}
+
+// countingReader counts Read calls, for a test asserting Upload rejects
+// a negative size before reading the body at all.
+type countingReader struct {
+	io.Reader
+	reads int
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	r.reads++
+	return r.Reader.Read(p)
 }
 
 type errReader struct{ err error }

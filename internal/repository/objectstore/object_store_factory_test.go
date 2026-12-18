@@ -106,7 +106,7 @@ func TestS3TransferClientPreservesTransportAndChecksumPolicy(t *testing.T) {
 	t.Run("WhenSupported: checksum header present", func(t *testing.T) {
 		client := newClient(aws.RequestChecksumCalculationWhenSupported)
 		repo := NewS3ObjectRepository(client, "test-bucket")
-		if _, err := repo.Upload(context.Background(), "k", strings.NewReader("hello")); err != nil {
+		if _, err := repo.Upload(context.Background(), "k", strings.NewReader("hello"), UploadOptions{}); err != nil {
 			t.Fatalf("Upload: %v", err)
 		}
 		if !hasChecksumHeader(gotHeader) {
@@ -117,7 +117,7 @@ func TestS3TransferClientPreservesTransportAndChecksumPolicy(t *testing.T) {
 	t.Run("WhenRequired: no checksum header without an explicit algorithm", func(t *testing.T) {
 		client := newClient(aws.RequestChecksumCalculationWhenRequired)
 		repo := NewS3ObjectRepository(client, "test-bucket")
-		if _, err := repo.Upload(context.Background(), "k", strings.NewReader("hello")); err != nil {
+		if _, err := repo.Upload(context.Background(), "k", strings.NewReader("hello"), UploadOptions{}); err != nil {
 			t.Fatalf("Upload: %v", err)
 		}
 		if hasChecksumHeader(gotHeader) {

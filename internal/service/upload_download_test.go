@@ -390,7 +390,7 @@ type accessDeniedUploadRepo struct {
 	*memstore.Store
 }
 
-func (r *accessDeniedUploadRepo) Upload(ctx context.Context, key string, rd io.Reader) (string, error) {
+func (r *accessDeniedUploadRepo) Upload(ctx context.Context, key string, rd io.Reader, options objectstore.UploadOptions) (string, error) {
 	return "", objectstore.MarkPermanent(errors.New("simulated access denied"))
 }
 
@@ -465,7 +465,7 @@ type earlyDenyRepo struct {
 	ids   map[string]bool
 }
 
-func (r *earlyDenyRepo) Upload(ctx context.Context, key string, rd io.Reader) (string, error) {
+func (r *earlyDenyRepo) Upload(ctx context.Context, key string, rd io.Reader, options objectstore.UploadOptions) (string, error) {
 	atomic.AddInt32(r.calls, 1)
 	r.mu.Lock()
 	r.ids[strings.Split(key, "/")[2]] = true // <prefix>/<file>/<upload_id>/shard_i
@@ -551,7 +551,7 @@ type countingUploadRepo struct {
 	bytesRead int64
 }
 
-func (r *countingUploadRepo) Upload(ctx context.Context, key string, rd io.Reader) (string, error) {
+func (r *countingUploadRepo) Upload(ctx context.Context, key string, rd io.Reader, options objectstore.UploadOptions) (string, error) {
 	n, err := io.Copy(io.Discard, rd)
 	r.mu.Lock()
 	r.bytesRead += n
@@ -671,7 +671,7 @@ type lenientRepo struct {
 	*memstore.Store
 }
 
-func (r *lenientRepo) Upload(_ context.Context, key string, rd io.Reader) (string, error) {
+func (r *lenientRepo) Upload(_ context.Context, key string, rd io.Reader, options objectstore.UploadOptions) (string, error) {
 	_, _ = io.Copy(io.Discard, rd) // deliberately ignoring any read error
 	return r.Store.GetBucketName() + "/" + key, nil
 }
@@ -866,7 +866,7 @@ type slowConsumerRepo struct {
 	pause time.Duration
 }
 
-func (r *slowConsumerRepo) Upload(ctx context.Context, key string, rd io.Reader) (string, error) {
+func (r *slowConsumerRepo) Upload(ctx context.Context, key string, rd io.Reader, options objectstore.UploadOptions) (string, error) {
 	buf := make([]byte, 256)
 	var all []byte
 	for {
@@ -1966,7 +1966,7 @@ type blockUntilCanceledRepo struct {
 	calls int32
 }
 
-func (r *blockUntilCanceledRepo) Upload(ctx context.Context, key string, rd io.Reader) (string, error) {
+func (r *blockUntilCanceledRepo) Upload(ctx context.Context, key string, rd io.Reader, options objectstore.UploadOptions) (string, error) {
 	atomic.AddInt32(&r.calls, 1)
 	<-ctx.Done()
 	return "", ctx.Err()
