@@ -71,10 +71,26 @@ func newSizeRecordingFileService(t *testing.T, bucketNames ...string) (*FileServ
 	return NewFileService(registry, newMemMetadataRepo(), placement.RoundRobinStrategy), stores
 }
 
+// independentFramedSize computes 36 + ceil(L/(k*B))*(4+B) directly,
+// without calling shardobjectformat.ObjectSize or any other production
+// arithmetic - an oracle independent of the function under test, so a
+// bug inside ObjectSize itself (which framedShardSize calls) cannot
+// hide by producing the same wrong answer both places.
+func independentFramedSize(length int64, dataShards, blockSize int) int64 {
+	stripeBytes := int64(dataShards) * int64(blockSize)
+	stripes := length / stripeBytes
+	if length%stripeBytes != 0 {
+		stripes++
+	}
+	return 36 + stripes*(int64(blockSize)+4)
+}
+
 // assertEveryShardReceivesFramedSize uploads a size-byte file with
 // params p and checks every data and parity shard's Upload call
-// received options.Size equal to the exact framed byte count
-// shardobjectformat.ObjectSize derives for that shard's header.
+// received options.Size equal to both (a) the exact number of bytes
+// the fake repository actually read for that shard - the ground
+// truth, immune to a bug in the production sizing function itself -
+// and (b) 36 + ceil(L/(k*B))*(4+B) computed independently in this test.
 func assertEveryShardReceivesFramedSize(t *testing.T, p UploadParams, size int) {
 	t.Helper()
 	fileService, stores := newSizeRecordingFileService(t, "bucket-a", "bucket-b", "bucket-c")
@@ -90,6 +106,8 @@ func assertEveryShardReceivesFramedSize(t *testing.T, p UploadParams, size int) 
 		t.Fatalf("GetMetadata: %v", err)
 	}
 
+	wantSize := independentFramedSize(int64(size), p.DataShards, int(p.BlockSize))
+
 	total := p.DataShards + p.ParityShards
 	seed := placement.SeedFromUploadID(meta.UploadID)
 	for shard := 0; shard < total; shard++ {
@@ -98,17 +116,24 @@ func assertEveryShardReceivesFramedSize(t *testing.T, p UploadParams, size int) 
 			t.Fatalf("shardBucket: %v", err)
 		}
 		shardKey := domain.ShardKey(meta.Prefix, meta.FileName, meta.UploadID, shard)
-		header := shardHeader(meta.DataShards, meta.ParityShards, shard, uint32(meta.BlockSize), meta.UploadID, meta.OriginalSize)
-		wantSize, err := shardobjectformat.ObjectSize(header)
-		if err != nil {
-			t.Fatalf("ObjectSize: %v", err)
-		}
+
 		got, ok := stores[bucketName].sizeFor(shardKey)
 		if !ok {
 			t.Fatalf("shard %d: no recorded Upload call for key %s", shard, shardKey)
 		}
-		if got == nil || *got != wantSize {
-			t.Errorf("shard %d: options.Size = %v, want %d", shard, got, wantSize)
+		if got == nil {
+			t.Fatalf("shard %d: options.Size was nil, want a known size", shard)
+		}
+
+		stored, ok := stores[bucketName].Get(shardKey)
+		if !ok {
+			t.Fatalf("shard %d: no bytes were ever stored for key %s", shard, shardKey)
+		}
+		if *got != int64(len(stored)) {
+			t.Errorf("shard %d: forwarded options.Size = %d, but the repository actually received %d bytes for that shard", shard, *got, len(stored))
+		}
+		if *got != wantSize {
+			t.Errorf("shard %d: forwarded options.Size = %d, want %d (independent formula)", shard, *got, wantSize)
 		}
 	}
 }
