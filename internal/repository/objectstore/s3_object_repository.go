@@ -80,21 +80,31 @@ func (r *S3ObjectRepository) transfer(ctx context.Context, client transfermanage
 	return r.doTransfer(ctx, client, input)
 }
 
-// doTransfer builds the production transfermanager.Client - the fixed
-// 5 MiB base part size, 5 MiB multipart threshold, concurrency 3,
-// 10,000-part maximum, and the live client's checksum policy - and
-// calls its UploadObject. This is the only place that configures those
-// constants, so every production call (and every test that does not
-// override runTransfer) goes through exactly this construction.
+// productionTransferOptions applies this repository's production
+// transfermanager tuning to o: the fixed 5 MiB base part size, 5 MiB
+// multipart threshold, concurrency 3, 10,000-part maximum, the fixed
+// abort-cleanup FailTimeout, and the live client's checksum policy.
+// doTransfer is the only production caller. Tests call this method
+// directly (see TestS3SizedUploadPartSizingBoundary's "captured
+// production options" subtest) to assert on the exact values
+// production uses, rather than a parallel copy of the same constants
+// that could silently drift from what doTransfer actually configures.
+func (r *S3ObjectRepository) productionTransferOptions(o *transfermanager.Options) {
+	o.PartSizeBytes = uploadPartSize
+	o.Concurrency = uploadConcurrency
+	o.MultipartUploadThreshold = uploadMultipartThreshold
+	o.MaxUploadParts = uploadMaxParts
+	o.FailTimeout = multipartAbortTimeout
+	o.RequestChecksumCalculation = r.client.Options().RequestChecksumCalculation
+}
+
+// doTransfer builds the production transfermanager.Client (see
+// productionTransferOptions) and calls its UploadObject. This is the
+// only place that constructs the production client, so every
+// production call (and every test that does not override runTransfer)
+// goes through exactly this construction.
 func (r *S3ObjectRepository) doTransfer(ctx context.Context, client transfermanager.S3APIClient, input *transfermanager.UploadObjectInput) (*transfermanager.UploadObjectOutput, error) {
-	tm := transfermanager.New(client, func(o *transfermanager.Options) {
-		o.PartSizeBytes = uploadPartSize
-		o.Concurrency = uploadConcurrency
-		o.MultipartUploadThreshold = uploadMultipartThreshold
-		o.MaxUploadParts = uploadMaxParts
-		o.FailTimeout = multipartAbortTimeout
-		o.RequestChecksumCalculation = r.client.Options().RequestChecksumCalculation
-	})
+	tm := transfermanager.New(client, r.productionTransferOptions)
 	return tm.UploadObject(ctx, input)
 }
 

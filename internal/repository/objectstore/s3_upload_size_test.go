@@ -154,8 +154,42 @@ func tmPartSize(n, base, max int64) int64 {
 // against a fake S3 client with test-only base/threshold=8 bytes and a
 // 4-part maximum, for both seekable and non-seekable bodies.
 func TestS3SizedUploadPartSizingBoundary(t *testing.T) {
-	t.Run("production metadata vectors (integer arithmetic only)", func(t *testing.T) {
-		const base, max = int64(uploadPartSize), int64(uploadMaxParts)
+	t.Run("production metadata vectors (captured production options)", func(t *testing.T) {
+		// Capture the exact transfermanager.Options doTransfer itself
+		// configures for every production call - PartSizeBytes,
+		// MultipartUploadThreshold, Concurrency, MaxUploadParts,
+		// FailTimeout and the live client's checksum policy - rather
+		// than re-asserting the package constants in parallel, which
+		// would not notice doTransfer itself drifting from them (see
+		// productionTransferOptions).
+		client, _ := newTestS3Client(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Fatalf("unexpected backend request: %s %s", r.Method, r.URL)
+		}))
+		repo := NewS3ObjectRepository(client, "test-bucket")
+
+		var opts transfermanager.Options
+		repo.productionTransferOptions(&opts)
+
+		if opts.PartSizeBytes != 5242880 {
+			t.Errorf("PartSizeBytes = %d, want 5242880", opts.PartSizeBytes)
+		}
+		if opts.MultipartUploadThreshold != 5242880 {
+			t.Errorf("MultipartUploadThreshold = %d, want 5242880", opts.MultipartUploadThreshold)
+		}
+		if opts.Concurrency != 3 {
+			t.Errorf("Concurrency = %d, want 3", opts.Concurrency)
+		}
+		if opts.MaxUploadParts != 10000 {
+			t.Errorf("MaxUploadParts = %d, want 10000", opts.MaxUploadParts)
+		}
+		if opts.FailTimeout != multipartAbortTimeout {
+			t.Errorf("FailTimeout = %s, want %s", opts.FailTimeout, multipartAbortTimeout)
+		}
+		if opts.RequestChecksumCalculation != client.Options().RequestChecksumCalculation {
+			t.Errorf("RequestChecksumCalculation = %v, want %v (the live client's own policy)", opts.RequestChecksumCalculation, client.Options().RequestChecksumCalculation)
+		}
+
+		base, max := opts.PartSizeBytes, opts.MaxUploadParts
 		cases := []struct {
 			n    int64
 			want int64
