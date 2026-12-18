@@ -519,7 +519,7 @@ func TestS3StreamDownloadRejectsInvalidResume(t *testing.T) {
 		}
 	})
 
-	t.Run("mismatched Content-Range", func(t *testing.T) {
+	t.Run("mismatched Content-Range start", func(t *testing.T) {
 		fake := &streamDownloadFake{t: t}
 		fake.respond = func(n int, w http.ResponseWriter, r *http.Request) {
 			switch n {
@@ -531,6 +531,39 @@ func TestS3StreamDownloadRejectsInvalidResume(t *testing.T) {
 				w.Header().Set("Content-Length", strconv.Itoa(size-splitAt-1))
 				w.WriteHeader(http.StatusPartialContent)
 				w.Write(data[splitAt+1:])
+			default:
+				t.Fatalf("unexpected request %d", n)
+			}
+		}
+		repo := newStreamDownloadTestClient(t, fake)
+
+		dest := newRecordingWriterAt(size)
+		err := repo.Download(context.Background(), "test-key", dest)
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if got := fake.requestCount(); got != 2 {
+			t.Errorf("got %d requests, want exactly 2 (no further request)", got)
+		}
+		if got := dest.Bytes()[splitAt:]; !bytes.Equal(got, make([]byte, size-splitAt)) {
+			t.Error("destination received bytes from the invalid resumed response")
+		}
+	})
+
+	t.Run("mismatched Content-Range total", func(t *testing.T) {
+		fake := &streamDownloadFake{t: t}
+		fake.respond = func(n int, w http.ResponseWriter, r *http.Request) {
+			switch n {
+			case 1:
+				writeInitialResponse(w, data, etag, splitAt)
+			case 2:
+				// Reports the right start but a different total, as if
+				// the object had changed size between requests.
+				const wrongTotal = 2 * size
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", splitAt, size-1, wrongTotal))
+				w.Header().Set("Content-Length", strconv.Itoa(size-splitAt))
+				w.WriteHeader(http.StatusPartialContent)
+				w.Write(data[splitAt:])
 			default:
 				t.Fatalf("unexpected request %d", n)
 			}
