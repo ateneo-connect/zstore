@@ -328,6 +328,23 @@ func (shortWriterAt) WriteAt(p []byte, off int64) (int, error) {
 	return len(p) - 1, nil
 }
 
+// cancelingWriterAt cancels the caller's own context from inside
+// WriteAt, synchronously, before returning its own cause - a failure
+// unrelated to cancellation on its face, so the only way the caller's
+// context cancellation can still show up in Download's returned error
+// is if Download itself joins it in (see joinCtxCause), not because
+// the SDK happened to wrap context.Canceled into some lower-level
+// error on its own.
+type cancelingWriterAt struct {
+	cancel context.CancelFunc
+	err    error
+}
+
+func (w *cancelingWriterAt) WriteAt(p []byte, off int64) (int, error) {
+	w.cancel()
+	return 0, w.err
+}
+
 // faultyBodyRT wraps the *http.Response.Body of every request's
 // response in a faultyBody, letting a test inject a deterministic read
 // or close failure into the real SDK's body-reading code path without
@@ -865,6 +882,35 @@ func TestGCSDownloadCancellationClosesReader(t *testing.T) {
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("Download did not return promptly after cancellation during SDK recovery")
+		}
+	})
+
+	t.Run("caller's own cancellation cause survives a failure unrelated to it", func(t *testing.T) {
+		// Every subtest above cancels from the test's own goroutine,
+		// racing against whatever the real SDK happens to be doing;
+		// in each case the SDK's own error already wraps
+		// context.Canceled on its own, so this cannot distinguish
+		// joinCtxCause actually joining the caller's cause from a
+		// no-op. Cancel synchronously from inside the destination
+		// write instead, so the triggering cause (a plain destination
+		// error) has nothing to do with cancellation on its own.
+		data := bigPayload(5000)
+		fake := &gcsReadFake{data: data, generation: 1}
+		srv := httptest.NewServer(fake)
+		t.Cleanup(srv.Close)
+		client := newTestGCSClient(t, srv.URL, nil)
+		repo := NewGCSObjectRepository(client, "test-bucket")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		writeErr := errors.New("destination failure unrelated to cancellation")
+		dest := &cancelingWriterAt{cancel: cancel, err: writeErr}
+
+		err := repo.Download(ctx, "test-key", dest)
+		if !errors.Is(err, writeErr) {
+			t.Errorf("err = %v, want errors.Is(err, writeErr)", err)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("err = %v, want errors.Is(err, context.Canceled): the caller's own cancellation must still be joined in", err)
 		}
 	})
 }
