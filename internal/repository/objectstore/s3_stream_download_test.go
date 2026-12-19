@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,59 +19,97 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
-// streamRequest records one GetObject request a streamDownloadFake
-// received: its Range and If-Match headers, each "" if absent.
-type streamRequest struct {
-	rangeHeader, ifMatch string
+// s3Request records one HeadObject or GetObject request a
+// streamDownloadFake received: its method, and (for GetObject) its
+// Range and If-Match headers, each "" if absent.
+type s3Request struct {
+	method, rangeHeader, ifMatch string
 }
 
-// streamDownloadFake serves GetObject requests through respond, a
-// per-test callback given the 1-indexed request number, for exercising
-// S3ObjectRepository.Download's one-request-at-a-time streaming and
-// resume behavior against a local server.
+// streamDownloadFake serves HeadObject and ranged GetObject requests
+// for exercising S3ObjectRepository.Download's four-stream behavior
+// against a local server. head handles every HeadObject request; get
+// handles every GetObject request, given the request's own range end
+// (stable across that stream's resumes, since only the start moves)
+// and that end's 1-indexed attempt count.
 type streamDownloadFake struct {
 	t *testing.T
 
-	mu                     sync.Mutex
-	requests               []streamRequest
-	inFlight, peakInFlight int
+	mu                           sync.Mutex
+	requests                     []s3Request
+	getAttemptsByEnd             map[int64]int
+	getInFlight, peakGetInFlight int
 
-	respond func(n int, w http.ResponseWriter, r *http.Request)
+	head func(w http.ResponseWriter, r *http.Request)
+	get  func(end int64, attempt int, w http.ResponseWriter, r *http.Request)
 }
 
 func (f *streamDownloadFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
-	f.requests = append(f.requests, streamRequest{rangeHeader: r.Header.Get("Range"), ifMatch: r.Header.Get("If-Match")})
-	n := len(f.requests)
-	f.inFlight++
-	if f.inFlight > f.peakInFlight {
-		f.peakInFlight = f.inFlight
+	f.requests = append(f.requests, s3Request{method: r.Method, rangeHeader: r.Header.Get("Range"), ifMatch: r.Header.Get("If-Match")})
+	f.mu.Unlock()
+
+	if r.Method == http.MethodHead {
+		f.head(w, r)
+		return
 	}
+
+	_, end, ok := parseRequestRange(r.Header.Get("Range"))
+	if !ok {
+		f.t.Fatalf("GetObject without a parseable Range header: %q", r.Header.Get("Range"))
+	}
+
+	f.mu.Lock()
+	f.getInFlight++
+	if f.getInFlight > f.peakGetInFlight {
+		f.peakGetInFlight = f.getInFlight
+	}
+	f.getAttemptsByEnd[end]++
+	attempt := f.getAttemptsByEnd[end]
 	f.mu.Unlock()
 	defer func() {
 		f.mu.Lock()
-		f.inFlight--
+		f.getInFlight--
 		f.mu.Unlock()
 	}()
-	f.respond(n, w, r)
+
+	f.get(end, attempt, w, r)
 }
 
-func (f *streamDownloadFake) requestCount() int {
+func (f *streamDownloadFake) requests_() []s3Request {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return len(f.requests)
+	return append([]s3Request(nil), f.requests...)
 }
 
-func (f *streamDownloadFake) requestAt(n int) streamRequest {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.requests[n-1]
+func (f *streamDownloadFake) headCount() int {
+	n := 0
+	for _, r := range f.requests_() {
+		if r.method == http.MethodHead {
+			n++
+		}
+	}
+	return n
 }
 
-func (f *streamDownloadFake) peak() int {
+func (f *streamDownloadFake) getRequests() []s3Request {
+	var out []s3Request
+	for _, r := range f.requests_() {
+		if r.method != http.MethodHead {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func (f *streamDownloadFake) peakGets() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.peakInFlight
+	return f.peakGetInFlight
+}
+
+func newStreamDownloadFake(t *testing.T) *streamDownloadFake {
+	return &streamDownloadFake{t: t, getAttemptsByEnd: map[int64]int{}}
 }
 
 // newStreamDownloadTestClient builds an *S3ObjectRepository whose
@@ -81,32 +121,54 @@ func newStreamDownloadTestClient(t *testing.T, handler http.Handler) *S3ObjectRe
 	return &repo
 }
 
-// writeInitialResponse writes a 200 response declaring the whole
-// object's length (etag omitted if ""), then only deliver bytes of
-// data - net/http detects any shortfall against the declared
-// Content-Length and aborts the connection, giving the client an
-// unexpected-EOF body read error.
-func writeInitialResponse(w http.ResponseWriter, data []byte, etag string, deliver int) {
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+// parseRequestRange parses a request's Range header of the form
+// "bytes=start-end", as every GetObject in a raw download sends.
+func parseRequestRange(rangeHeader string) (start, end int64, ok bool) {
+	rangeHeader = strings.TrimPrefix(rangeHeader, "bytes=")
+	startStr, endStr, ok := strings.Cut(rangeHeader, "-")
+	if !ok {
+		return 0, 0, false
+	}
+	start, err1 := strconv.ParseInt(startStr, 10, 64)
+	end, err2 := strconv.ParseInt(endStr, 10, 64)
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return start, end, true
+}
+
+// writeHeadResponse writes a HeadObject response reporting size and
+// etag (the ETag header omitted if etag is "").
+func writeHeadResponse(w http.ResponseWriter, size int64, etag string) {
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	if etag != "" {
 		w.Header().Set("ETag", etag)
 	}
 	w.WriteHeader(http.StatusOK)
-	w.Write(data[:deliver])
 }
 
-// writeResumedResponse writes a 206 response for data[offset:],
-// reporting total via Content-Range, delivering only deliver bytes of
-// it (the rest, if deliver < 0).
-func writeResumedResponse(w http.ResponseWriter, data []byte, offset, total int64, deliver int) {
-	body := data[offset:]
-	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, total-1, total))
+// writeRangedResponse writes a 206 response for the inclusive range
+// data[start:end+1], reporting total via Content-Range, delivering
+// only deliver bytes of it (the rest, if deliver < 0).
+func writeRangedResponse(w http.ResponseWriter, data []byte, start, end, total int64, deliver int) {
+	body := data[start : end+1]
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(http.StatusPartialContent)
 	if deliver < 0 || deliver > len(body) {
 		deliver = len(body)
 	}
 	w.Write(body[:deliver])
+}
+
+// streamBounds returns the inclusive start/end byte range production
+// stream i of n uses for an object of the given total size - the same
+// formula Download itself uses, so tests can compute expected ranges
+// without duplicating magic numbers.
+func streamBounds(i, n int, total int64) (start, end int64) {
+	start = int64(i) * total / int64(n)
+	end = int64(i+1)*total/int64(n) - 1
+	return start, end
 }
 
 // writeRecord is one WriteAt call a recordingWriterAt observed.
@@ -118,6 +180,8 @@ type writeRecord struct {
 // recordingWriterAt is an io.WriterAt over a fixed-size buffer that
 // also records every call's offset and length, for checking exact
 // downloaded bytes and the shape of the writes that produced them.
+// Safe for concurrent use, since up to rawDownloadStreams streams
+// write to it at once.
 type recordingWriterAt struct {
 	mu    sync.Mutex
 	buf   []byte
@@ -149,12 +213,12 @@ func (w *recordingWriterAt) Writes() []writeRecord {
 }
 
 // blockingWriterAt wraps a recordingWriterAt, blocking the Nth
-// WriteAt call (1-indexed) until release is closed, and failing with
-// failErr on any call at or after failAt - for exercising
-// pending-write and stop-before-return semantics. If entered is
-// non-nil, it is closed exactly once, right before the blockAt call
-// starts blocking, so a caller can wait for that moment instead of a
-// sleep.
+// WriteAt call (1-indexed, across every concurrent caller) until
+// release is closed, and failing with failErr on any call at or
+// after failAt - for exercising pending-write and stop-before-return
+// semantics. If entered is non-nil, it is closed exactly once, right
+// before the blockAt call starts blocking, so a caller can wait for
+// that moment instead of a sleep.
 type blockingWriterAt struct {
 	inner   *recordingWriterAt
 	blockAt int32
@@ -182,27 +246,39 @@ func (w *blockingWriterAt) WriteAt(p []byte, off int64) (int, error) {
 	return w.inner.WriteAt(p, off)
 }
 
-// TestS3StreamDownloadUsesOneGetObject covers "Raw download ranges
-// and concurrency": a download of a large object without faults must
-// issue exactly one GetObject, with no Range or If-Match header, and
-// a peak of one in-flight data request; the destination must receive
-// the exact object bytes through writes at strictly increasing,
-// contiguous offsets, none larger than downloadCopyBufferSize.
-func TestS3StreamDownloadUsesOneGetObject(t *testing.T) {
+// TestS3StreamDownloadUsesFourRangedStreams covers "Raw download
+// ranges and concurrency": a download of a large object without
+// faults must issue exactly one HeadObject and exactly
+// rawDownloadStreams GetObject requests, each with If-Match set to
+// the HeadObject ETag and an inclusive Range; the ranges must be
+// contiguous, non-overlapping, cover the whole object, and differ in
+// length by at most one byte; the peak of in-flight GetObject
+// requests must be exactly rawDownloadStreams; within each range,
+// writes must land at strictly increasing, contiguous offsets, none
+// larger than 32768 bytes; the destination must hold the exact object
+// bytes.
+func TestS3StreamDownloadUsesFourRangedStreams(t *testing.T) {
 	const size = 12*1024*1024 + 7 // > 12 MiB, not a multiple of the copy buffer
+	const etag = `"etag-1"`
 	data := bigPayload(size)
-	fake := &streamDownloadFake{t: t}
-	fake.respond = func(n int, w http.ResponseWriter, r *http.Request) {
-		if n != 1 {
-			t.Fatalf("unexpected request %d", n)
-		}
-		if rng := r.Header.Get("Range"); rng != "" {
-			t.Errorf("first request carried Range = %q, want none", rng)
-		}
-		if im := r.Header.Get("If-Match"); im != "" {
-			t.Errorf("first request carried If-Match = %q, want none", im)
-		}
-		writeInitialResponse(w, data, `"etag-1"`, len(data))
+
+	// The spec fixes the stream count at the literal 4, independent
+	// of whatever rawDownloadStreams happens to be set to; also pin
+	// the constant itself, so a future change to it cannot silently
+	// change the stream count this scenario actually requires.
+	const wantStreams = 4
+	if rawDownloadStreams != wantStreams {
+		t.Errorf("rawDownloadStreams = %d, want %d", rawDownloadStreams, wantStreams)
+	}
+
+	fake := newStreamDownloadFake(t)
+	fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
+	gate := newConcurrencyGate(wantStreams)
+	fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+		gate.enter()
+		defer gate.leave()
+		start, _, _ := parseRequestRange(r.Header.Get("Range"))
+		writeRangedResponse(w, data, start, end, size, -1)
 	}
 	repo := newStreamDownloadTestClient(t, fake)
 
@@ -213,49 +289,143 @@ func TestS3StreamDownloadUsesOneGetObject(t *testing.T) {
 	if !bytes.Equal(dest.Bytes(), data) {
 		t.Error("destination bytes do not match the source object")
 	}
-	if got := fake.requestCount(); got != 1 {
-		t.Errorf("got %d requests, want exactly 1", got)
+	if got := fake.headCount(); got != 1 {
+		t.Errorf("got %d HeadObject requests, want exactly 1", got)
 	}
-	if peak := fake.peak(); peak != 1 {
-		t.Errorf("peak simultaneously in-flight data requests = %d, want exactly 1", peak)
+	gets := fake.getRequests()
+	if got := len(gets); got != wantStreams {
+		t.Fatalf("got %d GetObject requests, want exactly %d", got, wantStreams)
+	}
+	if peak := gate.peakInFlight(); peak != wantStreams {
+		t.Errorf("peak simultaneously in-flight GetObject requests = %d, want exactly %d", peak, wantStreams)
 	}
 
-	// The spec fixes this bound at 32768 bytes, independent of
-	// whatever downloadCopyBufferSize happens to be set to; also pin
-	// the constant itself, so a future change to it cannot silently
-	// raise the bound this scenario actually requires.
+	type byteRange struct{ start, end int64 }
+	var ranges []byteRange
+	for _, g := range gets {
+		if g.ifMatch != etag {
+			t.Errorf("GetObject If-Match = %q, want %q", g.ifMatch, etag)
+		}
+		start, end, ok := parseRequestRange(g.rangeHeader)
+		if !ok {
+			t.Fatalf("unparseable Range header %q", g.rangeHeader)
+		}
+		ranges = append(ranges, byteRange{start, end})
+	}
+	sort.Slice(ranges, func(i, j int) bool { return ranges[i].start < ranges[j].start })
+
+	var wantStart int64
+	minLen, maxLen := int64(-1), int64(-1)
+	for _, rg := range ranges {
+		if rg.start != wantStart {
+			t.Errorf("range starts at %d, want %d (contiguous)", rg.start, wantStart)
+		}
+		length := rg.end - rg.start + 1
+		if minLen == -1 || length < minLen {
+			minLen = length
+		}
+		if length > maxLen {
+			maxLen = length
+		}
+		wantStart = rg.end + 1
+	}
+	if wantStart != size {
+		t.Errorf("ranges cover %d bytes, want %d", wantStart, size)
+	}
+	if maxLen-minLen > 1 {
+		t.Errorf("range lengths differ by %d bytes, want at most 1", maxLen-minLen)
+	}
+
+	// The spec fixes the per-write bound at 32768 bytes, independent
+	// of whatever downloadCopyBufferSize happens to be set to; also
+	// pin the constant itself, so a future change to it cannot
+	// silently raise the bound this scenario actually requires.
 	const maxWrite = 32768
 	if downloadCopyBufferSize != maxWrite {
 		t.Errorf("downloadCopyBufferSize = %d, want %d", downloadCopyBufferSize, maxWrite)
 	}
-	var wantOffset int64
+	writesByRange := make([][]writeRecord, len(ranges))
 	for _, call := range dest.Writes() {
-		if call.off != wantOffset {
-			t.Errorf("write at offset %d, want %d (strictly increasing, contiguous)", call.off, wantOffset)
+		idx := -1
+		for i, rg := range ranges {
+			if call.off >= rg.start && call.off <= rg.end {
+				idx = i
+				break
+			}
 		}
-		if call.n > maxWrite {
-			t.Errorf("write of %d bytes exceeds %d", call.n, maxWrite)
+		if idx == -1 {
+			t.Fatalf("write at offset %d falls outside every range", call.off)
 		}
-		wantOffset += int64(call.n)
+		writesByRange[idx] = append(writesByRange[idx], call)
 	}
-	if wantOffset != size {
-		t.Errorf("writes covered %d bytes, want %d", wantOffset, size)
+	for i, rg := range ranges {
+		wantOffset := rg.start
+		for _, call := range writesByRange[i] {
+			if call.off != wantOffset {
+				t.Errorf("range %d: write at offset %d, want %d (strictly increasing, contiguous)", i, call.off, wantOffset)
+			}
+			if call.n > maxWrite {
+				t.Errorf("range %d: write of %d bytes exceeds %d", i, call.n, maxWrite)
+			}
+			wantOffset += int64(call.n)
+		}
+		if wantOffset != rg.end+1 {
+			t.Errorf("range %d: writes covered up to %d, want %d", i, wantOffset, rg.end+1)
+		}
+	}
+}
+
+// TestS3StreamDownloadSmallObjectStreams covers "Small objects use
+// fewer streams": downloading a 1, 2, or 3 byte object must issue as
+// many GetObject requests as the object has bytes, each a one-byte
+// range, and the destination must hold the exact bytes.
+func TestS3StreamDownloadSmallObjectStreams(t *testing.T) {
+	const etag = `"etag-1"`
+	for _, size := range []int64{1, 2, 3} {
+		t.Run(fmt.Sprintf("%d byte object", size), func(t *testing.T) {
+			data := bigPayload(int(size))
+			fake := newStreamDownloadFake(t)
+			fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
+			fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+				start, _, _ := parseRequestRange(r.Header.Get("Range"))
+				writeRangedResponse(w, data, start, end, size, -1)
+			}
+			repo := newStreamDownloadTestClient(t, fake)
+
+			dest := newRecordingWriterAt(size)
+			if err := repo.Download(context.Background(), "test-key", dest); err != nil {
+				t.Fatalf("Download: %v", err)
+			}
+			if !bytes.Equal(dest.Bytes(), data) {
+				t.Error("destination bytes do not match the source object")
+			}
+			gets := fake.getRequests()
+			if got := int64(len(gets)); got != size {
+				t.Errorf("got %d GetObject requests, want %d", got, size)
+			}
+			for _, g := range gets {
+				start, end, ok := parseRequestRange(g.rangeHeader)
+				if !ok || end != start {
+					t.Errorf("range %q is not exactly one byte", g.rangeHeader)
+				}
+			}
+		})
 	}
 }
 
 // TestS3StreamDownloadMissingObjectIsPermanent covers "Missing raw
 // object": a download of a nonexistent object must return an error
-// matching ErrPermanent, make no resume request, and write no
-// destination bytes.
+// matching ErrPermanent from HeadObject, make no GetObject request,
+// and write no destination bytes.
 func TestS3StreamDownloadMissingObjectIsPermanent(t *testing.T) {
-	fake := &streamDownloadFake{t: t}
-	fake.respond = func(n int, w http.ResponseWriter, r *http.Request) {
-		if n != 1 {
-			t.Fatalf("unexpected request %d", n)
-		}
+	fake := newStreamDownloadFake(t)
+	fake.head = func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/xml")
 		w.WriteHeader(http.StatusNotFound)
 		fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>`)
+	}
+	fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+		t.Fatal("unexpected GetObject request")
 	}
 	repo := newStreamDownloadTestClient(t, fake)
 
@@ -267,8 +437,11 @@ func TestS3StreamDownloadMissingObjectIsPermanent(t *testing.T) {
 	if !errors.Is(err, ErrPermanent) {
 		t.Errorf("err = %v, want errors.Is(err, ErrPermanent)", err)
 	}
-	if got := fake.requestCount(); got != 1 {
-		t.Errorf("got %d requests, want exactly 1 (no resume request)", got)
+	if got := fake.headCount(); got != 1 {
+		t.Errorf("got %d HeadObject requests, want exactly 1", got)
+	}
+	if got := len(fake.getRequests()); got != 0 {
+		t.Errorf("got %d GetObject requests, want 0", got)
 	}
 	if got := len(dest.Writes()); got != 0 {
 		t.Errorf("destination received %d writes, want 0", got)
@@ -276,28 +449,37 @@ func TestS3StreamDownloadMissingObjectIsPermanent(t *testing.T) {
 }
 
 // TestS3StreamDownloadResumesFromOffset covers "Fourth body attempt
-// succeeds": the body may fail after delivering some bytes, the next
-// two resumed bodies may fail before delivering any byte, and the
-// fourth attempt still completes the download with exact output
-// bytes, every resumed request carrying Range: bytes=N- and the
-// original ETag in If-Match, and no fifth attempt.
+// succeeds": one stream's body may fail after delivering some bytes,
+// its next two resumed bodies may fail before delivering any byte,
+// and its fourth attempt still completes the download with exact
+// output bytes, every resumed request for that stream carrying
+// Range: bytes=N-E and the HeadObject ETag in If-Match, that stream
+// making no fifth attempt, and the other streams making exactly one
+// request each.
 func TestS3StreamDownloadResumesFromOffset(t *testing.T) {
-	const size = 1000
-	const splitAt = 400
+	const size = 4000
 	const etag = `"etag-1"`
 	data := bigPayload(size)
+	const targetEnd = size/rawDownloadStreams - 1 // 999
+	const splitAt = 400
 
-	fake := &streamDownloadFake{t: t}
-	fake.respond = func(n int, w http.ResponseWriter, r *http.Request) {
-		switch n {
+	fake := newStreamDownloadFake(t)
+	fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
+	fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+		start, _, _ := parseRequestRange(r.Header.Get("Range"))
+		if end != targetEnd {
+			writeRangedResponse(w, data, start, end, size, -1)
+			return
+		}
+		switch attempt {
 		case 1:
-			writeInitialResponse(w, data, etag, splitAt)
+			writeRangedResponse(w, data, start, end, size, splitAt)
 		case 2, 3:
-			writeResumedResponse(w, data, splitAt, size, 0)
+			writeRangedResponse(w, data, start, end, size, 0)
 		case 4:
-			writeResumedResponse(w, data, splitAt, size, -1)
+			writeRangedResponse(w, data, start, end, size, -1)
 		default:
-			t.Fatalf("unexpected request %d", n)
+			t.Fatalf("unexpected attempt %d for the target stream", attempt)
 		}
 	}
 	repo := newStreamDownloadTestClient(t, fake)
@@ -309,50 +491,70 @@ func TestS3StreamDownloadResumesFromOffset(t *testing.T) {
 	if !bytes.Equal(dest.Bytes(), data) {
 		t.Error("destination bytes do not match the source object")
 	}
-	if got := fake.requestCount(); got != 4 {
-		t.Errorf("got %d requests, want exactly 4 (no fifth attempt)", got)
-	}
-	for _, i := range []int{2, 3, 4} {
-		req := fake.requestAt(i)
-		if want := fmt.Sprintf("bytes=%d-", splitAt); req.rangeHeader != want {
-			t.Errorf("request %d Range = %q, want %q", i, req.rangeHeader, want)
+
+	var targetRequests []s3Request
+	counts := map[int64]int{}
+	for _, g := range fake.getRequests() {
+		_, end, _ := parseRequestRange(g.rangeHeader)
+		counts[end]++
+		if end == targetEnd {
+			targetRequests = append(targetRequests, g)
 		}
-		if req.ifMatch != etag {
-			t.Errorf("request %d If-Match = %q, want %q", i, req.ifMatch, etag)
+	}
+	if len(targetRequests) != 4 {
+		t.Errorf("target stream made %d requests, want exactly 4 (no fifth attempt)", len(targetRequests))
+	}
+	for end, n := range counts {
+		if end == targetEnd {
+			continue
+		}
+		if n != 1 {
+			t.Errorf("stream ending at %d made %d requests, want exactly 1", end, n)
+		}
+	}
+	for i, g := range targetRequests {
+		if i == 0 {
+			continue
+		}
+		if want := fmt.Sprintf("bytes=%d-%d", splitAt, targetEnd); g.rangeHeader != want {
+			t.Errorf("resumed request %d Range = %q, want %q", i+1, g.rangeHeader, want)
+		}
+		if g.ifMatch != etag {
+			t.Errorf("resumed request %d If-Match = %q, want %q", i+1, g.ifMatch, etag)
 		}
 	}
 }
 
 // TestS3StreamDownloadProgressResetsAttemptBudget covers "Progress
-// resets the attempt budget": six consecutive attempts that each
-// deliver at least one new byte before failing, followed by a
-// seventh that completes the object, must succeed with exact output
-// bytes, each resumed request starting at the first unwritten offset.
+// resets the attempt budget": six consecutive attempts of one stream
+// that each deliver at least one new byte before failing, followed by
+// a seventh that completes its range, must succeed with exact output
+// bytes, each resumed request starting at that stream's first
+// unwritten offset.
 func TestS3StreamDownloadProgressResetsAttemptBudget(t *testing.T) {
 	const chunk = 100
-	const size = 7 * chunk
+	const streamLen = 7 * chunk
+	const size = rawDownloadStreams * streamLen
 	const etag = `"etag-1"`
 	data := bigPayload(size)
+	const targetEnd = streamLen - 1 // 699
 
-	fake := &streamDownloadFake{t: t}
-	fake.respond = func(n int, w http.ResponseWriter, r *http.Request) {
-		if n > 7 {
-			t.Fatalf("unexpected request %d", n)
-		}
-		offset := int64(n-1) * chunk
-		if n == 1 {
-			if n == 7 {
-				writeInitialResponse(w, data, etag, len(data))
-			} else {
-				writeInitialResponse(w, data, etag, chunk)
-			}
+	fake := newStreamDownloadFake(t)
+	fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
+	fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+		start, _, _ := parseRequestRange(r.Header.Get("Range"))
+		if end != targetEnd {
+			writeRangedResponse(w, data, start, end, size, -1)
 			return
 		}
-		if n == 7 {
-			writeResumedResponse(w, data, offset, size, -1)
-		} else {
-			writeResumedResponse(w, data, offset, size, chunk)
+		if attempt > 7 {
+			t.Fatalf("unexpected attempt %d for the target stream", attempt)
 		}
+		if attempt == 7 {
+			writeRangedResponse(w, data, start, end, size, -1)
+			return
+		}
+		writeRangedResponse(w, data, start, end, size, chunk)
 	}
 	repo := newStreamDownloadTestClient(t, fake)
 
@@ -363,37 +565,47 @@ func TestS3StreamDownloadProgressResetsAttemptBudget(t *testing.T) {
 	if !bytes.Equal(dest.Bytes(), data) {
 		t.Error("destination bytes do not match the source object")
 	}
-	if got := fake.requestCount(); got != 7 {
-		t.Errorf("got %d requests, want exactly 7", got)
+
+	var targetRequests []s3Request
+	for _, g := range fake.getRequests() {
+		_, end, _ := parseRequestRange(g.rangeHeader)
+		if end == targetEnd {
+			targetRequests = append(targetRequests, g)
+		}
 	}
-	for i := 2; i <= 7; i++ {
-		req := fake.requestAt(i)
-		wantOffset := int64(i-1) * chunk
-		if want := fmt.Sprintf("bytes=%d-", wantOffset); req.rangeHeader != want {
-			t.Errorf("request %d Range = %q, want %q", i, req.rangeHeader, want)
+	if len(targetRequests) != 7 {
+		t.Errorf("target stream made %d requests, want exactly 7", len(targetRequests))
+	}
+	for i, g := range targetRequests {
+		wantStart := int64(i) * chunk
+		if want := fmt.Sprintf("bytes=%d-%d", wantStart, targetEnd); g.rangeHeader != want {
+			t.Errorf("request %d Range = %q, want %q", i+1, g.rangeHeader, want)
 		}
 	}
 }
 
 // TestS3StreamDownloadBodyRetriesExhausted covers "Body retry
-// exhaustion": once four consecutive attempts deliver no new bytes,
-// the download must return an error, make no fifth attempt, and never
-// report success.
+// exhaustion": once four consecutive attempts of one stream deliver
+// no new bytes, the download must return an error, that stream must
+// make no fifth attempt, and the download must never report success.
 func TestS3StreamDownloadBodyRetriesExhausted(t *testing.T) {
-	const size = 1000
+	const size = 4000
 	const etag = `"etag-1"`
 	data := bigPayload(size)
+	const targetEnd = size/rawDownloadStreams - 1
 
-	fake := &streamDownloadFake{t: t}
-	fake.respond = func(n int, w http.ResponseWriter, r *http.Request) {
-		if n > downloadBodyMaxAttempts {
-			t.Fatalf("unexpected request %d", n)
+	fake := newStreamDownloadFake(t)
+	fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
+	fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+		start, _, _ := parseRequestRange(r.Header.Get("Range"))
+		if end != targetEnd {
+			writeRangedResponse(w, data, start, end, size, -1)
+			return
 		}
-		if n == 1 {
-			writeInitialResponse(w, data, etag, 0)
-		} else {
-			writeResumedResponse(w, data, 0, size, 0)
+		if attempt > downloadBodyMaxAttempts {
+			t.Fatalf("unexpected attempt %d for the target stream", attempt)
 		}
+		writeRangedResponse(w, data, start, end, size, 0)
 	}
 	repo := newStreamDownloadTestClient(t, fake)
 
@@ -402,30 +614,45 @@ func TestS3StreamDownloadBodyRetriesExhausted(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error after exhausting every body attempt")
 	}
-	if got := fake.requestCount(); got != downloadBodyMaxAttempts {
-		t.Errorf("got %d requests, want exactly %d", got, downloadBodyMaxAttempts)
+
+	targetRequests := 0
+	for _, g := range fake.getRequests() {
+		_, end, _ := parseRequestRange(g.rangeHeader)
+		if end == targetEnd {
+			targetRequests++
+		}
+	}
+	if targetRequests != downloadBodyMaxAttempts {
+		t.Errorf("target stream made %d requests, want exactly %d", targetRequests, downloadBodyMaxAttempts)
 	}
 }
 
 // TestS3StreamDownloadShortBodyResumes covers "Short body is
-// resumed": a response body that ends with EOF before Content-Length
-// bytes have arrived must resume from the next unwritten offset and
-// succeed with exact output bytes.
+// resumed": a stream's response body that ends with EOF before its
+// range is complete must resume from its next unwritten offset, and
+// the download must succeed with exact output bytes.
 func TestS3StreamDownloadShortBodyResumes(t *testing.T) {
-	const size = 1000
-	const splitAt = 600
+	const size = 4000
 	const etag = `"etag-1"`
 	data := bigPayload(size)
+	const targetEnd = size/rawDownloadStreams - 1
+	const splitAt = 600
 
-	fake := &streamDownloadFake{t: t}
-	fake.respond = func(n int, w http.ResponseWriter, r *http.Request) {
-		switch n {
+	fake := newStreamDownloadFake(t)
+	fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
+	fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+		start, _, _ := parseRequestRange(r.Header.Get("Range"))
+		if end != targetEnd {
+			writeRangedResponse(w, data, start, end, size, -1)
+			return
+		}
+		switch attempt {
 		case 1:
-			writeInitialResponse(w, data, etag, splitAt)
+			writeRangedResponse(w, data, start, end, size, splitAt)
 		case 2:
-			writeResumedResponse(w, data, splitAt, size, -1)
+			writeRangedResponse(w, data, start, end, size, -1)
 		default:
-			t.Fatalf("unexpected request %d", n)
+			t.Fatalf("unexpected attempt %d for the target stream", attempt)
 		}
 	}
 	repo := newStreamDownloadTestClient(t, fake)
@@ -437,40 +664,32 @@ func TestS3StreamDownloadShortBodyResumes(t *testing.T) {
 	if !bytes.Equal(dest.Bytes(), data) {
 		t.Error("destination bytes do not match the source object")
 	}
-	if got := fake.requestCount(); got != 2 {
-		t.Errorf("got %d requests, want exactly 2", got)
-	}
-	req := fake.requestAt(2)
-	if want := fmt.Sprintf("bytes=%d-", splitAt); req.rangeHeader != want {
-		t.Errorf("resumed request Range = %q, want %q", req.rangeHeader, want)
-	}
-	if req.ifMatch != etag {
-		t.Errorf("resumed request If-Match = %q, want %q", req.ifMatch, etag)
-	}
 }
 
 // TestS3StreamDownloadObjectChangedFails covers "Object changed
-// during download": a resumed request that receives
+// during download": a ranged request that receives
 // 412 PreconditionFailed must return an error matching ErrPermanent
-// and make no further request.
+// and make no further request on that stream.
 func TestS3StreamDownloadObjectChangedFails(t *testing.T) {
-	const size = 1000
-	const splitAt = 400
+	const size = 4000
 	const etag = `"etag-1"`
 	data := bigPayload(size)
+	const targetEnd = size/rawDownloadStreams - 1
 
-	fake := &streamDownloadFake{t: t}
-	fake.respond = func(n int, w http.ResponseWriter, r *http.Request) {
-		switch n {
-		case 1:
-			writeInitialResponse(w, data, etag, splitAt)
-		case 2:
-			w.Header().Set("Content-Type", "application/xml")
-			w.WriteHeader(http.StatusPreconditionFailed)
-			fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold.</Message></Error>`)
-		default:
-			t.Fatalf("unexpected request %d", n)
+	fake := newStreamDownloadFake(t)
+	fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
+	fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+		start, _, _ := parseRequestRange(r.Header.Get("Range"))
+		if end != targetEnd {
+			writeRangedResponse(w, data, start, end, size, -1)
+			return
 		}
+		if attempt > 1 {
+			t.Fatalf("unexpected attempt %d for the target stream", attempt)
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusPreconditionFailed)
+		fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold.</Message></Error>`)
 	}
 	repo := newStreamDownloadTestClient(t, fake)
 
@@ -482,162 +701,147 @@ func TestS3StreamDownloadObjectChangedFails(t *testing.T) {
 	if !errors.Is(err, ErrPermanent) {
 		t.Errorf("err = %v, want errors.Is(err, ErrPermanent)", err)
 	}
-	if got := fake.requestCount(); got != 2 {
-		t.Errorf("got %d requests, want exactly 2 (no further request)", got)
-	}
 }
 
 // TestS3StreamDownloadRejectsInvalidResume covers "Invalid resumed
-// response": a resumed response that is a full 200, or whose
-// Content-Range start or total does not match, or whose first
-// response had no ETag and its body fails, must return an error,
-// write no bytes from that response, and make no further request.
+// response": a ranged response that is a full 200, or whose
+// Content-Range start, end, or total does not match, or HeadObject
+// returning no ETag, must return an error, write no bytes from that
+// response (no GetObject at all for the missing ETag), and make no
+// further request on that stream.
 func TestS3StreamDownloadRejectsInvalidResume(t *testing.T) {
-	const size = 1000
-	const splitAt = 400
+	const size = 4000
 	const etag = `"etag-1"`
 	data := bigPayload(size)
+	const targetEnd = size/rawDownloadStreams - 1 // 999, target stream's range is [0,999]
+	const splitAt = 400
 
-	t.Run("full 200 response", func(t *testing.T) {
-		fake := &streamDownloadFake{t: t}
-		fake.respond = func(n int, w http.ResponseWriter, r *http.Request) {
-			switch n {
+	newFakeWithTargetSecondResponse := func(respond func(start, end, total int64, w http.ResponseWriter)) *streamDownloadFake {
+		fake := newStreamDownloadFake(t)
+		fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
+		fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+			start, _, _ := parseRequestRange(r.Header.Get("Range"))
+			if end != targetEnd {
+				writeRangedResponse(w, data, start, end, size, -1)
+				return
+			}
+			switch attempt {
 			case 1:
-				writeInitialResponse(w, data, etag, splitAt)
+				writeRangedResponse(w, data, start, end, size, splitAt)
 			case 2:
-				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-				w.WriteHeader(http.StatusOK)
-				w.Write(data)
+				respond(start, end, size, w)
 			default:
-				t.Fatalf("unexpected request %d", n)
+				t.Fatalf("unexpected attempt %d for the target stream", attempt)
 			}
 		}
-		repo := newStreamDownloadTestClient(t, fake)
+		return fake
+	}
 
-		dest := newRecordingWriterAt(size)
-		err := repo.Download(context.Background(), "test-key", dest)
+	checkRejected := func(t *testing.T, fake *streamDownloadFake, dest *recordingWriterAt) {
+		t.Helper()
+		err := newStreamDownloadTestClient(t, fake).Download(context.Background(), "test-key", dest)
 		if err == nil {
 			t.Fatal("expected an error")
 		}
-		if got := fake.requestCount(); got != 2 {
-			t.Errorf("got %d requests, want exactly 2 (no further request)", got)
+		targetRequests := 0
+		for _, g := range fake.getRequests() {
+			_, end, _ := parseRequestRange(g.rangeHeader)
+			if end == targetEnd {
+				targetRequests++
+			}
 		}
-		if got := dest.Bytes()[splitAt:]; !bytes.Equal(got, make([]byte, size-splitAt)) {
+		if targetRequests != 2 {
+			t.Errorf("target stream made %d requests, want exactly 2 (no further request)", targetRequests)
+		}
+		if got := dest.Bytes()[splitAt : targetEnd+1]; !bytes.Equal(got, make([]byte, targetEnd+1-splitAt)) {
 			t.Error("destination received bytes from the invalid resumed response")
 		}
+	}
+
+	t.Run("full 200 response", func(t *testing.T) {
+		fake := newFakeWithTargetSecondResponse(func(start, end, total int64, w http.ResponseWriter) {
+			w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
+			w.WriteHeader(http.StatusOK)
+			w.Write(data[start:])
+		})
+		checkRejected(t, fake, newRecordingWriterAt(size))
 	})
 
 	t.Run("mismatched Content-Range start", func(t *testing.T) {
-		fake := &streamDownloadFake{t: t}
-		fake.respond = func(n int, w http.ResponseWriter, r *http.Request) {
-			switch n {
-			case 1:
-				writeInitialResponse(w, data, etag, splitAt)
-			case 2:
-				// Reports the right total but the wrong start.
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", splitAt+1, size-1, size))
-				w.Header().Set("Content-Length", strconv.Itoa(size-splitAt-1))
-				w.WriteHeader(http.StatusPartialContent)
-				w.Write(data[splitAt+1:])
-			default:
-				t.Fatalf("unexpected request %d", n)
-			}
-		}
-		repo := newStreamDownloadTestClient(t, fake)
+		fake := newFakeWithTargetSecondResponse(func(start, end, total int64, w http.ResponseWriter) {
+			writeRangedResponse(w, data, start+1, end, total, -1)
+		})
+		checkRejected(t, fake, newRecordingWriterAt(size))
+	})
 
-		dest := newRecordingWriterAt(size)
-		err := repo.Download(context.Background(), "test-key", dest)
-		if err == nil {
-			t.Fatal("expected an error")
-		}
-		if got := fake.requestCount(); got != 2 {
-			t.Errorf("got %d requests, want exactly 2 (no further request)", got)
-		}
-		if got := dest.Bytes()[splitAt:]; !bytes.Equal(got, make([]byte, size-splitAt)) {
-			t.Error("destination received bytes from the invalid resumed response")
-		}
+	t.Run("mismatched Content-Range end", func(t *testing.T) {
+		fake := newFakeWithTargetSecondResponse(func(start, end, total int64, w http.ResponseWriter) {
+			writeRangedResponse(w, data, start, end-1, total, -1)
+		})
+		checkRejected(t, fake, newRecordingWriterAt(size))
 	})
 
 	t.Run("mismatched Content-Range total", func(t *testing.T) {
-		fake := &streamDownloadFake{t: t}
-		fake.respond = func(n int, w http.ResponseWriter, r *http.Request) {
-			switch n {
-			case 1:
-				writeInitialResponse(w, data, etag, splitAt)
-			case 2:
-				// Reports the right start but a different total, as if
-				// the object had changed size between requests.
-				const wrongTotal = 2 * size
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", splitAt, size-1, wrongTotal))
-				w.Header().Set("Content-Length", strconv.Itoa(size-splitAt))
-				w.WriteHeader(http.StatusPartialContent)
-				w.Write(data[splitAt:])
-			default:
-				t.Fatalf("unexpected request %d", n)
-			}
-		}
-		repo := newStreamDownloadTestClient(t, fake)
-
-		dest := newRecordingWriterAt(size)
-		err := repo.Download(context.Background(), "test-key", dest)
-		if err == nil {
-			t.Fatal("expected an error")
-		}
-		if got := fake.requestCount(); got != 2 {
-			t.Errorf("got %d requests, want exactly 2 (no further request)", got)
-		}
-		if got := dest.Bytes()[splitAt:]; !bytes.Equal(got, make([]byte, size-splitAt)) {
-			t.Error("destination received bytes from the invalid resumed response")
-		}
+		fake := newFakeWithTargetSecondResponse(func(start, end, total int64, w http.ResponseWriter) {
+			writeRangedResponse(w, data, start, end, 2*total, -1)
+		})
+		checkRejected(t, fake, newRecordingWriterAt(size))
 	})
 
-	t.Run("no ETag with failing body", func(t *testing.T) {
-		fake := &streamDownloadFake{t: t}
-		fake.respond = func(n int, w http.ResponseWriter, r *http.Request) {
-			if n != 1 {
-				t.Fatalf("unexpected request %d", n)
-			}
-			writeInitialResponse(w, data, "", splitAt)
+	t.Run("HeadObject returned no ETag", func(t *testing.T) {
+		fake := newStreamDownloadFake(t)
+		fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, "") }
+		fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+			t.Fatal("unexpected GetObject request")
 		}
 		repo := newStreamDownloadTestClient(t, fake)
-
 		dest := newRecordingWriterAt(size)
 		err := repo.Download(context.Background(), "test-key", dest)
 		if err == nil {
 			t.Fatal("expected an error")
 		}
-		if got := fake.requestCount(); got != 1 {
-			t.Errorf("got %d requests, want exactly 1 (no resume without an ETag)", got)
+		if got := len(fake.getRequests()); got != 0 {
+			t.Errorf("got %d GetObject requests, want 0 (no GetObject at all for the missing ETag)", got)
 		}
 	})
 }
 
 // TestS3StreamDownloadRejectsOverlongBody covers "Body longer than its
-// length": a resumed response whose Content-Range satisfies offset and
-// total but which actually delivers more bytes than remain in the
-// object must fail the download with an error matching ErrPermanent,
-// write nothing past the object's length, and make no further
-// request.
+// length": a stream's response body that delivers more bytes than its
+// requested range must fail the download with an error matching
+// ErrPermanent, write nothing past that range, and make no further
+// request on that stream.
 func TestS3StreamDownloadRejectsOverlongBody(t *testing.T) {
-	const size = 1000
-	const splitAt = 400
+	const size = 4000
 	const etag = `"etag-1"`
 	data := bigPayload(size)
+	const targetEnd = size/rawDownloadStreams - 1 // 999, target stream's range is [0,999]
+	const splitAt = 400
 	extra := bigPayload(600)
 
-	fake := &streamDownloadFake{t: t}
-	fake.respond = func(n int, w http.ResponseWriter, r *http.Request) {
-		switch n {
+	fake := newStreamDownloadFake(t)
+	fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
+	fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+		start, _, _ := parseRequestRange(r.Header.Get("Range"))
+		if end != targetEnd {
+			writeRangedResponse(w, data, start, end, size, -1)
+			return
+		}
+		switch attempt {
 		case 1:
-			writeInitialResponse(w, data, etag, splitAt)
+			writeRangedResponse(w, data, start, end, size, splitAt)
 		case 2:
-			overlong := append(append([]byte(nil), data[splitAt:]...), extra...)
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", splitAt, size-1, size))
+			// Content-Range correctly reports this stream's own
+			// range, satisfying validateRangedResponse, but the
+			// actual (also correctly declared) body is longer than
+			// that range.
+			overlong := append(append([]byte(nil), data[start:end+1]...), extra...)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
 			w.Header().Set("Content-Length", strconv.Itoa(len(overlong)))
 			w.WriteHeader(http.StatusPartialContent)
 			w.Write(overlong)
 		default:
-			t.Fatalf("unexpected request %d", n)
+			t.Fatalf("unexpected attempt %d for the target stream", attempt)
 		}
 	}
 	repo := newStreamDownloadTestClient(t, fake)
@@ -650,11 +854,107 @@ func TestS3StreamDownloadRejectsOverlongBody(t *testing.T) {
 	if !errors.Is(err, ErrPermanent) {
 		t.Errorf("err = %v, want errors.Is(err, ErrPermanent)", err)
 	}
-	if got := fake.requestCount(); got != 2 {
-		t.Errorf("got %d requests, want exactly 2 (no further request)", got)
+	targetRequests := 0
+	for _, g := range fake.getRequests() {
+		_, end, _ := parseRequestRange(g.rangeHeader)
+		if end == targetEnd {
+			targetRequests++
+		}
 	}
-	if !bytes.Equal(dest.Bytes(), data) {
-		t.Error("destination bytes do not match the object's own length")
+	if targetRequests != 2 {
+		t.Errorf("target stream made %d requests, want exactly 2 (no further request)", targetRequests)
+	}
+	if got := dest.Bytes()[:targetEnd+1]; !bytes.Equal(got, data[:targetEnd+1]) {
+		t.Error("destination bytes do not match the target range's own length")
+	}
+}
+
+// TestS3StreamDownloadFailureStopsOtherStreams covers "One stream
+// failure stops the others": one stream failing permanently while the
+// other three are blocked mid-body must cancel the other streams'
+// requests, Download must return the first failure only after every
+// stream has exited, no stream may issue a resume request after the
+// failure, and no destination write may occur after return.
+func TestS3StreamDownloadFailureStopsOtherStreams(t *testing.T) {
+	const size = 4000
+	const etag = `"etag-1"`
+	data := bigPayload(size)
+	const targetEnd = size/rawDownloadStreams - 1
+
+	var mu sync.Mutex
+	startedCount := 0
+	allStarted := make(chan struct{})
+	block := make(chan struct{})
+
+	fake := newStreamDownloadFake(t)
+	fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
+	fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+		start, _, _ := parseRequestRange(r.Header.Get("Range"))
+		if end == targetEnd {
+			if attempt > 1 {
+				t.Fatalf("unexpected attempt %d for the target stream", attempt)
+			}
+			// Only fail once every other stream is confirmed blocked
+			// mid-body, so this is a genuine test of stopping streams
+			// already in that state, not a race.
+			select {
+			case <-allStarted:
+			case <-time.After(10 * time.Second):
+				t.Error("target stream was asked to respond before the other streams were blocked mid-body")
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusPreconditionFailed)
+			fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold.</Message></Error>`)
+			return
+		}
+		if attempt > 1 {
+			t.Fatalf("unexpected resume attempt %d for range ending at %d", attempt, end)
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
+		w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(data[start : start+1])
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		mu.Lock()
+		startedCount++
+		if startedCount == rawDownloadStreams-1 {
+			close(allStarted)
+		}
+		mu.Unlock()
+		<-block
+	}
+	repo := newStreamDownloadTestClient(t, fake)
+	t.Cleanup(func() { close(block) })
+
+	dest := newRecordingWriterAt(size)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- repo.Download(context.Background(), "test-key", dest)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if !errors.Is(err, ErrPermanent) {
+			t.Errorf("err = %v, want errors.Is(err, ErrPermanent)", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Download did not return after the target stream's permanent failure")
+	}
+
+	counts := map[int64]int{}
+	for _, g := range fake.getRequests() {
+		_, end, _ := parseRequestRange(g.rangeHeader)
+		counts[end]++
+	}
+	for end, n := range counts {
+		if n != 1 {
+			t.Errorf("stream ending at %d made %d requests, want exactly 1 (no resume after the failure)", end, n)
+		}
 	}
 }
 
@@ -663,22 +963,35 @@ func TestS3StreamDownloadRejectsOverlongBody(t *testing.T) {
 // S3 response body is being consumed must terminate transfer work and
 // return an error matching the caller's own context error.
 func TestS3StreamDownloadCancellationPreservesCause(t *testing.T) {
-	const size = 1000
+	const size = 4000
+	const etag = `"etag-1"`
 	data := bigPayload(size)
+	const targetEnd = size/rawDownloadStreams - 1
 	started := make(chan struct{})
 	block := make(chan struct{})
-	handler := func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Length", strconv.Itoa(size))
-		w.Header().Set("ETag", `"etag-1"`)
-		w.WriteHeader(http.StatusOK)
-		w.Write(data[:1])
+
+	fake := newStreamDownloadFake(t)
+	fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
+	fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+		start, _, _ := parseRequestRange(r.Header.Get("Range"))
+		if end != targetEnd {
+			writeRangedResponse(w, data, start, end, size, -1)
+			return
+		}
+		if attempt > 1 {
+			t.Fatalf("unexpected attempt %d for the target stream", attempt)
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
+		w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(data[start : start+1])
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()
 		}
 		close(started)
 		<-block
 	}
-	repo := newStreamDownloadTestClient(t, http.HandlerFunc(handler))
+	repo := newStreamDownloadTestClient(t, fake)
 	t.Cleanup(func() { close(block) })
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -691,7 +1004,7 @@ func TestS3StreamDownloadCancellationPreservesCause(t *testing.T) {
 	select {
 	case <-started:
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for the response body to start streaming")
+		t.Fatal("timed out waiting for the target stream's body to start streaming")
 	}
 	cancel()
 
@@ -709,48 +1022,76 @@ func TestS3StreamDownloadCancellationPreservesCause(t *testing.T) {
 }
 
 // cancelHidingTransport is a minimal http.RoundTripper rather than a
-// real server: even without transfermanager, a real net/http client
-// substitutes a canceled connection's read error directly with the
-// context's own cancellation cause (see bodyEOFSignal's fn closure in
+// real server: a real net/http client substitutes a canceled
+// connection's read error directly with the context's own
+// cancellation cause (see bodyEOFSignal's fn closure in
 // net/http/transport.go), making a body-read error that fails to
 // unwrap to that cause unreproducible over a real socket. This fake
-// instead returns exactly such an error, to prove Download's own join
-// (see joinCancellationCause) still recovers the cause.
+// instead returns exactly such an error from every GetObject stream,
+// to prove Download's own top-level join still recovers the cause
+// regardless of which stream is first to report it.
 type cancelHidingTransport struct {
-	total   int64
-	etag    string
-	started chan struct{}
-	calls   int32
+	total int64
+	etag  string
+
+	// allStarted closes once every one of rawDownloadStreams bodies
+	// has delivered its first byte, so the test only cancels once all
+	// of them are confirmed blocked mid-body - otherwise a stream
+	// whose GetObject hasn't even reached RoundTrip yet when the test
+	// cancels would see a client-side cancellation before ever
+	// issuing a request, undercounting getCalls.
+	allStarted  chan struct{}
+	mu          sync.Mutex
+	startedBody int
+	getCalls    int32
 }
 
 func (rt *cancelHidingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	atomic.AddInt32(&rt.calls, 1)
+	if req.Method == http.MethodHead {
+		header := make(http.Header)
+		header.Set("Content-Length", strconv.FormatInt(rt.total, 10))
+		header.Set("ETag", rt.etag)
+		return &http.Response{StatusCode: http.StatusOK, Header: header, Body: http.NoBody, Request: req}, nil
+	}
+	atomic.AddInt32(&rt.getCalls, 1)
+	start, end, ok := parseRequestRange(req.Header.Get("Range"))
+	if !ok {
+		return nil, fmt.Errorf("missing Range header")
+	}
 	header := make(http.Header)
-	header.Set("Content-Length", strconv.FormatInt(rt.total, 10))
-	header.Set("ETag", rt.etag)
+	header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, rt.total))
+	header.Set("Content-Length", strconv.FormatInt(end-start+1, 10))
 	return &http.Response{
-		StatusCode:    http.StatusOK,
-		Header:        header,
-		Body:          &cancelHidingBody{ctx: req.Context(), started: rt.started},
-		Request:       req,
-		ContentLength: rt.total,
+		StatusCode: http.StatusPartialContent,
+		Header:     header,
+		Body:       &cancelHidingBody{ctx: req.Context(), transport: rt},
+		Request:    req,
 	}, nil
+}
+
+func (rt *cancelHidingTransport) bodyStarted() {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	rt.startedBody++
+	if rt.startedBody == rawDownloadStreams {
+		close(rt.allStarted)
+	}
 }
 
 // cancelHidingBody delivers one byte, then blocks until its context
 // is done and returns a plain error unrelated to that cancellation -
 // deliberately not wrapping ctx.Err().
 type cancelHidingBody struct {
-	ctx      context.Context
-	started  chan struct{}
-	wroteOne bool
+	ctx       context.Context
+	transport *cancelHidingTransport
+	wroteOne  bool
 }
 
 func (b *cancelHidingBody) Read(p []byte) (int, error) {
 	if !b.wroteOne {
 		b.wroteOne = true
 		p[0] = 'x'
-		close(b.started)
+		b.transport.bodyStarted()
 		return 1, nil
 	}
 	<-b.ctx.Done()
@@ -766,8 +1107,8 @@ func (b *cancelHidingBody) Close() error { return nil }
 // error, the returned error must still match the caller's context
 // error, with no resume request made.
 func TestS3StreamDownloadCancellationJoinsHiddenBodyReadCause(t *testing.T) {
-	const size = 1000
-	transport := &cancelHidingTransport{total: size, etag: `"etag-1"`, started: make(chan struct{})}
+	const size = 4000
+	transport := &cancelHidingTransport{total: size, etag: `"etag-1"`, allStarted: make(chan struct{})}
 	client := s3.NewFromConfig(aws.Config{
 		Region:      "us-east-1",
 		Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""),
@@ -787,9 +1128,9 @@ func TestS3StreamDownloadCancellationJoinsHiddenBodyReadCause(t *testing.T) {
 	}()
 
 	select {
-	case <-transport.started:
+	case <-transport.allStarted:
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for the response body to start streaming")
+		t.Fatal("timed out waiting for every stream's body to start streaming")
 	}
 	cancel()
 
@@ -804,8 +1145,8 @@ func TestS3StreamDownloadCancellationJoinsHiddenBodyReadCause(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Download did not return promptly after cancellation")
 	}
-	if got := atomic.LoadInt32(&transport.calls); got != 1 {
-		t.Errorf("made %d requests, want exactly 1 (no resume after cancellation)", got)
+	if got := atomic.LoadInt32(&transport.getCalls); got != rawDownloadStreams {
+		t.Errorf("made %d GetObject requests, want exactly %d (no resume after cancellation)", got, rawDownloadStreams)
 	}
 }
 
@@ -814,15 +1155,23 @@ func TestS3StreamDownloadCancellationJoinsHiddenBodyReadCause(t *testing.T) {
 // destination's last write is blocked and is subsequently released,
 // download success must be reported only after that write returns.
 func TestS3StreamDownloadWaitsForDestinationWrites(t *testing.T) {
-	const size = 1000
+	const size = rawDownloadStreams // one byte per stream
+	const etag = `"etag-1"`
 	data := bigPayload(size)
-	fake := &streamDownloadFake{t: t}
-	fake.respond = func(n int, w http.ResponseWriter, r *http.Request) {
-		writeInitialResponse(w, data, `"etag-1"`, len(data))
+
+	fake := newStreamDownloadFake(t)
+	fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
+	fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+		start, _, _ := parseRequestRange(r.Header.Get("Range"))
+		writeRangedResponse(w, data, start, end, size, -1)
 	}
 	repo := newStreamDownloadTestClient(t, fake)
 
-	dest := &blockingWriterAt{inner: newRecordingWriterAt(size), blockAt: 1, release: make(chan struct{}), entered: make(chan struct{})}
+	// blockAt counts across every stream's WriteAt call: with one byte
+	// per stream, the rawDownloadStreams-th call is necessarily the
+	// very last write of the whole download, so the other streams'
+	// single writes have already landed by the time it blocks.
+	dest := &blockingWriterAt{inner: newRecordingWriterAt(size), blockAt: rawDownloadStreams, release: make(chan struct{}), entered: make(chan struct{})}
 
 	done := make(chan error, 1)
 	go func() {
@@ -834,10 +1183,6 @@ func TestS3StreamDownloadWaitsForDestinationWrites(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for the blocked write to be entered")
 	}
-	// Download is synchronously blocked inside this very WriteAt call
-	// on the goroutine that would otherwise return it: once entered
-	// has fired, a non-blocking check is deterministic, not a race
-	// against an arbitrary window.
 	select {
 	case <-done:
 		t.Fatal("Download returned before its blocked write was released")
@@ -862,11 +1207,15 @@ func TestS3StreamDownloadWaitsForDestinationWrites(t *testing.T) {
 // writes": a destination write failure must be returned without a
 // resume request, leaving no writes after Download returns.
 func TestS3StreamDownloadStopsOnWriteError(t *testing.T) {
-	const size = 4 * downloadCopyBufferSize
+	const size = 4000
+	const etag = `"etag-1"`
 	data := bigPayload(size)
-	fake := &streamDownloadFake{t: t}
-	fake.respond = func(n int, w http.ResponseWriter, r *http.Request) {
-		writeInitialResponse(w, data, `"etag-1"`, len(data))
+
+	fake := newStreamDownloadFake(t)
+	fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
+	fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+		start, _, _ := parseRequestRange(r.Header.Get("Range"))
+		writeRangedResponse(w, data, start, end, size, -1)
 	}
 	repo := newStreamDownloadTestClient(t, fake)
 
@@ -880,37 +1229,46 @@ func TestS3StreamDownloadStopsOnWriteError(t *testing.T) {
 	if !errors.Is(err, failErr) {
 		t.Errorf("err = %v, want errors.Is(err, failErr)", err)
 	}
-	if got := fake.requestCount(); got != 1 {
-		t.Errorf("got %d requests, want exactly 1 (no resume after a destination failure)", got)
-	}
 
-	// Download's writes are synchronous in the calling goroutine (see
-	// its doc comment): nothing else can call WriteAt concurrently, so
-	// the count is already final the instant Download has returned -
-	// no wait is needed to make this check deterministic.
-	if got := atomic.LoadInt32(&dest.calls); got != 1 {
-		t.Errorf("WriteAt was called %d times, want exactly 1 (no further writes after the failing one)", got)
+	// Every call fails (failAt: 1), so each of the up to
+	// rawDownloadStreams streams attempts at most one write before
+	// giving up without retrying - and, since Download only returns
+	// after every stream has exited, the count is already final.
+	if got := atomic.LoadInt32(&dest.calls); got > rawDownloadStreams {
+		t.Errorf("WriteAt was called %d times, want at most %d (no stream retries a destination failure)", got, rawDownloadStreams)
+	}
+	counts := map[int64]int{}
+	for _, g := range fake.getRequests() {
+		_, end, _ := parseRequestRange(g.rangeHeader)
+		counts[end]++
+	}
+	for end, n := range counts {
+		if n != 1 {
+			t.Errorf("stream ending at %d made %d requests, want exactly 1 (no resume after a destination failure)", end, n)
+		}
 	}
 }
 
 // TestS3StreamDownloadEmptyObject covers "Empty raw object":
-// downloading an existing zero-byte object must succeed with zero
-// destination bytes.
+// downloading an existing zero-byte object must make one HeadObject
+// and no GetObject, and succeed with zero destination bytes.
 func TestS3StreamDownloadEmptyObject(t *testing.T) {
-	fake := &streamDownloadFake{t: t}
-	fake.respond = func(n int, w http.ResponseWriter, r *http.Request) {
-		if n != 1 {
-			t.Fatalf("unexpected request %d", n)
-		}
-		w.Header().Set("Content-Length", "0")
-		w.Header().Set("ETag", `"etag-1"`)
-		w.WriteHeader(http.StatusOK)
+	fake := newStreamDownloadFake(t)
+	fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, 0, `"etag-1"`) }
+	fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+		t.Fatal("unexpected GetObject request")
 	}
 	repo := newStreamDownloadTestClient(t, fake)
 
 	dest := newRecordingWriterAt(0)
 	if err := repo.Download(context.Background(), "test-key", dest); err != nil {
 		t.Fatalf("Download of an empty object: %v", err)
+	}
+	if got := fake.headCount(); got != 1 {
+		t.Errorf("got %d HeadObject requests, want exactly 1", got)
+	}
+	if got := len(fake.getRequests()); got != 0 {
+		t.Errorf("got %d GetObject requests, want 0", got)
 	}
 	if got := len(dest.Writes()); got != 0 {
 		t.Errorf("destination received %d writes, want 0", got)
