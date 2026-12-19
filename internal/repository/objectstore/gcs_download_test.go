@@ -1363,6 +1363,8 @@ func TestGCSDownloadPreservesTranscoding(t *testing.T) {
 		half := len(data) / 2
 		compressed, flushOffset := gzipCompressWithFlushPoint(t, data[:half], data[half:])
 		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseGate := func() { releaseOnce.Do(func() { close(release) }) }
 		fake := &gcsReadFake{}
 		fake.respond = func(n int, w http.ResponseWriter, r *http.Request) bool {
 			w.Header().Set("X-Goog-Generation", "1")
@@ -1380,6 +1382,11 @@ func TestGCSDownloadPreservesTranscoding(t *testing.T) {
 		}
 		srv := httptest.NewServer(fake)
 		t.Cleanup(srv.Close)
+		// Registered after the above - Cleanup runs LIFO - so this
+		// releases the handler's gate before Close waits for it, even
+		// if a failed assertion below never reaches the releaseGate()
+		// call on the success path.
+		t.Cleanup(releaseGate)
 		client := newTestGCSClient(t, srv.URL, nil)
 		repo := NewGCSObjectRepository(client, "test-bucket")
 
@@ -1393,7 +1400,7 @@ func TestGCSDownloadPreservesTranscoding(t *testing.T) {
 			t.Fatal("Download never wrote a first piece while the rest of the compressed response was withheld")
 		}
 
-		close(release)
+		releaseGate()
 		select {
 		case err := <-done:
 			if err != nil {
