@@ -753,7 +753,8 @@ func TestS3StreamDownloadObjectChangedFails(t *testing.T) {
 }
 
 // TestS3StreamDownloadRejectsInvalidResume covers "Invalid resumed
-// response": a ranged response that is a full 200, or whose
+// response": an initial or resumed ranged response that is a 200
+// (with or without a matching Content-Range header), or whose
 // Content-Range start, end, or total does not match, or HeadObject
 // returning no ETag, must return an error, write no bytes from that
 // response (no GetObject at all for the missing ETag), and make no
@@ -765,77 +766,110 @@ func TestS3StreamDownloadRejectsInvalidResume(t *testing.T) {
 	const targetEnd = size/rawDownloadStreams - 1 // 999, target stream's range is [0,999]
 	const splitAt = 400
 
-	newFakeWithTargetSecondResponse := func(respond func(start, end, total int64, w http.ResponseWriter)) *streamDownloadFake {
-		fake := newStreamDownloadFake(t)
-		fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
-		fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
-			start, _, _ := parseRequestRange(r.Header.Get("Range"))
-			if end != targetEnd {
-				writeRangedResponse(w, data, start, end, size, -1)
-				return
-			}
-			switch attempt {
-			case 1:
-				writeRangedResponse(w, data, start, end, size, splitAt)
-			case 2:
-				respond(start, end, size, w)
-			default:
-				t.Fatalf("unexpected attempt %d for the target stream", attempt)
-			}
-		}
-		return fake
-	}
-
-	checkRejected := func(t *testing.T, fake *streamDownloadFake, dest *recordingWriterAt) {
-		t.Helper()
-		err := newStreamDownloadTestClient(t, fake).Download(context.Background(), "test-key", dest)
-		if err == nil {
-			t.Fatal("expected an error")
-		}
-		targetRequests := 0
-		for _, g := range fake.getRequests() {
-			_, end, _ := parseRequestRange(g.rangeHeader)
-			if end == targetEnd {
-				targetRequests++
-			}
-		}
-		if targetRequests != 2 {
-			t.Errorf("target stream made %d requests, want exactly 2 (no further request)", targetRequests)
-		}
-		if got := dest.Bytes()[splitAt : targetEnd+1]; !bytes.Equal(got, make([]byte, targetEnd+1-splitAt)) {
-			t.Error("destination received bytes from the invalid resumed response")
-		}
-	}
-
-	t.Run("full 200 response", func(t *testing.T) {
-		fake := newFakeWithTargetSecondResponse(func(start, end, total int64, w http.ResponseWriter) {
-			w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
+	// invalidResponses covers every shape of invalid response named in
+	// the scenario, keyed by a short name for the subtest. Each is
+	// sent both as the initial response (never a resumed case) and as
+	// a resumed response (after a short first attempt), since the
+	// scenario's WHEN applies to either.
+	invalidResponses := map[string]func(start, end, total int64, w http.ResponseWriter){
+		"200 without Content-Range": func(start, end, total int64, w http.ResponseWriter) {
+			w.Header().Set("Content-Length", strconv.FormatInt(total-start, 10))
 			w.WriteHeader(http.StatusOK)
 			w.Write(data[start:])
-		})
-		checkRejected(t, fake, newRecordingWriterAt(size))
-	})
-
-	t.Run("mismatched Content-Range start", func(t *testing.T) {
-		fake := newFakeWithTargetSecondResponse(func(start, end, total int64, w http.ResponseWriter) {
+		},
+		"200 with a matching Content-Range": func(start, end, total int64, w http.ResponseWriter) {
+			body := data[start : end+1]
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.WriteHeader(http.StatusOK) // not 206, even though Content-Range matches
+			w.Write(body)
+		},
+		"mismatched Content-Range start": func(start, end, total int64, w http.ResponseWriter) {
 			writeRangedResponse(w, data, start+1, end, total, -1)
-		})
-		checkRejected(t, fake, newRecordingWriterAt(size))
-	})
-
-	t.Run("mismatched Content-Range end", func(t *testing.T) {
-		fake := newFakeWithTargetSecondResponse(func(start, end, total int64, w http.ResponseWriter) {
+		},
+		"mismatched Content-Range end": func(start, end, total int64, w http.ResponseWriter) {
 			writeRangedResponse(w, data, start, end-1, total, -1)
-		})
-		checkRejected(t, fake, newRecordingWriterAt(size))
-	})
-
-	t.Run("mismatched Content-Range total", func(t *testing.T) {
-		fake := newFakeWithTargetSecondResponse(func(start, end, total int64, w http.ResponseWriter) {
+		},
+		"mismatched Content-Range total": func(start, end, total int64, w http.ResponseWriter) {
 			writeRangedResponse(w, data, start, end, 2*total, -1)
+		},
+	}
+
+	for name, respond := range invalidResponses {
+		t.Run(name+"/initial response", func(t *testing.T) {
+			fake := newStreamDownloadFake(t)
+			fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
+			fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+				start, _, _ := parseRequestRange(r.Header.Get("Range"))
+				if end != targetEnd {
+					writeRangedResponse(w, data, start, end, size, -1)
+					return
+				}
+				if attempt > 1 {
+					t.Fatalf("unexpected attempt %d for the target stream", attempt)
+				}
+				respond(start, end, size, w)
+			}
+			dest := newRecordingWriterAt(size)
+			err := newStreamDownloadTestClient(t, fake).Download(context.Background(), "test-key", dest)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			targetRequests := 0
+			for _, g := range fake.getRequests() {
+				_, e, _ := parseRequestRange(g.rangeHeader)
+				if e == targetEnd {
+					targetRequests++
+				}
+			}
+			if targetRequests != 1 {
+				t.Errorf("target stream made %d requests, want exactly 1 (no further request)", targetRequests)
+			}
+			for _, wr := range dest.Writes() {
+				if wr.off <= targetEnd {
+					t.Errorf("destination received a write at %d (+%d) from the invalid initial response", wr.off, wr.n)
+				}
+			}
 		})
-		checkRejected(t, fake, newRecordingWriterAt(size))
-	})
+
+		t.Run(name+"/resumed response", func(t *testing.T) {
+			fake := newStreamDownloadFake(t)
+			fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
+			fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+				start, _, _ := parseRequestRange(r.Header.Get("Range"))
+				if end != targetEnd {
+					writeRangedResponse(w, data, start, end, size, -1)
+					return
+				}
+				switch attempt {
+				case 1:
+					writeRangedResponse(w, data, start, end, size, splitAt)
+				case 2:
+					respond(start, end, size, w)
+				default:
+					t.Fatalf("unexpected attempt %d for the target stream", attempt)
+				}
+			}
+			dest := newRecordingWriterAt(size)
+			err := newStreamDownloadTestClient(t, fake).Download(context.Background(), "test-key", dest)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			targetRequests := 0
+			for _, g := range fake.getRequests() {
+				_, e, _ := parseRequestRange(g.rangeHeader)
+				if e == targetEnd {
+					targetRequests++
+				}
+			}
+			if targetRequests != 2 {
+				t.Errorf("target stream made %d requests, want exactly 2 (no further request)", targetRequests)
+			}
+			if got := dest.Bytes()[splitAt : targetEnd+1]; !bytes.Equal(got, make([]byte, targetEnd+1-splitAt)) {
+				t.Error("destination received bytes from the invalid resumed response")
+			}
+		})
+	}
 
 	t.Run("HeadObject returned no ETag", func(t *testing.T) {
 		fake := newStreamDownloadFake(t)
