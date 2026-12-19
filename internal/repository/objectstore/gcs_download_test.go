@@ -271,6 +271,23 @@ func (w *countingWriterAt) WriteAt(p []byte, off int64) (int, error) {
 	return w.inner.WriteAt(p, off)
 }
 
+// returnTrackingWriterAt wraps a WriterAt and separately counts
+// WriteAt calls that have started (entered) versus finished
+// (returned), so a test can prove deterministically, the instant
+// Download returns, that no call is left mid-flight (entered ==
+// returned) - rather than sleeping an arbitrary duration and hoping a
+// stray late call would have shown up within it.
+type returnTrackingWriterAt struct {
+	inner             io.WriterAt
+	entered, returned int32
+}
+
+func (w *returnTrackingWriterAt) WriteAt(p []byte, off int64) (int, error) {
+	atomic.AddInt32(&w.entered, 1)
+	defer atomic.AddInt32(&w.returned, 1)
+	return w.inner.WriteAt(p, off)
+}
+
 // bufferIdentityWriterAt records, for each non-empty WriteAt call, the
 // address of the slice's backing array - proving (or disproving) that
 // Download reuses the same copy buffer across iterations instead of
@@ -697,7 +714,8 @@ func TestGCSDownloadWaitsForDestination(t *testing.T) {
 	client := newTestGCSClient(t, srv.URL, nil)
 	repo := NewGCSObjectRepository(client, "test-bucket")
 
-	dest := &blockingWriterAt{inner: newInMemoryWriterAt(int64(len(data))), blockAt: 1, release: make(chan struct{})}
+	blocking := &blockingWriterAt{inner: newInMemoryWriterAt(int64(len(data))), blockAt: 1, release: make(chan struct{})}
+	dest := &returnTrackingWriterAt{inner: blocking}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -716,7 +734,7 @@ func TestGCSDownloadWaitsForDestination(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 	}
 
-	close(dest.release)
+	close(blocking.release)
 	select {
 	case err := <-done:
 		if err == nil {
@@ -729,10 +747,17 @@ func TestGCSDownloadWaitsForDestination(t *testing.T) {
 		t.Fatal("Download did not return after the blocked write was released")
 	}
 
-	callsAtReturn := atomic.LoadInt32(&dest.calls)
-	time.Sleep(50 * time.Millisecond)
-	if got := atomic.LoadInt32(&dest.calls); got != callsAtReturn {
-		t.Errorf("WriteAt was called %d more time(s) after Download returned", got-callsAtReturn)
+	// Download is a synchronous call: everything it did happened-
+	// before this return, so the proof that no write is left running
+	// (or starts later) needs no sleep - it needs only to check, the
+	// instant Download has returned, that no call is still mid-flight.
+	entered := atomic.LoadInt32(&dest.entered)
+	returned := atomic.LoadInt32(&dest.returned)
+	if entered != returned {
+		t.Errorf("%d WriteAt call(s) still in flight when Download returned (entered=%d, returned=%d)", entered-returned, entered, returned)
+	}
+	if got := atomic.LoadInt32(&blocking.calls); got != 1 {
+		t.Errorf("WriteAt was called %d times, want exactly 1", got)
 	}
 }
 
