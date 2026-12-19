@@ -973,11 +973,42 @@ func TestS3StreamDownloadRejectsInvalidResume(t *testing.T) {
 	})
 }
 
+// boundaryGateDest wraps a recordingWriterAt, closing ready exactly
+// once at least want bytes have been written at offsets past
+// boundary - for deferring a response until every sibling stream has
+// already written its own full range, so any write past boundary that
+// arrives afterward cannot be mistaken for a sibling that simply
+// hadn't finished yet.
+type boundaryGateDest struct {
+	inner    *recordingWriterAt
+	boundary int64
+	want     int64
+
+	mu        sync.Mutex
+	beyond    int64
+	readyOnce sync.Once
+	ready     chan struct{}
+}
+
+func (d *boundaryGateDest) WriteAt(p []byte, off int64) (int, error) {
+	n, err := d.inner.WriteAt(p, off)
+	if off > d.boundary {
+		d.mu.Lock()
+		d.beyond += int64(n)
+		if d.beyond >= d.want {
+			d.readyOnce.Do(func() { close(d.ready) })
+		}
+		d.mu.Unlock()
+	}
+	return n, err
+}
+
 // TestS3StreamDownloadRejectsOverlongBody covers "Body longer than its
 // length": a stream's response body that delivers more bytes than its
 // requested range must fail the download with an error matching
-// ErrPermanent, write nothing past that range, and make no further
-// request on that stream.
+// ErrPermanent, write nothing past that range - including a write
+// that starts past the range end, not only one that straddles it -
+// and make no further request on that stream.
 func TestS3StreamDownloadRejectsOverlongBody(t *testing.T) {
 	const size = 4000
 	const etag = `"etag-1"`
@@ -985,6 +1016,9 @@ func TestS3StreamDownloadRejectsOverlongBody(t *testing.T) {
 	const targetEnd = size/rawDownloadStreams - 1 // 999, target stream's range is [0,999]
 	const splitAt = 400
 	extra := bigPayload(600)
+	wantBeyond := int64(size - (targetEnd + 1)) // the other three streams' own ranges
+
+	dest := &boundaryGateDest{inner: newRecordingWriterAt(size), boundary: targetEnd, want: wantBeyond, ready: make(chan struct{})}
 
 	fake := newStreamDownloadFake(t)
 	fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
@@ -998,6 +1032,14 @@ func TestS3StreamDownloadRejectsOverlongBody(t *testing.T) {
 		case 1:
 			writeRangedResponse(w, data, start, end, size, splitAt)
 		case 2:
+			// Respond only once every sibling has written its whole
+			// range, so any write past targetEnd observed afterward
+			// can only be this stream's own overlong excess.
+			select {
+			case <-dest.ready:
+			case <-time.After(10 * time.Second):
+				t.Error("siblings did not finish writing their own ranges")
+			}
 			// Content-Range correctly reports this stream's own
 			// range, satisfying validateRangedResponse, but the
 			// actual (also correctly declared) body is longer than
@@ -1013,7 +1055,6 @@ func TestS3StreamDownloadRejectsOverlongBody(t *testing.T) {
 	}
 	repo := newStreamDownloadTestClient(t, fake)
 
-	dest := newRecordingWriterAt(size)
 	err := repo.Download(context.Background(), "test-key", dest)
 	if err == nil {
 		t.Fatal("expected an error")
@@ -1031,19 +1072,27 @@ func TestS3StreamDownloadRejectsOverlongBody(t *testing.T) {
 	if targetRequests != 2 {
 		t.Errorf("target stream made %d requests, want exactly 2 (no further request)", targetRequests)
 	}
-	if got := dest.Bytes()[:targetEnd+1]; !bytes.Equal(got, data[:targetEnd+1]) {
+	if got := dest.inner.Bytes()[:targetEnd+1]; !bytes.Equal(got, data[:targetEnd+1]) {
 		t.Error("destination bytes do not match the target range's own length")
 	}
-	// The byte comparison above only inspects bytes within the target
-	// range; check every write's own extent directly, so a write that
-	// lands beyond targetEnd (e.g. into a sibling stream's range)
-	// cannot go unnoticed just because that sibling's own bytes
-	// happen to already be correct.
-	for _, wr := range dest.Writes() {
+	// Check every write's own extent (catches a write that straddles
+	// the range end), and separately that the total bytes written at
+	// offsets past targetEnd equal exactly the other streams' own
+	// ranges - no more - so a write that starts past the range end
+	// (into a sibling's range, rather than straddling it) cannot hide
+	// behind an otherwise-correct sibling write.
+	var beyond int64
+	for _, wr := range dest.inner.Writes() {
 		writeEnd := wr.off + int64(wr.n) - 1
 		if wr.off <= targetEnd && writeEnd > targetEnd {
 			t.Errorf("write [%d,%d] extends past the target range end %d", wr.off, writeEnd, targetEnd)
 		}
+		if wr.off > targetEnd {
+			beyond += int64(wr.n)
+		}
+	}
+	if beyond != wantBeyond {
+		t.Errorf("bytes written at offsets past the target range end = %d, want exactly %d (the other streams' own ranges)", beyond, wantBeyond)
 	}
 }
 
