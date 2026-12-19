@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -280,12 +281,74 @@ func (w *countingWriterAt) WriteAt(p []byte, off int64) (int, error) {
 type returnTrackingWriterAt struct {
 	inner             io.WriterAt
 	entered, returned int32
+
+	// sealed, once set via seal(), makes any further WriteAt call
+	// record a violation instead of silently succeeding - a write
+	// that starts only after Download has returned (which an
+	// instantaneous entered==returned check at return cannot catch,
+	// since that call simply hasn't started yet) still gets caught,
+	// whenever it eventually happens.
+	sealed  int32
+	lateHit int32
 }
 
 func (w *returnTrackingWriterAt) WriteAt(p []byte, off int64) (int, error) {
 	atomic.AddInt32(&w.entered, 1)
 	defer atomic.AddInt32(&w.returned, 1)
+	if atomic.LoadInt32(&w.sealed) == 1 {
+		atomic.StoreInt32(&w.lateHit, 1)
+	}
 	return w.inner.WriteAt(p, off)
+}
+
+func (w *returnTrackingWriterAt) seal() { atomic.StoreInt32(&w.sealed, 1) }
+
+// wroteAfterSeal reports whether any WriteAt call landed after seal
+// was called.
+func (w *returnTrackingWriterAt) wroteAfterSeal() bool {
+	return atomic.LoadInt32(&w.lateHit) == 1
+}
+
+// downloadGoroutineMarker is the frame runtime.Stack prints for any
+// goroutine currently running inside, or "created by",
+// (*GCSObjectRepository).Download - including one a buggy Download
+// spawned and returned without joining, since the "created by" line
+// a spawned goroutine's own stack carries names its creator's frame
+// regardless of what that goroutine is doing now.
+const downloadGoroutineMarker = "objectstore.(*GCSObjectRepository).Download"
+
+// stackDump returns a full dump of every goroutine's stack,
+// growing the buffer until runtime.Stack reports it was not
+// truncated - a truncated dump could hide the very frame being
+// searched for.
+func stackDump() []byte {
+	buf := make([]byte, 1<<16)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return buf[:n]
+		}
+		buf = make([]byte, len(buf)*2)
+	}
+}
+
+// waitForNoDownloadGoroutine reports whether, within a bounded number
+// of attempts, every goroutine stack dump stops mentioning
+// downloadGoroutineMarker - proving Download, and anything it may
+// have spawned without joining, has fully finished running. It yields
+// with runtime.Gosched between attempts instead of sleeping: the
+// bound is on scheduling attempts, never on wall-clock time, so the
+// test is not calibrated against this (possibly shared, possibly
+// loaded) host's actual speed.
+func waitForNoDownloadGoroutine() bool {
+	const maxAttempts = 2000
+	for i := 0; i < maxAttempts; i++ {
+		if !bytes.Contains(stackDump(), []byte(downloadGoroutineMarker)) {
+			return true
+		}
+		runtime.Gosched()
+	}
+	return false
 }
 
 // bufferIdentityWriterAt records, for each non-empty WriteAt call, the
@@ -747,10 +810,21 @@ func TestGCSDownloadWaitsForDestination(t *testing.T) {
 		t.Fatal("Download did not return after the blocked write was released")
 	}
 
-	// Download is a synchronous call: everything it did happened-
-	// before this return, so the proof that no write is left running
-	// (or starts later) needs no sleep - it needs only to check, the
-	// instant Download has returned, that no call is still mid-flight.
+	// A call count taken once, right at return, cannot by itself prove
+	// no write ever starts later - that write just hasn't happened
+	// yet. Seal dest first, so any WriteAt call from this point on,
+	// however long it takes to actually arrive, is recorded as a
+	// violation; then wait (by yielding, never by sleeping) until no
+	// goroutine created by Download is still running, which is the
+	// only way to know every chance for such a call has passed.
+	dest.seal()
+	if !waitForNoDownloadGoroutine() {
+		t.Fatal("a goroutine created by (*GCSObjectRepository).Download is still running after Download returned")
+	}
+	if dest.wroteAfterSeal() {
+		t.Error("WriteAt was called after Download returned")
+	}
+
 	entered := atomic.LoadInt32(&dest.entered)
 	returned := atomic.LoadInt32(&dest.returned)
 	if entered != returned {
