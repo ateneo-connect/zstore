@@ -246,6 +246,36 @@ func (w *blockingWriterAt) WriteAt(p []byte, off int64) (int, error) {
 	return w.inner.WriteAt(p, off)
 }
 
+// lateWriteDest wraps a recordingWriterAt, blocking the write at
+// exactly blockOff until release is closed (signalling entered first,
+// so a caller can wait for that moment instead of a sleep), and
+// counting any write that completes after returned is set - for
+// proving Download waits for every stream, including one still
+// blocked inside WriteAt itself (not just inside a body read), before
+// reporting its result, and performs no write afterward.
+type lateWriteDest struct {
+	inner    *recordingWriterAt
+	blockOff int64
+	entered  chan struct{}
+	release  chan struct{}
+
+	enterOnce sync.Once
+	returned  atomic.Bool
+	late      atomic.Int32
+}
+
+func (d *lateWriteDest) WriteAt(p []byte, off int64) (int, error) {
+	if off == d.blockOff {
+		d.enterOnce.Do(func() { close(d.entered) })
+		<-d.release
+	}
+	n, err := d.inner.WriteAt(p, off)
+	if d.returned.Load() {
+		d.late.Add(1)
+	}
+	return n, err
+}
+
 // TestS3StreamDownloadUsesFourRangedStreams covers "Raw download
 // ranges and concurrency": a download of a large object without
 // faults must issue exactly one HeadObject and exactly
@@ -974,11 +1004,19 @@ func TestS3StreamDownloadFailureStopsOtherStreams(t *testing.T) {
 	const etag = `"etag-1"`
 	data := bigPayload(size)
 	const targetEnd = size/rawDownloadStreams - 1
+	blockedWriteStart, _ := streamBounds(1, rawDownloadStreams, size)
 
 	var mu sync.Mutex
 	startedCount := 0
 	allStarted := make(chan struct{})
 	block := make(chan struct{})
+
+	// dest blocks one sibling stream's first WriteAt call itself
+	// (not its body read), so the test can prove Download genuinely
+	// waits for that stream to finish writing - not just for its
+	// network request to be cancelled - before returning, and that
+	// no write lands after Download returns.
+	dest := &lateWriteDest{inner: newRecordingWriterAt(size), blockOff: blockedWriteStart, entered: make(chan struct{}), release: make(chan struct{})}
 
 	fake := newStreamDownloadFake(t)
 	fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
@@ -989,16 +1027,22 @@ func TestS3StreamDownloadFailureStopsOtherStreams(t *testing.T) {
 				t.Fatalf("unexpected attempt %d for the target stream", attempt)
 			}
 			// Only fail once every other stream is confirmed blocked
-			// mid-body, so this is a genuine test of stopping streams
-			// already in that state, not a race.
+			// mid-body (allStarted) and the write-blocked stream has
+			// actually reached its own blocked WriteAt call (entered)
+			// - otherwise cancellation could race ahead of that
+			// stream's first Read, pre-empting it before it ever
+			// reaches WriteAt.
 			select {
 			case <-allStarted:
 			case <-time.After(10 * time.Second):
 				t.Error("target stream was asked to respond before the other streams were blocked mid-body")
 			}
-			w.Header().Set("Content-Type", "application/xml")
-			w.WriteHeader(http.StatusPreconditionFailed)
-			fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold.</Message></Error>`)
+			select {
+			case <-dest.entered:
+			case <-time.After(10 * time.Second):
+				t.Error("target stream was asked to respond before the write-blocked stream entered WriteAt")
+			}
+			respondPreconditionFailed(w)
 			return
 		}
 		if attempt > 1 {
@@ -1022,11 +1066,31 @@ func TestS3StreamDownloadFailureStopsOtherStreams(t *testing.T) {
 	repo := newStreamDownloadTestClient(t, fake)
 	t.Cleanup(func() { close(block) })
 
-	dest := newRecordingWriterAt(size)
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- repo.Download(context.Background(), "test-key", dest)
+		err := repo.Download(context.Background(), "test-key", dest)
+		dest.returned.Store(true)
+		errCh <- err
 	}()
+
+	select {
+	case <-dest.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the blocked sibling write to be entered")
+	}
+	// Download must not return while this very WriteAt call - made by
+	// one of its own goroutines - is still blocked. A correct
+	// implementation cannot complete wg.Wait() regardless of how long
+	// this waits, so the bound only needs to be generous enough for a
+	// buggy one (which would need nothing more than an already-cached
+	// local HTTP round trip) to reveal itself within it.
+	select {
+	case <-errCh:
+		t.Fatal("Download returned while a sibling stream's write was still blocked")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	close(dest.release)
 
 	select {
 	case err := <-errCh:
@@ -1037,9 +1101,12 @@ func TestS3StreamDownloadFailureStopsOtherStreams(t *testing.T) {
 			t.Errorf("err = %v, want errors.Is(err, ErrPermanent)", err)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("Download did not return after the target stream's permanent failure")
+		t.Fatal("Download did not return after the blocked write was released")
 	}
 
+	if n := dest.late.Load(); n != 0 {
+		t.Errorf("%d destination writes completed after Download returned", n)
+	}
 	counts := map[int64]int{}
 	for _, g := range fake.getRequests() {
 		_, end, _ := parseRequestRange(g.rangeHeader)
