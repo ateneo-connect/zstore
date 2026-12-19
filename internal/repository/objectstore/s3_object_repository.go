@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -43,13 +44,23 @@ const (
 )
 
 // downloadCopyBufferSize and downloadBodyMaxAttempts tune every S3
-// repository's raw streamed download: one reusable 32 KiB copy buffer,
-// and four total attempts per failing response body (the initial
-// attempt plus three resumes) before giving up, matching this
-// repository's previous download budget.
+// repository's raw streamed download: one reusable 32 KiB copy buffer
+// per stream, and four total attempts per failing response body (the
+// initial attempt plus three resumes) before giving up on that
+// stream, matching this repository's previous download budget.
+//
+// rawDownloadStreams is the fixed number of concurrent ranged
+// GetObject streams Download splits a raw object across, matching the
+// default 4+2 shard GET's data-shard count (k=4) so the raw and
+// erasure-coded GET comparison isolates coding overhead rather than
+// stream count or piece size. Revised 2026-12-19: one long GET stream
+// averaged about 37 MB/s at 10 GiB - S3's own per-stream throughput,
+// confirmed against the AWS CLI, not zstore or the disk - well under
+// four streams' aggregate.
 const (
 	downloadCopyBufferSize  = 32 * 1024
 	downloadBodyMaxAttempts = 4
+	rawDownloadStreams      = 4
 )
 
 // S3ObjectRepository manages S3 interactions for objects.
@@ -225,62 +236,113 @@ func (a *s3AbortAdapter) AbortMultipartUpload(_ context.Context, in *s3.AbortMul
 	return out, MarkCleanupFailed(fmt.Errorf("abort multipart upload %s for %s/%s: %w", uploadID, a.bucket, a.key, err))
 }
 
-// Download downloads an object from S3 with one plain streamed
-// GetObject: the k=1, m=0 case of a shard read, the same per-object
-// mechanism OpenReader uses. The first request carries no Range
-// header; ContentLength from that response is the expected total, and
-// its ETag is kept for resumption. The body is copied through one
-// reusable downloadCopyBufferSize buffer into dest at increasing
-// offsets, with one data request in flight and no HeadObject.
+// Download downloads an object from S3 with one HeadObject for its
+// length and ETag, then reads it as up to rawDownloadStreams
+// concurrent, contiguous, non-overlapping byte ranges (fewer, one
+// byte each, if the object is smaller), each through its own direct
+// ranged GetObject stream pinned to that ETag via If-Match (see
+// downloadRange for the per-stream resume, validation and copy
+// logic). A missing object fails permanently; a HeadObject with no
+// ETag fails before any GetObject, since every stream's request, even
+// its first, depends on pinning one. An empty object needs no
+// GetObject at all.
 //
-// A body that fails or ends before delivering the expected total,
-// for a reason other than the caller's own cancellation, resumes from
-// the next unwritten offset with Range: bytes=<offset>- and
-// If-Match pinned to the first response's ETag (see
-// validateResumedResponse for what makes a resumed response invalid).
-// At most downloadBodyMaxAttempts consecutive attempts may deliver no
-// new bytes; any attempt that writes at least one new byte resets
-// that count. A body that delivers more than ContentLength bytes
-// fails permanently without a further request.
-//
-// Destination writes are synchronous in the calling goroutine: success
-// means every byte has been written, Download never closes dest, and
-// no write occurs after it returns. If ctx is canceled while a
-// response body is being consumed, transfer work stops at once; if
-// the cancellation cause is not already part of the returned error,
-// it is joined in so it remains errors.Is-matchable.
+// The streams share a context derived from ctx: the first stream to
+// fail cancels it, stopping every other stream without a further
+// request from any of them. Download waits for every stream to exit
+// - so no destination write can occur after it returns - then returns
+// that first failure. If ctx's own cancellation cause is not already
+// part of it, it is joined in so it remains errors.Is-matchable, as
+// before.
 func (r *S3ObjectRepository) Download(ctx context.Context, key string, dest io.WriterAt) error {
-	writer := io.NewOffsetWriter(dest, 0)
-	buf := make([]byte, downloadCopyBufferSize)
+	head, err := r.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(r.bucketName),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		return classifyS3Error(joinCancellationCause(ctx, err))
+	}
+
+	total := aws.ToInt64(head.ContentLength)
+	if total == 0 {
+		return nil
+	}
+
+	etag := aws.ToString(head.ETag)
+	if etag == "" {
+		return fmt.Errorf("object repository: cannot download %s/%s: HeadObject returned no ETag", r.bucketName, key)
+	}
+
+	streams := rawDownloadStreams
+	if int64(streams) > total {
+		streams = int(total)
+	}
+
+	groupCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	var (
-		etag       string
-		total      int64
-		offset     int64
-		noProgress int
+		mu       sync.Mutex
+		firstErr error
 	)
+	var wg sync.WaitGroup
+	for i := 0; i < streams; i++ {
+		start := int64(i) * total / int64(streams)
+		end := int64(i+1)*total/int64(streams) - 1
+		wg.Add(1)
+		go func(start, end int64) {
+			defer wg.Done()
+			if err := r.downloadRange(groupCtx, key, etag, dest, start, end, total); err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+					cancel()
+				}
+				mu.Unlock()
+			}
+		}(start, end)
+	}
+	wg.Wait()
 
-	for attempt := 1; ; attempt++ {
-		input := &s3.GetObjectInput{Bucket: aws.String(r.bucketName), Key: aws.String(key)}
-		if attempt > 1 {
-			input.Range = aws.String(fmt.Sprintf("bytes=%d-", offset))
-			input.IfMatch = aws.String(etag)
-		}
+	if firstErr == nil {
+		return nil
+	}
+	return joinCancellationCause(ctx, firstErr)
+}
 
-		out, err := r.client.GetObject(ctx, input)
+// downloadRange reads the inclusive byte range [start, end] of the S3
+// object at key into dest at matching offsets, resuming from its own
+// next unwritten offset to end on a failed or short body, pinned to
+// etag via If-Match on every request, including its first (see
+// design.md decisions 2-4). ctx is the group context shared by every
+// stream of one Download call: canceling it - by the caller, or
+// because a sibling stream failed - stops this stream without a
+// further request, and that stop is reported to the caller, which
+// decides whether to join its own cancellation cause.
+func (r *S3ObjectRepository) downloadRange(ctx context.Context, key, etag string, dest io.WriterAt, start, end, total int64) error {
+	writer := io.NewOffsetWriter(dest, start)
+	buf := make([]byte, downloadCopyBufferSize)
+
+	offset := start
+	noProgress := 0
+
+	for {
+		out, err := r.client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket:  aws.String(r.bucketName),
+			Key:     aws.String(key),
+			Range:   aws.String(fmt.Sprintf("bytes=%d-%d", offset, end)),
+			IfMatch: aws.String(etag),
+		})
 		if err != nil {
-			return classifyS3Error(joinCancellationCause(ctx, err))
+			return classifyS3Error(err)
 		}
 
-		if attempt == 1 {
-			etag = aws.ToString(out.ETag)
-			total = aws.ToInt64(out.ContentLength)
-		} else if err := validateResumedResponse(out, offset, total); err != nil {
+		if err := validateRangedResponse(out, offset, end, total); err != nil {
 			out.Body.Close()
 			return err
 		}
 
-		written, status, copyErr := copyRemainingBody(writer, out.Body, total-offset, buf)
+		written, status, copyErr := copyRemainingBody(writer, out.Body, end-offset+1, buf)
 		out.Body.Close()
 		offset += written
 
@@ -288,23 +350,20 @@ func (r *S3ObjectRepository) Download(ctx context.Context, key string, dest io.W
 		case copyDone:
 			return nil
 		case copyOverlong:
-			return MarkPermanent(fmt.Errorf("object repository: S3 object %s/%s delivered more than its reported %d bytes", r.bucketName, key, total))
+			return MarkPermanent(fmt.Errorf("object repository: S3 range %d-%d of %s/%s delivered more bytes than requested", start, end, r.bucketName, key))
 		case copyDestFailed:
 			return copyErr
 		default: // copyShortOrFailed
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return joinCancellationCause(ctx, copyErr)
+			if ctx.Err() != nil {
+				return copyErr
 			}
 			if written > 0 {
 				noProgress = 0
 			} else {
 				noProgress++
 				if noProgress >= downloadBodyMaxAttempts {
-					return fmt.Errorf("object repository: exhausted %d attempts without progress downloading %s/%s: %w", downloadBodyMaxAttempts, r.bucketName, key, copyErr)
+					return fmt.Errorf("object repository: exhausted %d attempts without progress downloading range %d-%d of %s/%s: %w", downloadBodyMaxAttempts, start, end, r.bucketName, key, copyErr)
 				}
-			}
-			if etag == "" {
-				return fmt.Errorf("object repository: cannot resume download of %s/%s: initial response had no ETag: %w", r.bucketName, key, copyErr)
 			}
 		}
 	}
@@ -374,18 +433,18 @@ func copyRemainingBody(writer io.Writer, body io.Reader, remaining int64, buf []
 	return written, copyDone, nil
 }
 
-// validateResumedResponse reports an error unless out is a 206
-// Partial Content response whose Content-Range starts at offset and
-// reports the same total as the original, unresumed response - the
-// only shape a resumed GetObject should take.
-func validateResumedResponse(out *s3.GetObjectOutput, offset, total int64) error {
+// validateRangedResponse reports an error unless out is a 206 Partial
+// Content response whose Content-Range exactly matches the requested
+// inclusive range [start, end] and total - the only shape any ranged
+// GetObject in a raw download, initial or resumed, should take.
+func validateRangedResponse(out *s3.GetObjectOutput, start, end, total int64) error {
 	status, _ := s3ResponseStatus(out.ResultMetadata)
 	if status != http.StatusPartialContent {
-		return fmt.Errorf("object repository: resumed S3 download returned status %d, want %d", status, http.StatusPartialContent)
+		return fmt.Errorf("object repository: ranged S3 download returned status %d, want %d", status, http.StatusPartialContent)
 	}
-	start, gotTotal, ok := parseContentRange(aws.ToString(out.ContentRange))
-	if !ok || start != offset || gotTotal != total {
-		return fmt.Errorf("object repository: resumed S3 download Content-Range %q does not match offset %d and total %d", aws.ToString(out.ContentRange), offset, total)
+	gotStart, gotEnd, gotTotal, ok := parseContentRangeFull(aws.ToString(out.ContentRange))
+	if !ok || gotStart != start || gotEnd != end || gotTotal != total {
+		return fmt.Errorf("object repository: ranged S3 download Content-Range %q does not match bytes %d-%d/%d", aws.ToString(out.ContentRange), start, end, total)
 	}
 	return nil
 }
@@ -438,27 +497,27 @@ func contentRangeTotal(header *string) int64 {
 	return total
 }
 
-// parseContentRange parses a Content-Range header of the form "bytes
-// start-end/total" for validateResumedResponse, which needs both the start
-// and the total to compare against the download's own expectations -
-// unlike contentRangeTotal, above, an unparseable start makes the whole
-// header invalid here, since there is nothing useful to compare an unknown
-// start against.
-func parseContentRange(header string) (start, total int64, ok bool) {
+// parseContentRangeFull parses a Content-Range header of the form
+// "bytes start-end/total" into all three components, for
+// validateRangedResponse, which needs to compare each of them against
+// the download's own expectations - unlike contentRangeTotal, above,
+// an unparseable start or end makes the whole header invalid here.
+func parseContentRangeFull(header string) (start, end, total int64, ok bool) {
 	rangePart, totalStr, ok := strings.Cut(header, "/")
 	if !ok {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
-	startStr, _, ok := strings.Cut(strings.TrimPrefix(rangePart, "bytes "), "-")
+	startStr, endStr, ok := strings.Cut(strings.TrimPrefix(rangePart, "bytes "), "-")
 	if !ok {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	start, err1 := strconv.ParseInt(startStr, 10, 64)
-	total, err2 := strconv.ParseInt(totalStr, 10, 64)
-	if err1 != nil || err2 != nil {
-		return 0, 0, false
+	end, err2 := strconv.ParseInt(endStr, 10, 64)
+	total, err3 := strconv.ParseInt(totalStr, 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return 0, 0, 0, false
 	}
-	return start, total, true
+	return start, end, total, true
 }
 
 // Delete removes an object file from S3
