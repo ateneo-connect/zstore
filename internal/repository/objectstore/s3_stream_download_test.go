@@ -614,6 +614,60 @@ func TestS3StreamDownloadProgressResetsAttemptBudget(t *testing.T) {
 	}
 }
 
+// TestS3StreamDownloadBudgetIsPerStream covers "Budget is per
+// stream": two streams that each have two consecutive no-progress
+// attempts, then each complete their own range, must still succeed
+// with exact output bytes, since each stream's no-progress budget -
+// below the four-attempt exhaustion threshold on its own - is counted
+// separately rather than shared.
+func TestS3StreamDownloadBudgetIsPerStream(t *testing.T) {
+	const size = 4000
+	const etag = `"etag-1"`
+	data := bigPayload(size)
+	_, targetEndA := streamBounds(0, rawDownloadStreams, size)
+	_, targetEndB := streamBounds(1, rawDownloadStreams, size)
+
+	fake := newStreamDownloadFake(t)
+	fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
+	fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+		start, _, _ := parseRequestRange(r.Header.Get("Range"))
+		if (end == targetEndA || end == targetEndB) && attempt <= 2 {
+			writeRangedResponse(w, data, start, end, size, 0)
+			return
+		}
+		if end == targetEndA || end == targetEndB {
+			if attempt > 3 {
+				t.Fatalf("unexpected attempt %d for stream ending at %d", attempt, end)
+			}
+		} else if attempt > 1 {
+			t.Fatalf("unexpected attempt %d for stream ending at %d", attempt, end)
+		}
+		writeRangedResponse(w, data, start, end, size, -1)
+	}
+	repo := newStreamDownloadTestClient(t, fake)
+
+	dest := newRecordingWriterAt(size)
+	if err := repo.Download(context.Background(), "test-key", dest); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if !bytes.Equal(dest.Bytes(), data) {
+		t.Error("destination bytes do not match the source object")
+	}
+
+	for _, targetEnd := range []int64{targetEndA, targetEndB} {
+		n := 0
+		for _, g := range fake.getRequests() {
+			_, e, _ := parseRequestRange(g.rangeHeader)
+			if e == targetEnd {
+				n++
+			}
+		}
+		if n != 3 {
+			t.Errorf("stream ending at %d made %d requests, want exactly 3 (two no-progress attempts, then completion)", targetEnd, n)
+		}
+	}
+}
+
 // TestS3StreamDownloadBodyRetriesExhausted covers "Body retry
 // exhaustion": once four consecutive attempts of one stream deliver
 // no new bytes, the download must return an error, that stream must
