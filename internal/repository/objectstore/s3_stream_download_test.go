@@ -253,25 +253,46 @@ func (w *blockingWriterAt) WriteAt(p []byte, off int64) (int, error) {
 // proving Download waits for every stream, including one still
 // blocked inside WriteAt itself (not just inside a body read), before
 // reporting its result, and performs no write afterward.
+//
+// If failErr is non-nil, the write at exactly failOff fails with it
+// instead of completing - but only once entered has already fired,
+// so a test can be sure the blockOff write is genuinely stuck first.
+// If writeDone is non-nil, it is closed right after the released
+// blockOff write completes, so a caller can wait deterministically
+// for that completion instead of polling late.
 type lateWriteDest struct {
 	inner    *recordingWriterAt
 	blockOff int64
 	entered  chan struct{}
 	release  chan struct{}
 
+	failOff   int64
+	failErr   error
+	writeDone chan struct{}
+
 	enterOnce sync.Once
+	doneOnce  sync.Once
 	returned  atomic.Bool
 	late      atomic.Int32
 }
 
 func (d *lateWriteDest) WriteAt(p []byte, off int64) (int, error) {
+	defer func() {
+		if d.returned.Load() {
+			d.late.Add(1)
+		}
+	}()
+	if d.failErr != nil && off == d.failOff {
+		<-d.entered
+		return 0, d.failErr
+	}
 	if off == d.blockOff {
 		d.enterOnce.Do(func() { close(d.entered) })
 		<-d.release
 	}
 	n, err := d.inner.WriteAt(p, off)
-	if d.returned.Load() {
-		d.late.Add(1)
+	if off == d.blockOff && d.writeDone != nil {
+		d.doneOnce.Do(func() { close(d.writeDone) })
 	}
 	return n, err
 }
@@ -1469,38 +1490,85 @@ func TestS3StreamDownloadWaitsForDestinationWrites(t *testing.T) {
 
 // TestS3StreamDownloadStopsOnWriteError covers "Failure leaves no late
 // writes": a destination write failure must be returned without a
-// resume request, leaving no writes after Download returns.
+// resume request, and Download must perform no write after it
+// returns - observed with a sibling stream still blocked inside its
+// own WriteAt call when the failure happens, not merely inferred from
+// "Download only returns after every stream has exited".
 func TestS3StreamDownloadStopsOnWriteError(t *testing.T) {
 	const size = 4000
 	const etag = `"etag-1"`
 	data := bigPayload(size)
+	blockOff, _ := streamBounds(1, rawDownloadStreams, size)
 
 	fake := newStreamDownloadFake(t)
 	fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
 	fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
 		start, _, _ := parseRequestRange(r.Header.Get("Range"))
+		if attempt > 1 {
+			t.Fatalf("unexpected attempt %d for range ending at %d", attempt, end)
+		}
 		writeRangedResponse(w, data, start, end, size, -1)
 	}
 	repo := newStreamDownloadTestClient(t, fake)
 
+	// dest fails the stream starting at offset 0 only once the
+	// sibling stream starting at blockOff has already entered its own
+	// blocked WriteAt call, so the failure is guaranteed to race
+	// against a write that is genuinely still in progress, not one
+	// that merely hasn't started yet.
 	failErr := errors.New("simulated destination failure")
-	dest := &blockingWriterAt{inner: newRecordingWriterAt(size), failAt: 1, failErr: failErr}
-
-	err := repo.Download(context.Background(), "test-key", dest)
-	if err == nil {
-		t.Fatal("expected a destination write failure")
-	}
-	if !errors.Is(err, failErr) {
-		t.Errorf("err = %v, want errors.Is(err, failErr)", err)
+	dest := &lateWriteDest{
+		inner: newRecordingWriterAt(size), blockOff: blockOff,
+		entered: make(chan struct{}), release: make(chan struct{}),
+		failOff: 0, failErr: failErr, writeDone: make(chan struct{}),
 	}
 
-	// Every call fails (failAt: 1), so each of the up to
-	// rawDownloadStreams streams attempts at most one write before
-	// giving up without retrying - and, since Download only returns
-	// after every stream has exited, the count is already final.
-	if got := atomic.LoadInt32(&dest.calls); got > rawDownloadStreams {
-		t.Errorf("WriteAt was called %d times, want at most %d (no stream retries a destination failure)", got, rawDownloadStreams)
+	errCh := make(chan error, 1)
+	go func() {
+		err := repo.Download(context.Background(), "test-key", dest)
+		dest.returned.Store(true)
+		errCh <- err
+	}()
+
+	select {
+	case <-dest.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the blocked sibling write to be entered")
 	}
+	// Download must not return while the sibling's write is still
+	// blocked, even though another stream has already failed its own
+	// write and triggered cancellation. See
+	// TestS3StreamDownloadFailureStopsOtherStreams for why this bound
+	// cannot fail a correct implementation.
+	select {
+	case <-errCh:
+		t.Fatal("Download returned while a sibling stream's write was still blocked")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	close(dest.release)
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected a destination write failure")
+		}
+		if !errors.Is(err, failErr) {
+			t.Errorf("err = %v, want errors.Is(err, failErr)", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Download did not return after the blocked write was released")
+	}
+
+	select {
+	case <-dest.writeDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the released write to complete")
+	}
+	if n := dest.late.Load(); n != 0 {
+		t.Errorf("%d destination writes completed after Download returned", n)
+	}
+
 	counts := map[int64]int{}
 	for _, g := range fake.getRequests() {
 		_, end, _ := parseRequestRange(g.rangeHeader)
