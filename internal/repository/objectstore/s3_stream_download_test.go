@@ -950,6 +950,17 @@ func TestS3StreamDownloadRejectsOverlongBody(t *testing.T) {
 	if got := dest.Bytes()[:targetEnd+1]; !bytes.Equal(got, data[:targetEnd+1]) {
 		t.Error("destination bytes do not match the target range's own length")
 	}
+	// The byte comparison above only inspects bytes within the target
+	// range; check every write's own extent directly, so a write that
+	// lands beyond targetEnd (e.g. into a sibling stream's range)
+	// cannot go unnoticed just because that sibling's own bytes
+	// happen to already be correct.
+	for _, wr := range dest.Writes() {
+		writeEnd := wr.off + int64(wr.n) - 1
+		if wr.off <= targetEnd && writeEnd > targetEnd {
+			t.Errorf("write [%d,%d] extends past the target range end %d", wr.off, writeEnd, targetEnd)
+		}
+	}
 }
 
 // TestS3StreamDownloadFailureStopsOtherStreams covers "One stream
