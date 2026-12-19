@@ -666,41 +666,90 @@ func TestS3StreamDownloadShortBodyResumes(t *testing.T) {
 	}
 }
 
+// respondPreconditionFailed writes a 412 PreconditionFailed response,
+// as S3 does when If-Match no longer matches the object.
+func respondPreconditionFailed(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusPreconditionFailed)
+	fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold.</Message></Error>`)
+}
+
 // TestS3StreamDownloadObjectChangedFails covers "Object changed
-// during download": a ranged request that receives
-// 412 PreconditionFailed must return an error matching ErrPermanent
-// and make no further request on that stream.
+// during download": an initial or resumed ranged request that
+// receives 412 PreconditionFailed must return an error matching
+// ErrPermanent and make no further request on that stream.
 func TestS3StreamDownloadObjectChangedFails(t *testing.T) {
 	const size = 4000
 	const etag = `"etag-1"`
+	const splitAt = 400
 	data := bigPayload(size)
 	const targetEnd = size/rawDownloadStreams - 1
 
-	fake := newStreamDownloadFake(t)
-	fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
-	fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
-		start, _, _ := parseRequestRange(r.Header.Get("Range"))
-		if end != targetEnd {
-			writeRangedResponse(w, data, start, end, size, -1)
-			return
+	t.Run("initial request", func(t *testing.T) {
+		fake := newStreamDownloadFake(t)
+		fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
+		fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+			start, _, _ := parseRequestRange(r.Header.Get("Range"))
+			if end != targetEnd {
+				writeRangedResponse(w, data, start, end, size, -1)
+				return
+			}
+			if attempt > 1 {
+				t.Fatalf("unexpected attempt %d for the target stream", attempt)
+			}
+			respondPreconditionFailed(w)
 		}
-		if attempt > 1 {
-			t.Fatalf("unexpected attempt %d for the target stream", attempt)
-		}
-		w.Header().Set("Content-Type", "application/xml")
-		w.WriteHeader(http.StatusPreconditionFailed)
-		fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold.</Message></Error>`)
-	}
-	repo := newStreamDownloadTestClient(t, fake)
+		repo := newStreamDownloadTestClient(t, fake)
 
-	dest := newRecordingWriterAt(size)
-	err := repo.Download(context.Background(), "test-key", dest)
-	if err == nil {
-		t.Fatal("expected an error")
-	}
-	if !errors.Is(err, ErrPermanent) {
-		t.Errorf("err = %v, want errors.Is(err, ErrPermanent)", err)
-	}
+		dest := newRecordingWriterAt(size)
+		err := repo.Download(context.Background(), "test-key", dest)
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if !errors.Is(err, ErrPermanent) {
+			t.Errorf("err = %v, want errors.Is(err, ErrPermanent)", err)
+		}
+	})
+
+	t.Run("resumed request", func(t *testing.T) {
+		fake := newStreamDownloadFake(t)
+		fake.head = func(w http.ResponseWriter, r *http.Request) { writeHeadResponse(w, size, etag) }
+		fake.get = func(end int64, attempt int, w http.ResponseWriter, r *http.Request) {
+			start, _, _ := parseRequestRange(r.Header.Get("Range"))
+			if end != targetEnd {
+				writeRangedResponse(w, data, start, end, size, -1)
+				return
+			}
+			switch attempt {
+			case 1:
+				writeRangedResponse(w, data, start, end, size, splitAt)
+			case 2:
+				respondPreconditionFailed(w)
+			default:
+				t.Fatalf("unexpected attempt %d for the target stream", attempt)
+			}
+		}
+		repo := newStreamDownloadTestClient(t, fake)
+
+		dest := newRecordingWriterAt(size)
+		err := repo.Download(context.Background(), "test-key", dest)
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if !errors.Is(err, ErrPermanent) {
+			t.Errorf("err = %v, want errors.Is(err, ErrPermanent)", err)
+		}
+		targetRequests := 0
+		for _, g := range fake.getRequests() {
+			_, end, _ := parseRequestRange(g.rangeHeader)
+			if end == targetEnd {
+				targetRequests++
+			}
+		}
+		if targetRequests != 2 {
+			t.Errorf("target stream made %d requests, want exactly 2 (no further request)", targetRequests)
+		}
+	})
 }
 
 // TestS3StreamDownloadRejectsInvalidResume covers "Invalid resumed
