@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/zzenonn/zstore/internal/domain"
 	zerrors "github.com/zzenonn/zstore/internal/errors"
@@ -1766,4 +1768,159 @@ func TestDownloadProgressNeverCompletesOnFinalizationFailure(t *testing.T) {
 	if partials := listPartialFiles(t, outDir); len(partials) != 0 {
 		t.Errorf("expected the partial file to be removed after a finalization failure, found: %v", partials)
 	}
+}
+
+// TestRawDownloadStreamingProgressAndPublication covers "Streaming
+// backend completion gates publication": while a multi-write raw
+// backend has written every piece but is still waiting before
+// reporting success, the output must stay staged (absent, with a
+// sibling partial file) and, in visible-progress mode, the bar must
+// already count those bytes without showing completion; only once the
+// backend reports success does rename and progress completion happen,
+// in both quiet and visible-progress mode.
+func TestRawDownloadStreamingProgressAndPublication(t *testing.T) {
+	pieces := [][]byte{[]byte("first piece-"), []byte("second piece-"), []byte("third piece")}
+	var want []byte
+	for _, p := range pieces {
+		want = append(want, p...)
+	}
+
+	for _, quiet := range []bool{true, false} {
+		t.Run(fmt.Sprintf("quiet=%v", quiet), func(t *testing.T) {
+			outDir := t.TempDir()
+			outputPath := filepath.Join(outDir, "out.bin")
+			started := make(chan struct{})
+			release := make(chan struct{})
+
+			downloader := &fakeRawDownloader{fn: func(_ context.Context, _, _ string, dest io.WriterAt, _ objectstore.RepositoryType, _ string) error {
+				off := int64(0)
+				for _, p := range pieces {
+					if _, err := dest.WriteAt(p, off); err != nil {
+						return err
+					}
+					off += int64(len(p))
+				}
+				close(started)
+				<-release
+				return nil
+			}}
+
+			var rec *recordingProgressCloser
+			if !quiet {
+				rec = withRecordingProgress(t)
+			}
+
+			done := make(chan error, 1)
+			captureStderr(t, func() {
+				go func() {
+					done <- runDownloadRaw(context.Background(), downloader, "gs://bucket/key", outputPath, quiet, "")
+				}()
+
+				select {
+				case <-started:
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for the backend to write every piece")
+				}
+
+				// Backend completion is still pending at this point:
+				// the output must stay staged.
+				if _, statErr := os.Stat(outputPath); !os.IsNotExist(statErr) {
+					t.Errorf("expected outputPath to remain absent while backend completion is pending, stat error = %v", statErr)
+				}
+				if partials := listPartialFiles(t, outDir); len(partials) != 1 {
+					t.Errorf("expected exactly one staged partial file while pending, found: %v", partials)
+				}
+				if rec != nil {
+					if got := rec.BytesWritten(); got != len(want) {
+						t.Errorf("visible progress counted %d bytes while pending, want %d (every written piece, without finishing)", got, len(want))
+					}
+					if rec.finishes != 0 {
+						t.Errorf("progress Finish was called %d times before backend success, want 0", rec.finishes)
+					}
+				}
+
+				close(release)
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatalf("runDownloadRaw: %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("runDownloadRaw did not return after backend success")
+				}
+			})
+
+			got, err := os.ReadFile(outputPath)
+			if err != nil {
+				t.Fatalf("ReadFile: %v", err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Error("content mismatch")
+			}
+			if partials := listPartialFiles(t, outDir); len(partials) != 0 {
+				t.Errorf("expected no .partial files left behind, found: %v", partials)
+			}
+			if rec != nil {
+				assertFinishExit(t, rec, 1, 0)
+			}
+		})
+	}
+}
+
+// TestRawDownloadLateIntegrityFailurePreservesOutput covers
+// "Integrity failure after all streamed bytes": once a raw backend has
+// written every byte and then reports an integrity error, the command
+// must return that error, preserve any previous output (or keep an
+// absent output absent), remove the partial file, and exit progress
+// without ever reporting successful completion.
+func TestRawDownloadLateIntegrityFailurePreservesOutput(t *testing.T) {
+	integrityErr := errors.New("simulated integrity check failure")
+	writeAllThenFail := func(_ context.Context, _, _ string, dest io.WriterAt, _ objectstore.RepositoryType, _ string) error {
+		if _, err := dest.WriteAt([]byte("every streamed byte"), 0); err != nil {
+			return err
+		}
+		return integrityErr
+	}
+
+	t.Run("previously absent output stays absent, quiet", func(t *testing.T) {
+		outDir := t.TempDir()
+		outputPath := filepath.Join(outDir, "out.bin")
+		downloader := &fakeRawDownloader{fn: writeAllThenFail}
+		if err := runDownloadRaw(context.Background(), downloader, "gs://bucket/key", outputPath, true, ""); !errors.Is(err, integrityErr) {
+			t.Fatalf("err = %v, want it to wrap %v", err, integrityErr)
+		}
+		if _, statErr := os.Stat(outputPath); !os.IsNotExist(statErr) {
+			t.Errorf("expected outputPath to remain absent, stat error = %v", statErr)
+		}
+		if partials := listPartialFiles(t, outDir); len(partials) != 0 {
+			t.Errorf("expected no .partial files left behind, found: %v", partials)
+		}
+	})
+
+	t.Run("previous output preserved, visible progress exits without completion", func(t *testing.T) {
+		outDir := t.TempDir()
+		outputPath := filepath.Join(outDir, "out.bin")
+		existing := []byte("previous output")
+		if err := os.WriteFile(outputPath, existing, 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		downloader := &fakeRawDownloader{fn: writeAllThenFail}
+		rec := withRecordingProgress(t)
+		var downloadErr error
+		out := captureStderr(t, func() {
+			downloadErr = runDownloadRaw(context.Background(), downloader, "gs://bucket/key", outputPath, false, "")
+		})
+		if !errors.Is(downloadErr, integrityErr) {
+			t.Fatalf("err = %v, want it to wrap %v", downloadErr, integrityErr)
+		}
+		assertFileUnchanged(t, outputPath, existing, 0o644)
+		if partials := listPartialFiles(t, outDir); len(partials) != 0 {
+			t.Errorf("expected no .partial files left behind, found: %v", partials)
+		}
+		if strings.Contains(out, "100%") {
+			t.Errorf("progress displayed completion despite a late integrity failure, got: %q", out)
+		}
+		assertFinishExit(t, rec, 0, 1)
+	})
 }
