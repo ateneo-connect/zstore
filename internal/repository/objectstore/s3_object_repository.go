@@ -51,16 +51,16 @@ const (
 //
 // rawDownloadStreams is the fixed number of concurrent ranged
 // GetObject streams Download splits a raw object across, matching the
-// default 4+2 shard GET's data-shard count (k=4) so the raw and
+// 3+3 hybrid shard GET's data-shard count (k=3) so the raw and
 // erasure-coded GET comparison isolates coding overhead rather than
 // stream count or piece size. Revised 2026-12-19: one long GET stream
 // averaged about 37 MB/s at 10 GiB - S3's own per-stream throughput,
 // confirmed against the AWS CLI, not zstore or the disk - well under
-// four streams' aggregate.
+// three streams' aggregate.
 const (
 	downloadCopyBufferSize  = 32 * 1024
 	downloadBodyMaxAttempts = 4
-	rawDownloadStreams      = 4
+	rawDownloadStreams      = 3
 )
 
 // S3ObjectRepository manages S3 interactions for objects.

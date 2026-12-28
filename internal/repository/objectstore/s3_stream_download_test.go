@@ -27,7 +27,7 @@ type s3Request struct {
 }
 
 // streamDownloadFake serves HeadObject and ranged GetObject requests
-// for exercising S3ObjectRepository.Download's four-stream behavior
+// for exercising S3ObjectRepository.Download's three-stream behavior
 // against a local server. head handles every HeadObject request; get
 // handles every GetObject request, given the request's own range end
 // (stable across that stream's resumes, since only the start moves)
@@ -297,7 +297,7 @@ func (d *lateWriteDest) WriteAt(p []byte, off int64) (int, error) {
 	return n, err
 }
 
-// TestS3StreamDownloadUsesFourRangedStreams covers "Raw download
+// TestS3StreamDownloadUsesThreeRangedStreams covers "Raw download
 // ranges and concurrency": a download of a large object without
 // faults must issue exactly one HeadObject and exactly
 // rawDownloadStreams GetObject requests, each with If-Match set to
@@ -308,16 +308,16 @@ func (d *lateWriteDest) WriteAt(p []byte, off int64) (int, error) {
 // writes must land at strictly increasing, contiguous offsets, none
 // larger than 32768 bytes; the destination must hold the exact object
 // bytes.
-func TestS3StreamDownloadUsesFourRangedStreams(t *testing.T) {
+func TestS3StreamDownloadUsesThreeRangedStreams(t *testing.T) {
 	const size = 12*1024*1024 + 7 // > 12 MiB, not a multiple of the copy buffer
 	const etag = `"etag-1"`
 	data := bigPayload(size)
 
-	// The spec fixes the stream count at the literal 4, independent
+	// The spec fixes the stream count at the literal 3, independent
 	// of whatever rawDownloadStreams happens to be set to; also pin
 	// the constant itself, so a future change to it cannot silently
 	// change the stream count this scenario actually requires.
-	const wantStreams = 4
+	const wantStreams = 3
 	if rawDownloadStreams != wantStreams {
 		t.Errorf("rawDownloadStreams = %d, want %d", rawDownloadStreams, wantStreams)
 	}
@@ -511,7 +511,7 @@ func TestS3StreamDownloadResumesFromOffset(t *testing.T) {
 	const size = 4000
 	const etag = `"etag-1"`
 	data := bigPayload(size)
-	const targetEnd = size/rawDownloadStreams - 1 // 999
+	const targetEnd = size/rawDownloadStreams - 1 // 1332
 	const splitAt = 400
 
 	fake := newStreamDownloadFake(t)
@@ -868,7 +868,7 @@ func TestS3StreamDownloadRejectsInvalidResume(t *testing.T) {
 	const size = 4000
 	const etag = `"etag-1"`
 	data := bigPayload(size)
-	const targetEnd = size/rawDownloadStreams - 1 // 999, target stream's range is [0,999]
+	const targetEnd = size/rawDownloadStreams - 1 // 1332, target stream's range is [0,1332]
 	const splitAt = 400
 
 	// invalidResponses covers every shape of invalid response named in
@@ -1034,10 +1034,10 @@ func TestS3StreamDownloadRejectsOverlongBody(t *testing.T) {
 	const size = 4000
 	const etag = `"etag-1"`
 	data := bigPayload(size)
-	const targetEnd = size/rawDownloadStreams - 1 // 999, target stream's range is [0,999]
+	const targetEnd = size/rawDownloadStreams - 1 // 1332, target stream's range is [0,1332]
 	const splitAt = 400
 	extra := bigPayload(600)
-	wantBeyond := int64(size - (targetEnd + 1)) // the other three streams' own ranges
+	wantBeyond := int64(size - (targetEnd + 1)) // the other two streams' own ranges
 
 	dest := &boundaryGateDest{inner: newRecordingWriterAt(size), boundary: targetEnd, want: wantBeyond, ready: make(chan struct{})}
 
@@ -1119,7 +1119,7 @@ func TestS3StreamDownloadRejectsOverlongBody(t *testing.T) {
 
 // TestS3StreamDownloadFailureStopsOtherStreams covers "One stream
 // failure stops the others": one stream failing permanently while the
-// other three are blocked mid-body must cancel the other streams'
+// other two are blocked mid-body must cancel the other streams'
 // requests, Download must return the first failure only after every
 // stream has exited, no stream may issue a resume request after the
 // failure, and no destination write may occur after return.
