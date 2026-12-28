@@ -535,6 +535,45 @@ func TestS3RangeUnknownTotalRemainsUnknown(t *testing.T) {
 	}
 }
 
+// TestS3RangeTotalParsesWithUnknownStart covers the "Unknown total"
+// scenario's complement: a Content-Range header whose total is
+// numeric but whose start is not (S3's "bytes */116" form, among
+// others) must still yield that total, not -1. contentRangeTotal must
+// not require the start to parse the way parseContentRange's own
+// resume validation does - a regression at d99bbac routed
+// contentRangeTotal through parseContentRange and so made it reject
+// headers like this one.
+func TestS3RangeTotalParsesWithUnknownStart(t *testing.T) {
+	cases := []struct {
+		name         string
+		contentRange string
+		want         int64
+	}{
+		{"unknown start, S3's own form", "bytes */116", 116},
+		{"non-numeric start", "bytes abc-9/116", 116},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			handler := func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Range", c.contentRange)
+				w.WriteHeader(http.StatusPartialContent)
+				io.WriteString(w, "data")
+			}
+			client, _ := newTestS3Client(t, http.HandlerFunc(handler))
+			repo := NewS3ObjectRepository(client, "test-bucket")
+
+			rc, total, err := repo.OpenReader(context.Background(), "test-key", 0, 4)
+			if err != nil {
+				t.Fatalf("OpenReader: %v", err)
+			}
+			defer rc.Close()
+			if total != c.want {
+				t.Errorf("total = %d, want %d", total, c.want)
+			}
+		})
+	}
+}
+
 // concurrencyGateGraceWindow is how long enter holds every call after
 // the target count is reached, before releasing any of them: an extra
 // worker beyond target - the exact condition these tests exist to
