@@ -736,7 +736,7 @@ func TestGCSDownloadDestinationFailure(t *testing.T) {
 		repo := NewGCSObjectRepository(client, "test-bucket")
 
 		wantErr := errors.New("simulated destination failure")
-		dest := &blockingWriterAt{inner: newInMemoryWriterAt(int64(len(data))), failAt: 1, failErr: wantErr}
+		dest := &blockingWriterAt{inner: newRecordingWriterAt(int64(len(data))), failAt: 1, failErr: wantErr}
 
 		err := repo.Download(context.Background(), "test-key", dest)
 		if !errors.Is(err, wantErr) {
@@ -777,7 +777,7 @@ func TestGCSDownloadWaitsForDestination(t *testing.T) {
 	client := newTestGCSClient(t, srv.URL, nil)
 	repo := NewGCSObjectRepository(client, "test-bucket")
 
-	blocking := &blockingWriterAt{inner: newInMemoryWriterAt(int64(len(data))), blockAt: 1, release: make(chan struct{})}
+	blocking := &blockingWriterAt{inner: newRecordingWriterAt(int64(len(data))), blockAt: 1, release: make(chan struct{})}
 	dest := &returnTrackingWriterAt{inner: blocking}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1079,7 +1079,7 @@ func TestGCSDownloadReadAndCloseFailures(t *testing.T) {
 		repo := NewGCSObjectRepository(client, "test-bucket")
 
 		writeErr := errors.New("simulated destination failure")
-		dest := &blockingWriterAt{inner: newInMemoryWriterAt(int64(len(data))), failAt: 1, failErr: writeErr}
+		dest := &blockingWriterAt{inner: newRecordingWriterAt(int64(len(data))), failAt: 1, failErr: writeErr}
 
 		err := repo.Download(context.Background(), "test-key", dest)
 		if !errors.Is(err, writeErr) {
