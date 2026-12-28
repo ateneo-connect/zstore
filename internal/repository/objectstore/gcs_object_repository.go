@@ -2,13 +2,20 @@ package objectstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 
 	"cloud.google.com/go/storage"
 	log "github.com/sirupsen/logrus"
 	zerrors "github.com/zzenonn/zstore/internal/errors"
 )
+
+// gcsDownloadBufferSize is the one reusable buffer Download reads
+// through: fixed by owner decision, not an object-size cap or a
+// configurable memory budget (see design Part 2.1).
+const gcsDownloadBufferSize = 32 * 1024
 
 // GCSObjectRepository implements ObjectRepository for Google Cloud Storage
 type GCSObjectRepository struct {
@@ -84,32 +91,125 @@ func uploadViaWriter(writer gcsWriter, reader io.Reader, cancel func()) error {
 	return nil
 }
 
-// Download downloads an object from GCS
+// Download downloads an object from GCS. It opens one sequential
+// NewReader stream and writes each piece read through a single
+// reusable 32 KiB buffer to dest at increasing offsets, never
+// accumulating the object in memory. The caller owns dest: Download
+// never closes, syncs or truncates it, and performs no writes after
+// returning.
 func (r *GCSObjectRepository) Download(ctx context.Context, key string, dest io.WriterAt) error {
 	log.Debugf("Downloading from GCS: gs://%s/%s", r.bucketName, key)
 
-	bucket := r.client.Bucket(r.bucketName)
-	obj := bucket.Object(key)
-
-	reader, err := obj.NewReader(ctx)
-	if err != nil {
-		return classifyGCSError(fmt.Errorf("failed to create GCS reader: %w", err))
-	}
-	defer reader.Close()
-
-	data, err := io.ReadAll(reader)
-	if err != nil {
-		return classifyGCSError(fmt.Errorf("failed to read from GCS: %w", err))
+	// Reject an already canceled context before issuing any request:
+	// no reader is opened and dest is never touched.
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
-	// Write to destination at offset 0
-	_, err = dest.WriteAt(data, 0)
+	// transferCtx lets a local failure (destination error, missing
+	// generation pin) stop any further SDK work; canceling it must
+	// never be mistaken for the caller's own cancellation, so every
+	// return path below reports ctx.Err() (the caller's context, not
+	// this derived one) via joinCtxCause.
+	transferCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	obj := r.client.Bucket(r.bucketName).Object(key)
+	reader, err := obj.NewReader(transferCtx)
 	if err != nil {
-		return fmt.Errorf("failed to write to destination: %w", err)
+		return joinCtxCause(ctx, classifyGCSError(fmt.Errorf("failed to create GCS reader: %w", err)))
 	}
 
-	log.Debugf("Completed GCS download for %s, wrote %d bytes", key, len(data))
+	// The SDK only pins a generation once the first response actually
+	// carries X-Goog-Generation (see readerReopen); without that pin,
+	// a later SDK reopen after a body failure would read whatever the
+	// latest generation then is, instead of recovering the same
+	// object version this reader opened. Reject before consuming the
+	// body or writing anything.
+	if reader.Attrs.Generation <= 0 {
+		return r.abortDownload(ctx, cancel, reader,
+			fmt.Errorf("GCS reader for gs://%s/%s has no usable generation pin", r.bucketName, key))
+	}
+
+	buf := make([]byte, gcsDownloadBufferSize)
+	var offset int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return r.abortDownload(ctx, cancel, reader, err)
+		}
+
+		n, readErr := reader.Read(buf)
+		if n > 0 {
+			if err := ctx.Err(); err != nil {
+				return r.abortDownload(ctx, cancel, reader, err)
+			}
+			if offset > math.MaxInt64-int64(n) {
+				return r.abortDownload(ctx, cancel, reader,
+					fmt.Errorf("GCS download offset overflow for gs://%s/%s", r.bucketName, key))
+			}
+
+			wn, writeErr := dest.WriteAt(buf[:n], offset)
+			if writeErr == nil && wn < n {
+				writeErr = io.ErrShortWrite
+			}
+			if writeErr != nil {
+				if readErr != nil && readErr != io.EOF {
+					writeErr = errors.Join(writeErr, classifyGCSError(fmt.Errorf("failed to read from GCS: %w", readErr)))
+				}
+				return r.abortDownload(ctx, cancel, reader, writeErr)
+			}
+			offset += int64(wn)
+		}
+
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return r.abortDownload(ctx, cancel, reader, classifyGCSError(fmt.Errorf("failed to read from GCS: %w", readErr)))
+		}
+	}
+
+	closeErr := r.closeDownloadReader(reader)
+	cancel()
+	if closeErr != nil {
+		return joinCtxCause(ctx, closeErr)
+	}
+
+	log.Debugf("Completed GCS download for %s, wrote %d bytes", key, offset)
 	return nil
+}
+
+// abortDownload cancels the transfer, closes reader and returns cause
+// joined with any close failure and the caller's own cancellation
+// cause (see joinCtxCause) - the single failure exit every Download
+// return path uses once a reader has been opened.
+func (r *GCSObjectRepository) abortDownload(ctx context.Context, cancel context.CancelFunc, reader *storage.Reader, cause error) error {
+	cancel()
+	closeErr := r.closeDownloadReader(reader)
+	return joinCtxCause(ctx, errors.Join(cause, closeErr))
+}
+
+// closeDownloadReader closes reader, classifying a non-nil result the
+// same way every other GCS SDK failure is classified.
+func (r *GCSObjectRepository) closeDownloadReader(reader *storage.Reader) error {
+	if err := reader.Close(); err != nil {
+		return classifyGCSError(fmt.Errorf("close GCS reader: %w", err))
+	}
+	return nil
+}
+
+// joinCtxCause returns err joined with ctx's own cancellation cause
+// when err does not already carry it, so a caller can always recognize
+// its own cancellation via errors.Is regardless of which path produced
+// err. nil stays nil.
+func joinCtxCause(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+		return errors.Join(err, ctxErr)
+	}
+	return err
 }
 
 // OpenReader opens a ranged read of length bytes starting at offset in the

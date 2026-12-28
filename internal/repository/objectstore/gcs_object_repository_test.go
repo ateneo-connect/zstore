@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"cloud.google.com/go/storage"
+	"google.golang.org/api/googleapi"
 )
 
 // fakeGCSWriter stands in for *storage.Writer: Write always reports success
@@ -190,6 +191,39 @@ func TestGCSMissingObjectRemainsRecognizable(t *testing.T) {
 	}
 	if !IsNotFound(err) {
 		t.Errorf("IsNotFound(%v) = false, want true", err)
+	}
+	if !errors.Is(err, storage.ErrObjectNotExist) {
+		t.Errorf("expected errors.Is(err, storage.ErrObjectNotExist), got %v", err)
+	}
+	if !errors.Is(err, ErrPermanent) {
+		t.Errorf("expected a missing-object deletion to classify permanent, got %v", err)
+	}
+	var gErr *googleapi.Error
+	if !errors.As(err, &gErr) {
+		t.Errorf("expected errors.As to still reach the underlying *googleapi.Error, got %v", err)
+	}
+}
+
+// TestGCSOpenReaderMissingObjectIsPermanent covers "GCS sentinel-only
+// missing resource" for OpenReader: a real SDK XML 404 response (a bare
+// body with no JSON error payload, so the SDK returns the bare
+// storage.ErrObjectNotExist sentinel with no *googleapi.Error at all)
+// must still classify permanent.
+func TestGCSOpenReaderMissingObjectIsPermanent(t *testing.T) {
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(handler))
+	t.Cleanup(srv.Close)
+	client := newTestGCSClient(t, srv.URL, nil)
+	repo := NewGCSObjectRepository(client, "test-bucket")
+
+	_, _, err := repo.OpenReader(context.Background(), "missing-key", 0, 10)
+	if err == nil {
+		t.Fatal("expected an error opening a missing object")
+	}
+	if !errors.Is(err, ErrPermanent) {
+		t.Errorf("expected a bare XML 404 to classify permanent, got %v", err)
 	}
 	if !errors.Is(err, storage.ErrObjectNotExist) {
 		t.Errorf("expected errors.Is(err, storage.ErrObjectNotExist), got %v", err)

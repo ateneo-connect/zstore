@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"cloud.google.com/go/storage"
 	"google.golang.org/api/googleapi"
 )
 
@@ -27,6 +28,8 @@ func TestGCSUploadErrorClassification(t *testing.T) {
 		{"too many requests (429)", &googleapi.Error{Code: 429}, false},
 		{"server error (500)", &googleapi.Error{Code: 500}, false},
 		{"service unavailable (503)", &googleapi.Error{Code: 503}, false},
+		{"precondition failed (412)", &googleapi.Error{Code: 412}, true},
+		{"range not satisfiable (416)", &googleapi.Error{Code: 416}, true},
 		{"wrapped forbidden", fmt.Errorf("upload: %w", &googleapi.Error{Code: 403}), true},
 		{"unknown/network error", errors.New("connection reset by peer"), false},
 	}
@@ -90,6 +93,71 @@ func TestGCSUploadClassifiesCopyAndCommitFailures(t *testing.T) {
 		}
 		if errors.Is(err, ErrCleanupFailed) {
 			t.Errorf("a commit failure must never be marked ErrCleanupFailed, got: %v", err)
+		}
+	})
+}
+
+// TestGCSNotFoundSentinelsArePermanent covers "Missing bucket is not an
+// object-absence sentinel" and "GCS sentinel-only missing resource": a
+// direct, wrapped or joined object/bucket-not-found sentinel (with no
+// Google API status at all) must classify permanent while preserving
+// the sentinel and IsNotFound's narrow object-only identity, and a
+// sentinel present only beneath a cleanup-marked branch must not make
+// the transfer itself permanent.
+func TestGCSNotFoundSentinelsArePermanent(t *testing.T) {
+	cases := []struct {
+		name          string
+		err           error
+		wantPermanent bool
+		wantNotFound  bool
+	}{
+		{"nil", nil, false, false},
+		{"direct object sentinel", storage.ErrObjectNotExist, true, true},
+		{"wrapped object sentinel", fmt.Errorf("delete: %w", storage.ErrObjectNotExist), true, true},
+		{"joined object sentinel", fmt.Errorf("delete: %w: %w", storage.ErrObjectNotExist, errors.New("detail")), true, true},
+		{"repeated wrapping", fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", storage.ErrObjectNotExist)), true, true},
+		{"direct bucket sentinel", storage.ErrBucketNotExist, true, false},
+		{"wrapped bucket sentinel", fmt.Errorf("delete: %w", storage.ErrBucketNotExist), true, false},
+		{"neither sentinel", errors.New("connection reset"), false, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			classified := classifyGCSError(c.err)
+			if got := errors.Is(classified, ErrPermanent); got != c.wantPermanent {
+				t.Errorf("classifyGCSError(%v): errors.Is(_, ErrPermanent) = %v, want %v", c.err, got, c.wantPermanent)
+			}
+			if got := IsNotFound(classified); got != c.wantNotFound {
+				t.Errorf("IsNotFound(classifyGCSError(%v)) = %v, want %v", c.err, got, c.wantNotFound)
+			}
+			if c.err != nil && !errors.Is(classified, c.err) {
+				t.Errorf("classifyGCSError(%v) lost the original cause: %v", c.err, classified)
+			}
+		})
+	}
+
+	t.Run("permanent sentinel beneath a cleanup branch does not classify the transfer", func(t *testing.T) {
+		transferErr := errors.New("transient transfer failure")
+		cleanupErr := MarkCleanupFailed(fmt.Errorf("abort: %w", storage.ErrObjectNotExist))
+		joined := errors.Join(transferErr, cleanupErr)
+
+		if errors.Is(classifyGCSError(joined), ErrPermanent) {
+			t.Errorf("a sentinel present only beneath a cleanup branch must not classify the transfer permanent, got: %v", classifyGCSError(joined))
+		}
+		if !errors.Is(joined, ErrCleanupFailed) {
+			t.Error("test setup bug: expected the cleanup branch to still be present")
+		}
+	})
+
+	t.Run("permanent sentinel outside a cleanup branch still classifies", func(t *testing.T) {
+		cleanupErr := MarkCleanupFailed(errors.New("abort failed for an unrelated reason"))
+		joined := errors.Join(storage.ErrObjectNotExist, cleanupErr)
+
+		classified := classifyGCSError(joined)
+		if !errors.Is(classified, ErrPermanent) {
+			t.Errorf("expected the object sentinel outside the cleanup branch to classify permanent, got: %v", classified)
+		}
+		if !errors.Is(classified, storage.ErrObjectNotExist) {
+			t.Error("expected the original sentinel to survive")
 		}
 	})
 }
