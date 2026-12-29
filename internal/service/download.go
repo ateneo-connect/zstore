@@ -35,6 +35,22 @@ const maxNotesPerBucket = 5
 // striping.NewDecoder.
 var newDecoder = striping.NewDecoder
 
+// decodeTraceKey is the context key a caller sets, via
+// ContextWithDecodeTrace, to observe DownloadFile's decoder's per-
+// ReadBlock timing. A context without one leaves the decoder's Trace
+// hook nil, at no cost beyond the lookup DownloadFile already makes for
+// every download.
+type decodeTraceKey struct{}
+
+// ContextWithDecodeTrace returns a copy of ctx that causes a DownloadFile
+// call made with it to install hook as its stripe decoder's Trace hook
+// (see striping.Decoder.Trace), so a caller can observe per-shard block
+// wait timing without this package depending on any particular output
+// format.
+func ContextWithDecodeTrace(ctx context.Context, hook func(striping.BlockWait)) context.Context {
+	return context.WithValue(ctx, decodeTraceKey{}, hook)
+}
+
 // ProgressTotal is optionally implemented by a DownloadFile progress
 // sink to learn the total byte count once it's known, from the stored
 // metadata's original size - letting a caller build its progress bar
@@ -83,6 +99,9 @@ func (s *FileService) DownloadFile(ctx context.Context, key string, dest io.Writ
 	dec, err := newDecoder(meta.DataShards, meta.ParityShards, int(meta.BlockSize))
 	if err != nil {
 		return err
+	}
+	if hook, ok := ctx.Value(decodeTraceKey{}).(func(striping.BlockWait)); ok {
+		dec.Trace = hook
 	}
 
 	ctx, cancel := context.WithCancel(ctx)

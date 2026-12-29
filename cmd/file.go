@@ -516,8 +516,10 @@ func stageDownload(outputPath string, transfer func(f *os.File) error) (err erro
 func downloadToFile(ctx context.Context, key, outputPath string, quiet bool) error {
 	bar := newProgressBarFn(-1, quiet, "downloading")
 
-	err := stageDownload(outputPath, func(f *os.File) error {
-		return fileService.DownloadFile(ctx, key, f, bar)
+	err := withDecodeTrace(ctx, func(ctx context.Context) error {
+		return stageDownload(outputPath, func(f *os.File) error {
+			return fileService.DownloadFile(ctx, key, f, bar)
+		})
 	})
 	if err != nil {
 		if bar != nil {

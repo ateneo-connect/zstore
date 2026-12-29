@@ -4,10 +4,39 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/klauspost/reedsolomon"
 	zerrors "github.com/zzenonn/zstore/internal/errors"
 )
+
+// BlockKind identifies which role a traced ReadBlock call played in
+// Decode's stripe reconstruction (see Decoder.Trace).
+type BlockKind string
+
+const (
+	// BlockKindData is a stripe's normal per-slot read (data slot k's
+	// currently assigned source).
+	BlockKindData BlockKind = "data"
+	// BlockKindSpare is a pool entry borrowed either transiently (a
+	// checksum-miss fallback) or to permanently replace a failed slot.
+	BlockKindSpare BlockKind = "spare"
+	// BlockKindRepair is the one-more-try read of a retired source in
+	// the end-of-stripe recovery pass.
+	BlockKindRepair BlockKind = "repair"
+)
+
+// BlockWait describes one ReadBlock call Decode made while reconstructing
+// a stripe, for a caller that wants to observe how long the decoder
+// waited on each shard source (see Decoder.Trace).
+type BlockWait struct {
+	Stripe uint64
+	Source int // index into the srcs slice passed to Decode (the shard index)
+	Kind   BlockKind
+	Bytes  int
+	Wait   time.Duration
+	Err    bool
+}
 
 // Decoder reconstructs an object's bytes from its shard streams, stripe by
 // stripe. Like Encoder, a Decoder holds no mutable per-call state, so it may
@@ -16,6 +45,11 @@ type Decoder struct {
 	rs                       reedsolomon.Encoder
 	dataShards, parityShards int
 	blockSize                int
+
+	// Trace, if non-nil, is called once per ReadBlock call Decode makes,
+	// reporting how long that call took and its outcome. nil (the
+	// default) costs nothing beyond the nil check itself.
+	Trace func(BlockWait)
 }
 
 // NewDecoder builds a Decoder for the given shard counts and block size,
@@ -142,7 +176,7 @@ func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error 
 			srcIdx := assigned[k]
 			used[srcIdx] = true
 			buf := backing[srcIdx]
-			err := srcs[srcIdx].ReadBlock(idx, buf)
+			err := d.readTraced(srcs, srcIdx, idx, buf, BlockKindData)
 			if err == nil {
 				shards[srcIdx] = buf
 				present++
@@ -156,7 +190,7 @@ func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error 
 					}
 					used[spareIdx] = true
 					spareBuf := backing[spareIdx]
-					err2 := srcs[spareIdx].ReadBlock(idx, spareBuf)
+					err2 := d.readTraced(srcs, spareIdx, idx, spareBuf, BlockKindSpare)
 					if err2 == nil {
 						shards[spareIdx] = spareBuf
 						present++
@@ -180,7 +214,7 @@ func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error 
 				}
 				used[spareIdx] = true
 				spareBuf := backing[spareIdx]
-				err2 := srcs[spareIdx].ReadBlock(idx, spareBuf)
+				err2 := d.readTraced(srcs, spareIdx, idx, spareBuf, BlockKindSpare)
 				if err2 == nil {
 					shards[spareIdx] = spareBuf
 					present++
@@ -211,7 +245,7 @@ func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error 
 					continue
 				}
 				buf := backing[ri]
-				if err := srcs[ri].ReadBlock(idx, buf); err != nil {
+				if err := d.readTraced(srcs, ri, idx, buf, BlockKindRepair); err != nil {
 					continue
 				}
 				shards[ri] = buf
@@ -269,6 +303,27 @@ func (d *Decoder) Decode(srcs []BlockSource, dst io.Writer, length int64) error 
 		idx++
 	}
 	return nil
+}
+
+// readTraced reads block idx of srcs[srcIdx] into buf, reporting the call
+// to d.Trace (if set) with how long it took and its outcome; kind records
+// which role this read played in the stripe (see BlockKind). With no
+// Trace hook installed, this is exactly srcs[srcIdx].ReadBlock(idx, buf).
+func (d *Decoder) readTraced(srcs []BlockSource, srcIdx int, idx uint64, buf []byte, kind BlockKind) error {
+	if d.Trace == nil {
+		return srcs[srcIdx].ReadBlock(idx, buf)
+	}
+	start := time.Now()
+	err := srcs[srcIdx].ReadBlock(idx, buf)
+	d.Trace(BlockWait{
+		Stripe: idx,
+		Source: srcIdx,
+		Kind:   kind,
+		Bytes:  len(buf),
+		Wait:   time.Since(start),
+		Err:    err != nil,
+	})
+	return err
 }
 
 // writeStripe writes at most limit bytes from the concatenation of a
